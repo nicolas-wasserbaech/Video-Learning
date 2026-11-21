@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vidlearn"
+version = "0.1.0"
+description = "Lernen von Roboter-Bewegungsabläufen aus unbeschrifteten Videos – Simulations- und Testumgebung"
+requires-python = ">=3.10"
+dependencies = [
+    "mujoco>=3.3",
+    "numpy>=1.26",
+    "gymnasium>=1.0",
+    "imageio[ffmpeg]>=2.34",
+    "mediapipe>=1.2",  # Handerkennung (Tasks-API; mp.solutions gibt es nicht mehr)
+    "opencv-contrib-python>=4.9",  # Video lesen/zeichnen – dieselbe Variante, die mediapipe voraussetzt
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["vidlearn*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
