@@ -53,9 +53,24 @@ def setup_hand_model() -> bool:
     return True
 
 
+def setup_detector() -> bool:
+    """YOLOE-26-Gewichte und Textencoder vorab laden (nur wenn Ultralytics installiert ist)."""
+    sys.path.insert(0, str(ROOT))
+    from vidlearn.video.detector import OpenVocabDetector, detector_available
+
+    if not detector_available():
+        print("Objekterkennung nicht installiert (optional) – übersprungen.")
+        return True
+    det = OpenVocabDetector()
+    det.set_prompts(["cube"])
+    print(f"Objekterkennung OK ({det.model_name} auf {det.device})")
+    return True
+
+
 def main() -> int:
     ok = setup_menagerie()
     ok = setup_hand_model() and ok
+    ok = setup_detector() and ok
     return 0 if ok else 1
 
 

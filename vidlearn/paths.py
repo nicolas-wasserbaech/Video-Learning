@@ -8,7 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MENAGERIE_DIR = Path(os.environ.get("VIDLEARN_MENAGERIE", ROOT / "third_party" / "mujoco_menagerie"))
 PANDA_XML = MENAGERIE_DIR / "franka_emika_panda" / "panda.xml"
-HAND_MODEL = ROOT / "third_party" / "models" / "hand_landmarker.task"
+MODEL_DIR = ROOT / "third_party" / "models"
+HAND_MODEL = MODEL_DIR / "hand_landmarker.task"
 DATA_DIR = ROOT / "data"
 DEMO_DIR = DATA_DIR / "demos"
 VIDEO_OUT_DIR = DATA_DIR / "from_video"

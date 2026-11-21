@@ -7,14 +7,19 @@ bewertet das Ergebnis in der Simulation.
 Beispiele:
   python scripts/video_to_trajectory.py --synthetic --play                          # Vorführung ohne Video
   python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 90 --preview --compare  # Kamera senkrecht von oben
+  python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "rubik's cube"  # Objekt per Text-Prompt
   python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                 # Objekt per Maus markieren
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-box 640,570,190,225 --object-time 0
 
 Objekt (--object):
-  auto  Objekt automatisch finden: Bildbereich, der sich zwischen Clipanfang und -ende verändert hat und den die
-        Hand berührt (feste Kamera nötig). Ergebnis wird zwischengespeichert.
-  mark  Objekt in einem Fenster per Rechteck markieren (ENTER bestätigt)
-  none  keine Objektverfolgung; Greifen wird am Daumen-Zeigefinger-Abstand erkannt (nur für Pinzettengriffe)
+  auto    prompt, falls der Detektor installiert ist und etwas findet, sonst change (Standard)
+  prompt  Objekterkennung per Text-Prompt (YOLOE-26, --object-prompt, englische Begriffe); in jedem Frame erkannt,
+          kurze Verdeckungen durch die Hand werden mit einem Tracker überbrückt
+  change  Bildbereich, der sich zwischen Clipanfang und -ende verändert hat und den die Hand berührt
+          (feste Kamera nötig, Objekt muss am Ende woanders liegen)
+  mark    Objekt in einem Fenster per Rechteck markieren (ENTER bestätigt)
+  none    keine Objektverfolgung; Greifen wird am Daumen-Zeigefinger-Abstand erkannt (nur für Pinzettengriffe)
+  Ist der Detektor installiert, wird auch eine markierte/vorgegebene Box per Prompt weiterverfolgt.
 
 Tipps für eigene Aufnahmen: Kamera fest (Stativ/angelehnt), Hand und Objekt gut sichtbar, ein Objekt pro Clip;
 Kameraneigung mit --pitch angeben (30 = schräg gegenüber, 90 = senkrecht von oben).
@@ -22,7 +27,7 @@ Kameraneigung mit --pitch angeben (30 = schräg gegenüber, 90 = senkrecht von o
 Ausgaben (Standard: data/from_video/<name>...):
   <name>.npz            Trajektorie (abspielbar mit scripts/play_trajectory.py)
   <name>_hands.npz      Zwischenergebnis der Handerkennung (Cache; mit --redetect neu berechnen)
-  <name>_object.npz     Zwischenergebnis der Objektverfolgung (Cache)
+  <name>_object.npz     Zwischenergebnis der Objektverfolgung (Cache; wird bei anderem Prompt/Modus neu berechnet)
   <name>_preview.mp4    Video mit eingezeichneter Hand, Objekt und Greifzustand (--preview)
   <name>_compare.mp4    Video und Simulation nebeneinander (--compare)
 """
@@ -38,7 +43,15 @@ from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import run_trajectory, save_video
 from vidlearn.video.hands import HandTrack, extract_hand_track
 from vidlearn.video.interaction import grip_from_object
-from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
+from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available
+from vidlearn.video.objects import (
+    ObjectTrack,
+    find_moved_object,
+    find_object_by_prompt,
+    select_object_interactive,
+    track_object,
+    track_object_detect,
+)
 from vidlearn.video.preview import write_comparison, write_preview
 from vidlearn.video.retarget import RetargetConfig, retarget
 from vidlearn.video.synthetic import make_synthetic_track
@@ -62,33 +75,62 @@ def load_or_extract(video: Path, cache: Path, args) -> HandTrack:
     return track
 
 
+def _make_detector(args):
+    """YOLOE-Detektor mit den Prompts aus --object-prompt, oder None (nicht installiert / nicht gewünscht)."""
+    if args.object in ("change", "none") or not detector_available():
+        if args.object == "prompt":
+            raise SystemExit("--object prompt braucht Ultralytics: powershell -ExecutionPolicy Bypass -File setup.ps1")
+        return None
+    det = OpenVocabDetector(model=args.detector_model)
+    det.set_prompts(args.object_prompt.split(","))
+    print(f"Objekterkennung: {args.detector_model} auf {det.device}, Prompt {det.prompts}")
+    return det
+
+
 def load_or_track_object(video: Path, track: HandTrack, cache: Path, args) -> ObjectTrack | None:
-    """Startbox bestimmen (Vorgabe, Markierung oder automatisch) und Objekt verfolgen; Ergebnis zwischenspeichern."""
+    """Startbox bestimmen (Vorgabe, Markierung, Prompt-Erkennung oder Veränderungserkennung) und Objekt verfolgen;
+    Ergebnis zwischenspeichern."""
+    wanted = {"object": args.object, "prompt": args.object_prompt, "model": args.detector_model}
+    manual = bool(args.object_box) or args.object == "mark"
+    if not manual and cache.exists() and not args.redetect:
+        obj = ObjectTrack.load(cache)
+        if _same_range(obj.meta, args) and len(obj) == len(track) and all(obj.meta.get(k) == v for k, v in wanted.items()):
+            print(f"Objektverfolgung aus Cache: {cache} ({obj.meta.get('method')})")
+            return obj
+
+    det = _make_detector(args)
     t_ref = args.object_time if args.object_time is not None else args.start
+    found = None
     if args.object_box:
-        box, t_init, method = tuple(float(v) for v in args.object_box.split(",")), t_ref, "vorgegeben"
+        found, method = (tuple(float(v) for v in args.object_box.split(",")), t_ref), "vorgegeben"
     elif args.object == "mark":
-        sel = select_object_interactive(video, t_ref)
-        if sel is None:
+        found, method = select_object_interactive(video, t_ref), "markiert"
+        if found is None:
             print("Keine Markierung – Objektverfolgung übersprungen.")
             return None
-        (box, t_init), method = sel, "markiert"
-    else:
-        if cache.exists() and not args.redetect:
-            obj = ObjectTrack.load(cache)
-            if _same_range(obj.meta, args) and len(obj) == len(track):
-                print(f"Objektverfolgung aus Cache: {cache} ({obj.meta.get('method')})")
-                return obj
-        print("Suche das bewegte Objekt automatisch ...")
-        found = find_moved_object(video, track)
-        if found is None:
-            print("Kein bewegtes Objekt gefunden – mit --object mark von Hand markieren.")
-            return None
-        box, t_init, _ = found
-        method = "automatisch"
+    if found is None and det is not None:
+        print(f"Suche '{args.object_prompt}' per Objekterkennung ...")
+        res = find_object_by_prompt(video, track, det)
+        if res is not None:
+            found, method = res[:2], "prompt"
+        else:
+            print("  Objekterkennung fand kein passendes Objekt in Handnähe.")
+    if found is None and args.object in ("auto", "change"):
+        print("Suche das bewegte Objekt über Veränderungserkennung ...")
+        res = find_moved_object(video, track)
+        if res is not None:
+            found, method = res[:2], "change"
+    if found is None:
+        print("Kein Objekt gefunden – mit --object mark von Hand markieren oder --object-prompt anpassen.")
+        return None
+
+    box, t_init = found
     print(f"Objekt ({method}): Box {[round(v) for v in box]} bei t = {t_init:.2f} s")
-    obj = track_object(video, box, t_init, start=args.start, end=args.end, stride=args.stride)
-    obj.meta["method"] = method
+    if det is not None:
+        obj = track_object_detect(video, det, box, t_init, start=args.start, end=args.end, stride=args.stride)
+    else:
+        obj = track_object(video, box, t_init, start=args.start, end=args.end, stride=args.stride)
+    obj.meta.update(wanted, method=method)
     obj.save(cache)
     return obj
 
@@ -106,7 +148,9 @@ def main() -> int:
     g.add_argument("--stride", type=int, default=1, help="nur jeden n-ten Frame analysieren")
     g.add_argument("--redetect", action="store_true", help="Cache ignorieren")
     g = ap.add_argument_group("Objekt & Greiferkennung")
-    g.add_argument("--object", default="auto", choices=["auto", "mark", "none"], help="siehe oben")
+    g.add_argument("--object", default="auto", choices=["auto", "prompt", "change", "mark", "none"], help="siehe oben")
+    g.add_argument("--object-prompt", default=DEFAULT_PROMPT, help=f"Objektbegriff(e), englisch, kommagetrennt (Standard: {DEFAULT_PROMPT})")
+    g.add_argument("--detector-model", default=DEFAULT_MODEL, help=f"YOLOE-Modell (Standard: {DEFAULT_MODEL})")
     g.add_argument("--object-box", help="Startbox des Objekts 'x,y,w,h' in Pixeln des Videos")
     g.add_argument("--object-time", type=float, help="Zeitpunkt [s], zu dem --object-box / die Markierung gilt")
     g = ap.add_argument_group("Kamera & Retargeting")

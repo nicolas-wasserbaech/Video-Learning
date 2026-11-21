@@ -80,7 +80,9 @@ def _annotate(img, track: HandTrack, res: RetargetResult, i: int, obj: ObjectTra
     if obj is not None and i < len(obj):
         x, y, w, h = (obj.boxes[i] * scale).astype(int)
         color = CLOSED_RGB if closed else (250, 210, 40)
-        cv2.rectangle(img, (x, y), (x + w, y + h), color, 2 if obj.valid[i] else 1, cv2.LINE_AA)
+        detected = obj.detected is None or bool(obj.detected[i])  # ohne Detektor: Tracker-Box
+        thick = 3 if detected and obj.valid[i] else 1  # dünn = überbrückt (Objekt gerade nicht erkannt)
+        cv2.rectangle(img, (x, y), (x + w, y + h), color, thick, cv2.LINE_AA)
     if track.valid[i]:
         draw_hand(img, track.image_lm[i], closed)
     ap = res.frame_aperture[i]
