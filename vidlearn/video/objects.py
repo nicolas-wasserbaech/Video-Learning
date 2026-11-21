@@ -38,6 +38,7 @@ class ObjectTrack:
     height: int
     fps: float
     meta: dict = field(default_factory=dict)
+    detected: np.ndarray | None = None  # (N,) Box stammt aus einer Erkennung (sonst überbrückt/angenommen)
 
     def __len__(self) -> int:
         return len(self.t)
@@ -54,9 +55,10 @@ class ObjectTrack:
     def save(self, path: str | Path) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        extra = {"detected": self.detected} if self.detected is not None else {}
         np.savez_compressed(
             path, t=self.t, frame_idx=self.frame_idx, valid=self.valid, boxes=self.boxes,
-            width=self.width, height=self.height, fps=self.fps, meta=np.array(json.dumps(self.meta)),
+            width=self.width, height=self.height, fps=self.fps, meta=np.array(json.dumps(self.meta)), **extra,
         )  # fmt: skip
         return path
 
@@ -66,6 +68,7 @@ class ObjectTrack:
             return cls(
                 t=f["t"], frame_idx=f["frame_idx"], valid=f["valid"], boxes=f["boxes"], width=int(f["width"]),
                 height=int(f["height"]), fps=float(f["fps"]), meta=json.loads(str(f["meta"])),
+                detected=f["detected"] if "detected" in f.files else None,
             )  # fmt: skip
 
 
@@ -290,3 +293,142 @@ def track_object(
         print(f"\r  Objektverfolgung: {len(ts)} Frames{' ' * 20}")
     meta = {"init_box": [float(v) for v in init_box], "init_t": float(init_t), "start": start, "end": end, "stride": stride}
     return ObjectTrack(np.array(ts), np.array(idxs), np.array(valid), np.array(boxes), width, height, fps, meta)
+
+
+# ---------------------------------------------------------------------------------------------- Prompt-Erkennung
+def prompt_candidates(video, track: HandTrack, detector, window: float = 0.3, n_frames: int = 8) -> list[Candidate]:
+    """Kandidaten aus einem Open-Vocabulary-Detektor (z. B. YOLOE-26 mit Prompt "cube"): Erkennungen in mehreren
+    frühen Frames werden nach Position zusammengefasst – ein Kandidat je ruhendem Objekt."""
+    duration = float(track.t[-1] - track.t[0]) if len(track) > 1 else 0.0
+    t0 = float(track.t[0])
+    clusters: list[list] = []  # je Cluster: Liste von Detection
+    for t in np.linspace(t0, t0 + window * max(duration, 0.1), n_frames):
+        rgb = _read_frame(video, t)
+        if rgb is None or _is_dark(rgb):
+            continue
+        for d in detector.detect(rgb):
+            for cl in clusters:
+                ref = cl[0]
+                if np.linalg.norm(d.center - ref.center) < 0.5 * ref.size and 0.5 < d.size / ref.size < 2.0:
+                    cl.append(d)
+                    break
+            else:
+                clusters.append([d])
+    cands = []
+    for cl in clusters:
+        box = tuple(float(v) for v in np.median([d.box for d in cl], axis=0))
+        cands.append(Candidate(box, True, float(sum(d.score for d in cl)), source="prompt"))
+    return cands
+
+
+def find_object_by_prompt(video, track: HandTrack, detector) -> tuple[tuple, float, dict] | None:
+    """Startbox über den Detektor: Kandidaten aus frühen Frames, Auswahl über die Hand (wie bei der Veränderungserkennung)."""
+    cands = prompt_candidates(video, track, detector)
+    best = select_candidate(cands, track)
+    if best is None:
+        return None
+    t_init = _first_clear_time(video, track, best.box, t_max=track.t[0] + 0.5 * (track.t[-1] - track.t[0]))
+    return best.box, t_init, {"n_candidates": len(cands), "strength": best.strength}
+
+
+def _match(dets, center: np.ndarray, size: float, gate: float, size_tol: float):
+    """Erkennung, die am besten zur erwarteten Position/Größe passt (oder None)."""
+    best, best_d = None, np.inf
+    for d in dets:
+        ratio = d.size / max(size, 1e-6)
+        if not (1 / (1 + size_tol) <= ratio <= 1 + size_tol):
+            continue
+        dist = np.linalg.norm(d.center - center)
+        if dist <= gate * size and dist < best_d:
+            best, best_d = d, dist
+    return best
+
+
+def _iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def track_object_detect(
+    video,
+    detector,
+    init_box,
+    init_t: float,
+    start: float = 0.0,
+    end: float | None = None,
+    stride: int = 1,
+    gate: float = 1.5,
+    size_tol: float = 0.35,
+    size_window: float = 1.5,
+    agree_iou: float = 0.3,
+    reseed_after: int = 5,
+    progress: bool = True,
+) -> ObjectTrack:
+    """Verfolgen mit CSRT, Prüfen mit dem Detektor.
+
+    CSRT liefert zeitlich glatte Boxen (wichtig für die Bewegungsmessung der Greiferkennung). Erkennungen pro Frame
+    schwanken dagegen, sobald die Hand das Objekt teilweise verdeckt (Box schrumpft auf den sichtbaren Teil oder
+    schließt die Finger ein). Der Detektor dient deshalb zur Kontrolle: Passt eine Erkennung (nahe, ähnliche Größe)
+    `reseed_after` Frames in Folge nicht zur Tracker-Box (IoU < `agree_iou`), ist der Tracker abgedriftet und wird auf
+    die Erkennung neu gesetzt – ebenso, wenn er das Objekt verliert. `detected` = Box durch eine Erkennung bestätigt.
+    Die Referenzgröße ist der Median der Erkennungen der letzten `size_window` Sekunden."""
+    from vidlearn.video.hands import video_info
+
+    width, height, fps, n_total = video_info(video)
+    scale = min(1.0, WORK_WIDTH / width)
+    tracker = None
+    box = np.asarray(init_box, float)
+    recent: list[tuple[float, float]] = [(init_t, float(np.sqrt(box[2] * box[3])))]  # (Zeit, Größe) der Erkennungen
+    last_det_t = init_t
+    disagree = 0
+    ts, idxs, valid, boxes, detected = [], [], [], [], []
+
+    def seed(small, b):
+        tr = cv2.TrackerCSRT.create()
+        tr.init(small, tuple(int(round(v * scale)) for v in b))
+        return tr
+
+    for idx, t, rgb in iter_frames(video, start, end, stride):
+        ok, confirmed = True, False
+        if t + 1e-6 >= init_t:
+            small = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            if tracker is None:
+                tracker = seed(small, box)
+                trk_ok = True
+            else:
+                trk_ok, b = tracker.update(small)
+                if trk_ok:
+                    box = np.asarray(b, float) / scale
+            ref_size = float(np.median([sz for tt, sz in recent if tt >= last_det_t - size_window]))
+            center = box[:2] + box[2:] / 2
+            m = _match(detector.detect(rgb), center, ref_size, gate if trk_ok else 3.0 * gate, size_tol)
+            if m is not None:
+                recent.append((t, m.size))
+                last_det_t = t
+                if trk_ok and _iou(box, m.box) >= agree_iou:
+                    confirmed, disagree = True, 0
+                else:
+                    disagree += 1
+                    if not trk_ok or disagree >= reseed_after:  # Tracker verloren/abgedriftet → neu aufsetzen
+                        box = np.asarray(m.box, float)
+                        tracker = seed(small, box)
+                        confirmed, disagree, trk_ok = True, 0, True
+            ok = trk_ok
+        ts.append(t)
+        idxs.append(idx)
+        valid.append(bool(ok))
+        boxes.append(box.copy())
+        detected.append(confirmed)
+        if progress and len(ts) % 50 == 0:
+            print(f"\r  Objektverfolgung (Prompt): Frame {idx}/{n_total}", end="", flush=True)
+    if progress:
+        print(f"\r  Objektverfolgung (Prompt): {len(ts)} Frames, davon {np.mean(detected):.0%} durch Erkennung bestätigt{' ' * 5}")
+    meta = {"init_box": [float(v) for v in init_box], "init_t": float(init_t), "start": start, "end": end, "stride": stride}
+    return ObjectTrack(
+        np.array(ts), np.array(idxs), np.array(valid), np.array(boxes), width, height, fps, meta, np.array(detected)
+    )

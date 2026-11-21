@@ -18,6 +18,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Objekterkennung per Text-Prompt (YOLOE-26). Ultralytics steht unter AGPL-3.0.
+# PyTorch mit CUDA vorher passend installieren (setup.ps1 erledigt das für RTX-50-Karten: cu128).
+detect = [
+    "ultralytics>=8.4",
+    # Textencoder-Tokenizer für YOLOE-Text-Prompts; Ultralytics würde ihn sonst beim ersten Aufruf
+    # selbst nachinstallieren (und einen Neustart verlangen).
+    "clip @ git+https://github.com/ultralytics/CLIP.git",
+]
 
 [tool.setuptools.packages.find]
 include = ["vidlearn*"]

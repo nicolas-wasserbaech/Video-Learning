@@ -221,3 +221,78 @@ def test_find_and_track_object_in_rendered_video(tmp_path):
     assert np.median(np.linalg.norm(obj.centers - truth["object_track"].centers, axis=1)) < 4
     g = grip_from_object(track, obj)
     assert len(g.segments) == 1 and abs(g.segments[0][0] - 2.5) < 0.25 and abs(g.segments[0][1] - 5.2) < 0.25
+
+
+# ------------------------------------------------------------------ Objekterkennung per Prompt (ohne echtes Modell)
+class _FakeDetector:
+    """Liefert pro Aufruf die wahre Würfelbox des nächsten Frames (außer in Verdeckungslücken) plus ein Störobjekt."""
+
+    def __init__(self, boxes, gaps=(), distractor=(40.0, 40.0, 30.0, 30.0), static_first=None):
+        self.boxes, self.gaps, self.distractor, self.i = boxes, gaps, distractor, 0
+        self.static_first = static_first  # für die Kandidatensuche: immer Frame 0 liefern
+
+    def detect(self, rgb):
+        from vidlearn.video.detector import Detection
+
+        i = 0 if self.static_first else self.i
+        self.i += 1
+        dets = [Detection(self.distractor, 0.9, "cube")]
+        if not any(a <= i < b for a, b in self.gaps):
+            dets.append(Detection(tuple(float(v) for v in self.boxes[i]), 0.6, "cube"))
+        return dets
+
+
+def test_prompt_candidates_pick_object_near_hand(tmp_path):
+    from vidlearn.video.objects import find_object_by_prompt
+    from vidlearn.video.synthetic import render_synthetic_video
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, seed=2)
+    path = tmp_path / "syn.mp4"
+    render_synthetic_video(track, truth, path, scale=1.0)
+    boxes = truth["object_track"].boxes
+    found = find_object_by_prompt(path, track, _FakeDetector(boxes, static_first=True))
+    assert found is not None
+    np.testing.assert_allclose(found[0], boxes[0], atol=1e-3)  # Würfel statt (höher bewertetem) Störobjekt
+
+
+def test_detect_and_bridge_tracking(tmp_path):
+    """CSRT verfolgt, der (Fake-)Detektor bestätigt; eine Erkennungslücke (verdeckt) wird vom Tracker überbrückt."""
+    from vidlearn.video.interaction import grip_from_object
+    from vidlearn.video.objects import track_object_detect
+    from vidlearn.video.synthetic import render_synthetic_video
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, seed=2)
+    path = tmp_path / "syn.mp4"
+    render_synthetic_video(track, truth, path, scale=1.0)
+    boxes = truth["object_track"].boxes
+    gap = (90, 110)  # 3,0–3,7 s: Objekt während des Tragens nicht erkannt (Hand verdeckt)
+    obj = track_object_detect(path, _FakeDetector(boxes, gaps=[gap]), boxes[0], 0.0, progress=False)
+    assert not obj.detected[gap[0] : gap[1]].any()  # in der Lücke nichts bestätigt …
+    assert obj.detected[: gap[0]].mean() > 0.9 and obj.detected[gap[1] :].mean() > 0.9  # … sonst fast immer
+    err = np.linalg.norm(obj.centers - truth["object_track"].centers, axis=1)
+    assert np.median(err) < 3.0 and err.max() < 10.0  # CSRT folgt dem Würfel, auch durch die Lücke
+    assert obj.valid.all()
+    g = grip_from_object(track, obj)
+    assert len(g.segments) == 1 and abs(g.segments[0][0] - 2.5) < 0.25 and abs(g.segments[0][1] - 5.2) < 0.25
+
+
+def test_tracker_reseeded_from_detection_after_drift(tmp_path):
+    """Startet der Tracker auf der falschen Stelle, korrigiert ihn die (Fake-)Erkennung nach wenigen Frames."""
+    from vidlearn.video.objects import track_object_detect
+    from vidlearn.video.synthetic import render_synthetic_video
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, seed=2)
+    path = tmp_path / "syn.mp4"
+    render_synthetic_video(track, truth, path, scale=1.0)
+    boxes = truth["object_track"].boxes
+    wrong = boxes[0] + np.array([40.0, 0.0, 0.0, 0.0])  # 40 px daneben (≈ 1,5 Objektgrößen, innerhalb des Suchfensters)
+    obj = track_object_detect(path, _FakeDetector(boxes), wrong, 0.0, progress=False)
+    err = np.linalg.norm(obj.centers - truth["object_track"].centers, axis=1)
+    assert err[0] > 20 and err[15:].max() < 6.0  # anfangs falsch, nach spätestens reseed_after Frames korrigiert
+
+
+def test_opencv_contrib_tracker_available():
+    """Ultralytics installiert opencv-python, das die Contrib-Variante (CSRT) überschreiben kann – siehe setup.ps1."""
+    import cv2
+
+    assert hasattr(cv2, "TrackerCSRT")
