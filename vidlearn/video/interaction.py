@@ -35,6 +35,44 @@ def _runs(mask):
     return _runs(mask)
 
 
+def object_speed(t: np.ndarray, centers: np.ndarray, size: float, valid: np.ndarray | None = None) -> np.ndarray:
+    """Geglättete Objektgeschwindigkeit [Objektgrößen/s] aus Boxmittelpunkten."""
+    n = len(t)
+    dt = float(np.median(np.diff(t))) if n > 1 else 1 / 30
+    c = np.asarray(centers, float).copy()
+    if valid is not None and not valid.all() and valid.any():
+        for j in range(2):
+            c[:, j] = np.interp(t, t[valid], c[valid, j])
+    c = _smooth(c, 0.05 / dt)
+    speed = np.r_[0.0, np.linalg.norm(np.diff(c, axis=0), axis=1) / dt] / size
+    return _smooth(speed, 0.04 / dt)
+
+
+def motion_onset(
+    t: np.ndarray, speed: np.ndarray, move_speed: float = 0.6, rest_speed: float = 0.15, min_rest: float = 0.4
+) -> float | None:
+    """Beginn der ersten deutlichen Bewegung: erster Frame über `move_speed`, zurückverfolgt bis zum Anlaufen.
+    Das Anlaufen ist erreicht, wenn das Objekt davor mindestens `min_rest` Sekunden unter `rest_speed` lag – kürzere
+    Einbrüche (z. B. langsames, stockendes Absetzen) gehören noch zur Bewegung. None, wenn sich nichts deutlich bewegt."""
+    above = np.flatnonzero(speed > move_speed)
+    if len(above) == 0:
+        return None
+    i = above[0]
+    start = i
+    while i > 0:
+        if speed[i - 1] > rest_speed:
+            i -= 1
+            start = i
+            continue
+        j = i - 1  # Ruhephase: wie lange?
+        while j > 0 and speed[j - 1] <= rest_speed:
+            j -= 1
+        if t[i - 1] - t[j] + (t[1] - t[0] if len(t) > 1 else 0) >= min_rest or j == 0:
+            break
+        i = j  # kurzer Einbruch → weiter zurück
+    return float(t[start])
+
+
 def grip_from_object(
     hand: HandTrack,
     obj: ObjectTrack,
@@ -52,13 +90,12 @@ def grip_from_object(
     n = len(obj)
     dt = float(np.median(np.diff(obj.t))) if n > 1 else 1 / 30
     size = obj.size
+    speed = object_speed(obj.t, obj.centers, size, obj.valid)
     c = obj.centers.astype(float)
     if not obj.valid.all() and obj.valid.any():
         for j in range(2):
             c[:, j] = np.interp(obj.t, obj.t[obj.valid], c[obj.valid, j])
     c = _smooth(c, 0.05 / dt)
-    speed = np.r_[0.0, np.linalg.norm(np.diff(c, axis=0), axis=1) / dt] / size
-    speed = _smooth(speed, 0.04 / dt)
 
     # Hand am Objekt: Abstand des nächsten Landmarks zur (vergrößerten) Objektbox
     near = np.zeros(n, bool)
@@ -101,3 +138,17 @@ def grip_from_object(
         closed[max(0, s - lead_n) : e] = True
         segments.append((float(obj.t[max(0, s - lead_n)]), float(obj.t[e - 1]), float(disp)))
     return ObjectGrip(closed, segments, speed, near, rejected)
+
+
+def grip_from_states(obj: ObjectTrack) -> ObjectGrip:
+    """Greifphasen aus einer Zustandsfolge (object_states): "in der Hand" (state == -1) = gegriffen."""
+    if obj.state is None:
+        raise ValueError("ObjectTrack ohne Zustandsfolge – grip_from_object verwenden.")
+    closed = obj.state == -1
+    c = obj.centers
+    size = obj.size
+    segments = []
+    for s, e in _runs(closed):
+        segments.append((float(obj.t[s]), float(obj.t[e - 1]), float(np.linalg.norm(c[min(e, len(c) - 1)] - c[max(s - 1, 0)]) / size)))
+    n = len(obj)
+    return ObjectGrip(closed, segments, np.zeros(n), np.zeros(n, bool), 0)

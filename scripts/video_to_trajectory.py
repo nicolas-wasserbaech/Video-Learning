@@ -6,7 +6,8 @@ bewertet das Ergebnis in der Simulation.
 
 Beispiele:
   python scripts/video_to_trajectory.py --synthetic --play                          # Vorführung ohne Video
-  python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 90 --preview --compare  # Kamera senkrecht von oben
+  python scripts/video_to_trajectory.py meinvideo.mp4 --preview --compare         # Kamera wird automatisch geschätzt
+  python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 90                     # Neigung von Hand vorgeben
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "rubik's cube"  # Objekt per Text-Prompt
   python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                 # Objekt per Maus markieren
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-box 640,570,190,225 --object-time 0
@@ -22,12 +23,15 @@ Objekt (--object):
   Ist der Detektor installiert, wird auch eine markierte/vorgegebene Box per Prompt weiterverfolgt.
 
 Tipps für eigene Aufnahmen: Kamera fest (Stativ/angelehnt), Hand und Objekt gut sichtbar, ein Objekt pro Clip;
-Kameraneigung mit --pitch angeben (30 = schräg gegenüber, 90 = senkrecht von oben).
+Kameraneigung und Bildwinkel werden aus dem Bild geschätzt (MoGe-2, Tischebene um das ruhende Objekt);
+--pitch/--fov übersteuern die Schätzung (30 = schräg gegenüber, 90 = senkrecht von oben).
 
 Ausgaben (Standard: data/from_video/<name>...):
   <name>.npz            Trajektorie (abspielbar mit scripts/play_trajectory.py)
   <name>_hands.npz      Zwischenergebnis der Handerkennung (Cache; mit --redetect neu berechnen)
+  <name>_detections.npz Objekterkennung auf allen Frames (Cache)
   <name>_object.npz     Zwischenergebnis der Objektverfolgung (Cache; wird bei anderem Prompt/Modus neu berechnet)
+  <name>_camera.json    geschätzte Kamerageometrie (Cache)
   <name>_preview.mp4    Video mit eingezeichneter Hand, Objekt und Greifzustand (--preview)
   <name>_compare.mp4    Video und Simulation nebeneinander (--compare)
 """
@@ -35,23 +39,20 @@ Ausgaben (Standard: data/from_video/<name>...):
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from vidlearn.paths import VIDEO_OUT_DIR
 from vidlearn.sim.env import TabletopEnv
-from vidlearn.sim.rollout import run_trajectory, save_video
-from vidlearn.video.hands import HandTrack, extract_hand_track
-from vidlearn.video.interaction import grip_from_object
+from vidlearn.sim.rollout import run_trajectory
+from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
 from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available
-from vidlearn.video.objects import (
-    ObjectTrack,
-    find_moved_object,
-    find_object_by_prompt,
-    select_object_interactive,
-    track_object,
-    track_object_detect,
-)
+from vidlearn.video.hands import HandTrack, extract_hand_track, video_info
+from vidlearn.video.interaction import grip_from_object, grip_from_states
+from vidlearn.video.object_states import FrameDetections, detect_all, refine_events, track_object_states_shots
+from vidlearn.video.shots import detect_shots, shot_ranges
+from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
 from vidlearn.video.preview import write_comparison, write_preview
 from vidlearn.video.retarget import RetargetConfig, retarget
 from vidlearn.video.synthetic import make_synthetic_track
@@ -87,10 +88,29 @@ def _make_detector(args):
     return det
 
 
-def load_or_track_object(video: Path, track: HandTrack, cache: Path, args) -> ObjectTrack | None:
-    """Startbox bestimmen (Vorgabe, Markierung, Prompt-Erkennung oder Veränderungserkennung) und Objekt verfolgen;
-    Ergebnis zwischenspeichern."""
-    wanted = {"object": args.object, "prompt": args.object_prompt, "model": args.detector_model}
+def load_or_detect(video: Path, det, cache: Path, args) -> FrameDetections:
+    """Objekterkennung auf allen Frames (zwischengespeichert; neu bei anderem Prompt/Modell/Ausschnitt)."""
+    if cache.exists() and not args.redetect:
+        dets = FrameDetections.load(cache)
+        m = dets.meta
+        if _same_range(m, args) and m.get("prompts") == det.prompts and m.get("model") == det.model_name:
+            print(f"Objekterkennung aus Cache: {cache}")
+            return dets
+    print("Objekterkennung auf allen Frames ...")
+    dets = detect_all(video, det, start=args.start, end=args.end, stride=args.stride)
+    dets.save(cache)
+    return dets
+
+
+def load_or_track_object(video: Path, track: HandTrack, out: Path, args, ranges=None) -> ObjectTrack | None:
+    """Objekt bestimmen und verfolgen; Ergebnis zwischenspeichern.
+
+    Mit Detektor: Erkennung auf allen Frames → Zustandsfolge (ruht / in der Hand) per Viterbi mit physikalischen
+    Regeln → Zeitpunkte lokal verfeinern. Ohne Detektor bzw. ohne Treffer: Veränderungserkennung + CSRT."""
+    cache = out.with_name(f"{out.stem}_object.npz")
+    # "version" ändern, wenn sich die Verfolgung grundlegend ändert – alte Caches werden dann neu berechnet
+    wanted = {"object": args.object, "prompt": args.object_prompt, "model": args.detector_model, "version": 3,
+              "shots": [list(r) for r in (ranges or [(0, len(track))])]}
     manual = bool(args.object_box) or args.object == "mark"
     if not manual and cache.exists() and not args.redetect:
         obj = ObjectTrack.load(cache)
@@ -100,7 +120,7 @@ def load_or_track_object(video: Path, track: HandTrack, cache: Path, args) -> Ob
 
     det = _make_detector(args)
     t_ref = args.object_time if args.object_time is not None else args.start
-    found = None
+    found, method = None, None
     if args.object_box:
         found, method = (tuple(float(v) for v in args.object_box.split(",")), t_ref), "vorgegeben"
     elif args.object == "mark":
@@ -108,13 +128,24 @@ def load_or_track_object(video: Path, track: HandTrack, cache: Path, args) -> Ob
         if found is None:
             print("Keine Markierung – Objektverfolgung übersprungen.")
             return None
-    if found is None and det is not None:
-        print(f"Suche '{args.object_prompt}' per Objekterkennung ...")
-        res = find_object_by_prompt(video, track, det)
+
+    if det is not None:
+        dets = load_or_detect(video, det, out.with_name(f"{out.stem}_detections.npz"), args)
+        width, height, fps, _ = video_info(video)
+        res = track_object_states_shots(dets, track, (width, height), fps, ranges or [(0, len(track))],
+                                        start_box=found[0] if found else None)  # fmt: skip
         if res is not None:
-            found, method = res[:2], "prompt"
-        else:
-            print("  Objekterkennung fand kein passendes Objekt in Handnähe.")
+            refine_events(video, res, dets)
+            obj = res.track
+            obj.meta.update(wanted, method="Zustände" + (f", {method}" if method else ""))
+            p0 = res.places[res.start_place]
+            print(f"Objekt: Startort {[round(v) for v in p0.box]}, {len(res.places)} Orte erkannt")
+            for kind, te, k in res.events:
+                print(f"  {kind:9s} bei {te:5.2f} s  (Ort {[round(v) for v in res.places[k].center]})")
+            obj.save(cache)
+            return obj
+        print("  Kein greifbares Objekt in Handnähe erkannt – Rückfall auf Veränderungserkennung.")
+
     if found is None and args.object in ("auto", "change"):
         print("Suche das bewegte Objekt über Veränderungserkennung ...")
         res = find_moved_object(video, track)
@@ -123,16 +154,51 @@ def load_or_track_object(video: Path, track: HandTrack, cache: Path, args) -> Ob
     if found is None:
         print("Kein Objekt gefunden – mit --object mark von Hand markieren oder --object-prompt anpassen.")
         return None
-
     box, t_init = found
     print(f"Objekt ({method}): Box {[round(v) for v in box]} bei t = {t_init:.2f} s")
-    if det is not None:
-        obj = track_object_detect(video, det, box, t_init, start=args.start, end=args.end, stride=args.stride)
-    else:
-        obj = track_object(video, box, t_init, start=args.start, end=args.end, stride=args.stride)
+    obj = track_object(video, box, t_init, start=args.start, end=args.end, stride=args.stride)
     obj.meta.update(wanted, method=method)
     obj.save(cache)
     return obj
+
+
+def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, args, ranges) -> list[CameraEstimate | None]:
+    """Kamerageometrie (Neigung, Rollen, Bildwinkel) je Einstellung automatisch schätzen; Cache <name>_camera.json."""
+    cache = out.with_name(f"{out.stem}_camera.json")
+    key = {"object_cache": obj_signature(obj), "shots": [list(r) for r in ranges]}
+    if cache.exists() and not args.redetect:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if all(data.get(k) == v for k, v in key.items()):
+            print(f"Kamerageometrie aus Cache: {cache}")
+            return [CameraEstimate(**c) if c else None for c in data["cameras"]]
+    if not geometry_available():
+        print("WARNUNG: Kamerageometrie-Schätzung nicht installiert (MoGe) – Neigung 30° angenommen, mit --pitch angeben.")
+        return [None] * len(ranges)
+    print(f"Schätze Kamerageometrie (MoGe-2) für {len(ranges)} Einstellung(en) ...")
+    est = GeometryEstimator()
+    cams = []
+    for i, r in enumerate(ranges):
+        if track.valid[r[0] : r[1]].sum() < 3:  # z. B. schwarzer Vorspann, Zwischenschnitt ohne Hand
+            print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): keine Hand – übersprungen")
+            cams.append(None)
+            continue
+        cam = estimate_camera(video, track, obj, est, frame_range=r)
+        if cam is None:
+            print(f"  Einstellung {i + 1}: keine geeigneten Bilder – Neigung 30° angenommen (mit --pitch angeben).")
+        else:
+            print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): Neigung {cam.pitch_deg:.1f}°, "
+                  f"Rollen {cam.roll_deg:.1f}°, Bildwinkel {cam.fov_deg:.1f}° ({cam.inlier_ratio * 100:.0f} % Ebenenpunkte)")  # fmt: skip
+        cams.append(cam)
+    cache.write_text(json.dumps({**key, "cameras": [c.to_dict() if c else None for c in cams]}, indent=1), encoding="utf-8")
+    return cams
+
+
+def obj_signature(obj) -> list | None:
+    """Kennung der Objektverfolgung, von der die Kameraschätzung abhängt (Ruhezeiten/Boxen)."""
+    if obj is None:
+        return None
+    return [len(obj), round(float(obj.t[0]), 3), round(float(obj.t[-1]), 3), str(obj.meta.get("method")),
+            [round(float(v), 1) for v in obj.boxes[0]]]  # fmt: skip
 
 
 def main() -> int:
@@ -155,8 +221,8 @@ def main() -> int:
     g.add_argument("--object-time", type=float, help="Zeitpunkt [s], zu dem --object-box / die Markierung gilt")
     g = ap.add_argument_group("Kamera & Retargeting")
     g.add_argument("--task", default="pick_place", choices=["pick_place", "stack"])
-    g.add_argument("--pitch", type=float, default=30.0, help="Kameraneigung nach unten [Grad]")
-    g.add_argument("--fov", type=float, default=66.0, help="Bildwinkel entlang der längeren Bildseite [Grad]")
+    g.add_argument("--pitch", default="auto", help="Kameraneigung nach unten [Grad] oder auto (aus dem Bild geschätzt)")
+    g.add_argument("--fov", default="auto", help="Bildwinkel entlang der längeren Bildseite [Grad] oder auto")
     g.add_argument("--mirror", action="store_true", help="Video ist gespiegelt (Selfie-Kamera)")
     g.add_argument("--orientation", default="fixed", choices=["fixed", "yaw"], help="Handdrehung übernehmen (yaw)?")
     g.add_argument("--scale", type=float, default=1.0, help="Maßstab Mensch → Roboter")
@@ -168,19 +234,23 @@ def main() -> int:
     g = ap.add_argument_group("Ausgabe")
     g.add_argument("--preview", action="store_true", help="Video mit eingezeichneter Hand erzeugen")
     g.add_argument("--compare", action="store_true", help="Video und Simulation nebeneinander erzeugen")
-    g.add_argument("--camera", default="auto", help="Sim-Kamera für --compare (auto: overhead bei --pitch >= 60, sonst front)")
+    g.add_argument("--camera", default="auto", help="Sim-Kamera für --compare (auto: overhead bei Neigung >= 60°, sonst front)")
     g.add_argument("--play", action="store_true", help="Ergebnis im Viewer abspielen")
     g.add_argument("--speed", type=float, default=1.0, help="Abspielgeschwindigkeit im Viewer")
     args = ap.parse_args()
 
     if args.synthetic == (args.video is not None):
         ap.error("Entweder eine Videodatei oder --synthetic angeben.")
+    pitch = None if str(args.pitch).lower() == "auto" else float(args.pitch)
+    fov = None if str(args.fov).lower() == "auto" else float(args.fov)
+    camera = None
 
     obj = None
+    ranges = None
     if args.synthetic:
         name = "synthetic"
         video = None
-        track, truth = make_synthetic_track(pitch_deg=args.pitch, fov_deg=args.fov, noise_px=2.0, noise_m=0.003, drop_rate=0.1)
+        track, truth = make_synthetic_track(pitch_deg=pitch or 30.0, fov_deg=fov or 66.0, noise_px=2.0, noise_m=0.003, drop_rate=0.1)
         if args.object != "none":
             obj = truth["object_track"]
         print("Synthetische Handbewegung erzeugt (Greifen bei A, Ablegen bei B, mit Rauschen und Aussetzern).")
@@ -192,12 +262,21 @@ def main() -> int:
     out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
     if video is not None:
         track = load_or_extract(video, out.with_name(f"{out.stem}_hands.npz"), args)
+        shots = detect_shots(video, args.start, args.end)
+        ranges = shot_ranges(shots, track.t)
+        if len(ranges) > 1:
+            print(f"{len(ranges)} Einstellungen (Schnitte bei " + ", ".join(f"{track.t[a]:.1f} s" for a, _ in ranges[1:]) + ")")
         if args.object != "none" or args.object_box:
-            obj = load_or_track_object(video, track, out.with_name(f"{out.stem}_object.npz"), args)
+            obj = load_or_track_object(video, track, out, args, ranges)
+
+    cameras = None
+    if video is not None and pitch is None:
+        cameras = load_or_estimate_cameras(video, track, obj, out, args, ranges)
+        camera = next((c for c in cameras if c is not None), None)
 
     closed, source = None, "Daumen-Zeigefinger-Abstand"
     if obj is not None:
-        grip = grip_from_object(track, obj)
+        grip = grip_from_states(obj) if obj.state is not None else grip_from_object(track, obj)
         if grip.segments:
             closed, source = grip.closed, f"Objektbewegung ({obj.meta.get('method', '?')})"
             phases = ", ".join(f"{a:.1f}-{b:.1f} s" for a, b, _ in grip.segments)
@@ -206,13 +285,16 @@ def main() -> int:
             print("Objekt verfolgt, aber keine Tragebewegung erkannt – Greifen über Daumen-Zeigefinger-Abstand.")
 
     cfg = RetargetConfig(
-        task=args.task, fov_deg=args.fov, pitch_deg=args.pitch, mirror=args.mirror, orientation=args.orientation,
+        task=args.task, fov_deg=fov or (camera.fov_deg if camera else 66.0),
+        pitch_deg=pitch if pitch is not None else (camera.pitch_deg if camera else 30.0),
+        mirror=args.mirror, orientation=args.orientation,
         scale=args.scale, fit_workspace=not args.no_fit, time_scale=args.time_scale,
         grip_threshold=args.grip_threshold / 100 if args.grip_threshold else None, grip_pause=args.grip_pause,
         contact_fix=not args.no_contact_fix,
     )  # fmt: skip
     try:
-        res = retarget(track, cfg, closed_override=closed, grip_source=source)
+        res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera,
+                       shots=ranges if video is not None else None, cameras=cameras)  # fmt: skip
     except ValueError as e:
         print(f"FEHLER: {e}")
         return 1
@@ -225,8 +307,8 @@ def main() -> int:
     env = TabletopEnv(task=cfg.task, render_mode=None, max_steps=None)
     env.reset(seed=0, options=traj.meta.get("scene"))
     frames: list | None = [] if args.compare else None
-    camera = args.camera if args.camera != "auto" else ("overhead" if args.pitch >= 60 else "front")
-    result = run_trajectory(env, traj, hold_s=1.0, record=frames, record_camera=camera)
+    sim_cam = args.camera if args.camera != "auto" else ("overhead" if cfg.pitch_deg >= 60 else "front")
+    result = run_trajectory(env, traj, hold_s=1.0, record=frames, record_camera=sim_cam)
     print(f"Simulation: {result.summary()}")
     env.close()
 

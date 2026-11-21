@@ -296,3 +296,224 @@ def test_opencv_contrib_tracker_available():
     import cv2
 
     assert hasattr(cv2, "TrackerCSRT")
+
+
+# ------------------------------------------------------------------ Objektzustände (Viterbi mit physikalischen Regeln)
+def _synthetic_detections(track, truth, distractor_offset=(1.8, 0.0), distractor_mix=0.45, seed=0):
+    """Erkennungen wie im Figur-Video: Objekt bei A sichtbar, beim Tragen verdeckt (nur kurz an der Hand sichtbar),
+    danach bei B mit anderem Seitenverhältnis; dazu ein ruhendes Störobjekt neben B, farblich ähnlich."""
+    from vidlearn.video.object_states import N_HIST, FrameDetections
+
+    rng = np.random.default_rng(seed)
+    obj = truth["object_track"]
+    size = float(np.median(np.sqrt(obj.boxes[:, 2] * obj.boxes[:, 3])))
+    h_obj = rng.dirichlet(np.ones(N_HIST) * 0.3).astype(np.float32)
+    h_final = (0.75 * h_obj + 0.25 * rng.dirichlet(np.ones(N_HIST))).astype(np.float32)
+    h_dist = ((1 - distractor_mix) * h_obj + distractor_mix * rng.dirichlet(np.ones(N_HIST) * 0.3)).astype(np.float32)
+    B_box = obj.boxes[-1]
+    final_box = np.array([B_box[0] + 0.2 * size, B_box[1] - 0.3 * size, 0.6 * B_box[2], 1.6 * B_box[3]])  # "steht"
+    dist_box = B_box + np.array([distractor_offset[0] * size, distractor_offset[1] * size, 0, 0])
+    rows = []
+    for i, t in enumerate(track.t):
+        if t < 2.4:
+            rows.append((i, obj.boxes[i], 0.5, h_obj))
+        elif t < 5.2:
+            if 3.0 < t < 3.2:  # kurz in der Hand sichtbar
+                rows.append((i, obj.boxes[i], 0.2, h_obj))
+        elif t > 5.6:
+            rows.append((i, final_box, 0.4, h_final))
+        rows.append((i, dist_box, 0.6, h_dist))  # Störobjekt durchgehend
+    fr = np.array([r[0] for r in rows])
+    box = np.array([r[1] for r in rows], float)
+    center = box[:, :2] + box[:, 2:] / 2
+    dets = FrameDetections(track.t.copy(), fr, box, center, np.array([r[2] for r in rows]), np.zeros(len(rows), int),
+                           np.array([r[3] for r in rows]), {"prompts": ["x"], "start": 0.0, "end": None, "stride": 1})  # fmt: skip
+    return dets, final_box, dist_box
+
+
+def test_object_states_follow_object_not_distractor():
+    from vidlearn.video.object_states import hist_distance, track_object_states
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, seed=2)
+    dets, final_box, dist_box = _synthetic_detections(track, truth)
+    h0 = dets.hist[0]
+    assert 0.3 < hist_distance(h0, dets.hist[dets.score == 0.6][0]) < 0.55  # Störobjekt liegt unter der Farbgrenze
+    res = track_object_states(dets, track, (640, 360), 30.0)
+    assert res is not None
+    kinds = [e[0] for e in res.events]
+    assert kinds == ["greifen", "loslassen"]
+    # rohe Viterbi-Zeiten (ohne refine_events, das Videobilder braucht): Wahrheit 2,5 s / 5,2 s, ±0,7 s
+    assert 2.0 < res.events[0][1] < 3.2 and 4.5 < res.events[1][1] < 5.9
+    np.testing.assert_allclose(res.track.boxes[-1], final_box, atol=1e-6)  # stehendes Objekt, nicht das Störobjekt
+    closed = res.track.state == -1
+    t = track.t
+    assert closed[(t > 3.2) & (t < 4.5)].all() and not closed[t < 2.0].any() and not closed[t > 6.0].any()
+
+
+def test_object_states_reject_place_seen_only_with_hand():
+    """Ein Ort, an dem das Objekt nur zusammen mit der Hand gesehen wird (Hand hält es in der Luft), ist kein Ablageort."""
+    from vidlearn.video.object_states import FrameDetections, track_object_states
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, seed=2)
+    dets, final_box, _ = _synthetic_detections(track, truth, distractor_offset=(6.0, 6.0))
+    obj = truth["object_track"]
+    hover = (track.t > 3.5) & (track.t < 4.3)  # Hand "schwebt" mit dem Objekt: Erkennungen ortsfest an der Hand
+    i0 = int(np.flatnonzero(hover)[0])
+    extra_fr = np.flatnonzero(hover)
+    extra_box = np.repeat(obj.boxes[i0][None], len(extra_fr), 0)
+    dets = FrameDetections(
+        dets.t, np.r_[dets.frame, extra_fr], np.r_[dets.box, extra_box], np.r_[dets.center, extra_box[:, :2] + extra_box[:, 2:] / 2],
+        np.r_[dets.score, np.full(len(extra_fr), 0.5)], np.r_[dets.label, np.zeros(len(extra_fr), int)],
+        np.r_[dets.hist, np.repeat(dets.hist[:1], len(extra_fr), 0)], dets.meta,
+    )  # fmt: skip
+    res = track_object_states(dets, track, (640, 360), 30.0)
+    assert [e[0] for e in res.events] == ["greifen", "loslassen"]
+    np.testing.assert_allclose(res.track.boxes[-1], final_box, atol=1e-6)
+
+
+def test_truncated_hand_depth_is_interpolated():
+    """Hand am Bildrand abgeschnitten → kleiner gemessen → falsche Tiefe. Retargeting darf dort nicht 'abstürzen'."""
+    from vidlearn.video.interaction import grip_from_object
+
+    track, truth = make_synthetic_track(noise_px=0.5, seed=7)
+    closed = grip_from_object(track, truth["object_track"]).closed
+    clean = retarget(track, closed_override=closed)
+    bad = (track.t > 3.6) & (track.t < 4.2)  # während des Tragens
+    track.world_lm[bad] *= 0.6  # Hand wirkt kleiner → weiter weg
+    track.image_lm[bad, 20, 0] = 0.0  # ein Landmark am linken Bildrand
+    res = retarget(track, closed_override=closed)
+    z_clean, z = clean.trajectory.actions[:, 2], res.trajectory.actions[:, 2]
+    n = min(len(z), len(z_clean))
+    assert np.max(np.abs(z[:n] - z_clean[:n])) < 0.02  # ohne Korrektur: Sturz um viele cm
+    assert any("abgeschnitten" in w for w in res.report["warnings"]) or bad.mean() <= 0.1
+
+
+# ------------------------------------------------------------------ Kamerageometrie (Meilenstein 2)
+def _geometry_ready() -> bool:
+    from vidlearn.video.camera import geometry_available
+
+    return geometry_available()
+
+
+@pytest.mark.parametrize("pitch", [20.0, 45.0, 70.0, 90.0])
+def test_table_rotation_matches_pitch_convention(pitch):
+    """Allgemeine Drehung aus Normale + Vorwärtsrichtung entspricht der bisherigen Neigungs-Konvention."""
+    from vidlearn.video.camera import pitch_roll, table_rotation
+
+    R_old = cam_to_table_rotation(pitch)  # Kamera → Tisch
+    normal, forward = R_old[2], R_old[0]  # Tisch-oben und Tisch-x im Kameraframe
+    np.testing.assert_allclose(table_rotation(normal, forward), R_old, atol=1e-9)
+    assert pitch_roll(normal)[0] == pytest.approx(pitch, abs=1e-6)
+
+
+def test_fit_plane_with_outliers():
+    from vidlearn.video.camera import fit_plane
+
+    rng = np.random.default_rng(0)
+    n_true = np.array([0.0, -0.6, -0.8])
+    c_true = 0.5
+    xy = rng.uniform(-0.3, 0.3, (2000, 2))
+    u = np.cross(n_true, [1.0, 0.0, 0.0])
+    u /= np.linalg.norm(u)
+    v = np.cross(n_true, u)
+    pts = -c_true * n_true + xy[:, :1] * u + xy[:, 1:] * v + rng.normal(0, 0.002, (2000, 3))
+    pts[:400] += rng.uniform(-0.2, 0.2, (400, 3))  # 20 % Ausreißer (Objekte, Hand)
+    n, c, ratio = fit_plane(pts)
+    assert np.degrees(np.arccos(np.clip(n @ n_true, -1, 1))) < 1.0
+    assert c == pytest.approx(c_true, abs=0.01) and ratio > 0.7
+
+
+def test_retarget_with_camera_estimate_equals_pitch_path():
+    """Mit einer (hier exakten) Kameraschätzung liefert retarget dasselbe wie mit der passenden Neigung."""
+    from vidlearn.video.camera import CameraEstimate
+    from vidlearn.video.interaction import grip_from_object
+
+    track, truth = make_synthetic_track(pitch_deg=45.0, noise_px=0.5, seed=4)
+    closed = grip_from_object(track, truth["object_track"]).closed
+    K = Intrinsics.from_fov(track.width, track.height, 66.0)
+    R = cam_to_table_rotation(45.0)
+    cam = CameraEstimate(K.fx, K.fy, K.cx, K.cy, R[2].tolist(), 0.9, R.tolist(), 45.0, 0.0, 66.0, [0.0], 1.0)
+    a = retarget(track, RetargetConfig(pitch_deg=45.0), closed_override=closed)
+    b = retarget(track, RetargetConfig(), closed_override=closed, camera=cam)
+    np.testing.assert_allclose(a.trajectory.actions, b.trajectory.actions, atol=1e-6)
+    assert "automatisch" in b.report["camera"]
+
+
+@pytest.mark.skipif(not _geometry_ready(), reason="MoGe nicht installiert (Extra [geometry])")
+def test_pitch_estimation_on_rendered_scene():
+    """MuJoCo-Szene aus Kameras bekannter Neigung rendern; Schätzung auf ±6° genau (Tisch mit Textur – auf einer
+    völlig strukturlosen Fläche fehlen jegliche Perspektivhinweise)."""
+    import mujoco
+
+    from vidlearn.sim.env import TabletopEnv
+    from vidlearn.video.camera import GeometryEstimator, pitch_roll, plane_from_image
+
+    env = TabletopEnv(task="pick_place")
+    env.reset(seed=0, options={"cubes": {"red": [0.48, 0.0, 0.0], "blue": [0.62, 0.25, 0.0]}, "goal": [0.4, 0.2, 0.0]})
+    m = env.model
+    m.geom_matid[m.geom("table").id] = m.material("floor_mat").id
+    renderer = mujoco.Renderer(m, 480, 640)
+    f = 240 / np.tan(np.radians(m.vis.global_.fovy / 2))
+    est = GeometryEstimator()
+    for pitch in (20, 50, 80):
+        cam = mujoco.MjvCamera()
+        cam.lookat[:] = [0.48, 0.0, 0.025]
+        cam.distance, cam.azimuth, cam.elevation = 0.7, 180, -pitch
+        renderer.update_scene(env.data, camera=cam)
+        s = f * 0.05 / 0.7 * 1.6
+        res = plane_from_image(est, renderer.render().copy(), (320 - s / 2, 240 - s / 2, s, s))
+        assert abs(pitch_roll(res[0])[0] - pitch) < 6.0
+
+
+# ------------------------------------------------------------------ Schnitte (Meilenstein 3)
+def _cam_estimate(K, R):
+    from vidlearn.video.camera import CameraEstimate, pitch_roll
+
+    pitch, roll = pitch_roll(R[2])
+    return CameraEstimate(K.fx, K.fy, K.cx, K.cy, R[2].tolist(), 1.0, R.tolist(), pitch, roll, 66.0, [0.0], 1.0)
+
+
+@pytest.mark.parametrize("t_cut", [1.5, 3.6, 6.0])  # Schnitt vor dem Greifen, beim Tragen, nach dem Ablegen
+def test_cut_between_camera_views_gives_same_trajectory(t_cut):
+    """Gleiche Bewegung, ab t_cut aus einer zweiten Kamera (70° statt 30° Neigung) gefilmt: Mit je einer Kamera pro
+    Einstellung entsteht im Tischframe dieselbe Roboterbahn wie ohne Schnitt. (Die zweite Kamera ist so weit weg,
+    dass die Hand im Bild bleibt – sonst greift gewollt die Tiefen-Interpolation für abgeschnittene Hände.)"""
+    t_rel = lambda tr: tr.t  # noqa: E731
+    ref_track, ref = make_synthetic_track(noise_px=0.5, seed=6)
+    cut_track, cut = make_synthetic_track(noise_px=0.5, seed=6, second_camera=(t_cut, 70.0, 0.9))
+    closed = (t_rel(ref_track) >= 2.5) & (t_rel(ref_track) <= 5.2)
+    cams = [_cam_estimate(cut["K"], R) for R, _ in cut["cameras"]]
+    # Gleiche Glättung in alle Richtungen: Normalerweise wird die (verrauschtere) Tiefe stärker geglättet – "Tiefe"
+    # ist aber je Kamera eine andere Raumrichtung, das würde die beiden Bahnen gewollt unterschiedlich machen.
+    cfg = RetargetConfig(smooth_depth=0.04)
+    a = retarget(ref_track, cfg, closed_override=closed, camera=_cam_estimate(ref["K"], ref["cameras"][0][0]))
+    b = retarget(cut_track, cfg, closed_override=closed, shots=cut["shots"], cameras=cams)
+    assert b.report["shots"] == 2
+    n = min(len(a.trajectory), len(b.trajectory))
+    dev = np.linalg.norm(a.trajectory.actions[:n, :3] - b.trajectory.actions[:n, :3], axis=1)
+    assert np.median(dev) < 0.003 and dev.max() < 0.015
+    np.testing.assert_allclose(_scene_offset(b), _scene_offset(a), atol=0.01)
+    assert _run_in_sim(b).success
+
+
+def test_shot_detection_finds_cut(tmp_path):
+    """Zwei Sim-Kameraansichten aneinandergehängt: der Schnitt wird auf ±1 Frame gefunden."""
+    import imageio.v2 as imageio
+
+    from vidlearn.sim.env import TabletopEnv
+    from vidlearn.video.shots import detect_shots, shots_available
+
+    if not shots_available():
+        pytest.skip("PySceneDetect nicht installiert")
+    env = TabletopEnv(task="pick_place", control_mode="joint_pos")
+    env.reset(seed=1)
+    frames = []
+    for cam in ("front", "overhead"):
+        for i in range(30):
+            a = np.append(env.q_cmd + 0.01 * np.sin(i / 5), 0.0)  # leichte Bewegung
+            env.step(a)
+            frames.append(env.render_rgb(cam, (240, 320)))
+    path = tmp_path / "cut.mp4"
+    imageio.mimwrite(path, frames, fps=30, macro_block_size=1)
+    shots = detect_shots(path)
+    assert len(shots) == 2 and abs(shots[1][0] * 30 - 30) <= 1

@@ -32,7 +32,8 @@ py -3.13 -m venv .venv
 .venv\Scripts\python -m pytest -q                # alle Tests sollten grün sein
 ```
 
-Lizenzhinweis: Die Objekterkennung nutzt [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOE-26),
+Lizenzhinweise: Kamerageometrie über [MoGe-2](https://github.com/microsoft/moge) (MIT), Schnitterkennung über
+[PySceneDetect](https://www.scenedetect.com/) (BSD-3). Die Objekterkennung nutzt [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOE-26),
 das unter **AGPL-3.0** steht – für private Forschung unproblematisch, bei Veröffentlichung/Weitergabe beachten.
 
 Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivieren: `.venv\Scripts\activate`).
@@ -60,64 +61,72 @@ Roboter oben im Bild – passt zu Draufsicht-Videos), `wrist` (am Greifer).
 ## Phase 2: Video → Handbahn → Roboter
 
 ```powershell
-python scripts/video_to_trajectory.py --synthetic --play                                     # Vorführung ohne Video
-python scripts/video_to_trajectory.py Trainings_Videos/Video_1.mp4 --pitch 90 --preview --compare   # Draufsicht
-python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 35 --start 2 --end 12 --play     # schräg gegenüber
-python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "mug"                   # anderes Objekt per Prompt
-python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                           # Objekt per Maus markieren
-python scripts/play_trajectory.py data/from_video/Video_1.npz                               # später erneut abspielen
+.venv\Scripts\python scripts\video_to_trajectory.py --synthetic --play                                  # Vorführung ohne Video
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_1.mp4 --preview --compare             # alles automatisch
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_30Grad.mp4 --pitch 30 --preview --compare # Neigung vorgeben
+.venv\Scripts\python scripts\video_to_trajectory.py meinvideo.mp4 --object-prompt "mug,cup"            # anderes Objekt
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_1_Figure.mp4 --object-prompt "action figure,toy figure,figurine,small figurine"
+.venv\Scripts\python scripts\video_to_trajectory.py meinvideo.mp4 --start 2 --end 12 --play            # Ausschnitt + Viewer
+.venv\Scripts\python scripts\video_to_trajectory.py meinvideo.mp4 --object mark                        # Objekt per Maus markieren
+.venv\Scripts\python scripts\play_trajectory.py data\from_video\Video_1.npz                            # später erneut abspielen
 ```
 
 Ablauf:
-1. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
+1. **Schnitte erkennen** (PySceneDetect): Jede Einstellung wird für sich ausgewertet (eigene Kamera, eigene
+   Objektorte). Einstellungen ohne Hand (z. B. schwarzer Vorspann) werden übersprungen.
+2. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
    Bei zwei Händen wird automatisch die aktivere gewählt (`--hand left|right` erzwingt eine).
-2. **Objekt finden und verfolgen** (`--object auto`, Standard):
-   - **Per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
-     `toy cube,rubik's cube,puzzle cube,cube`): Open-Vocabulary-Erkennung mit **YOLOE-26**. Von den erkannten
-     Objekten wird das genommen, dem sich die Hand nähert. Ein CSRT-Tracker verfolgt es (zeitlich glatte Boxen für
-     die Bewegungsmessung), der Detektor bestätigt die Box in jedem Frame und setzt den Tracker neu, wenn er
-     abdriftet oder das Objekt verliert. Funktioniert aus beliebiger Perspektive, auch wenn das Objekt am Ende
-     wieder am selben Ort liegt. Mehrere Umschreibungen sind wichtig: „cube“ allein erkennt den bunten Würfel von
-     oben kaum, „toy cube“ ist schräg stark, „rubik's cube“ von oben. Für andere Objekte z. B. `--object-prompt "mug,cup"`.
-   - **Rückfall** ohne Treffer bzw. ohne installierten Detektor (`--object change`): Bildbereich, der sich
-     zwischen Clipanfang und -ende verändert hat und den die Hand berührt (feste Kamera nötig).
-   - Manuell: `--object mark` (Rechteck ziehen) oder `--object-box x,y,w,h --object-time s`.
-3. **Greifen erkennen:** gegriffen ist, solange sich das Objekt bewegt und die Hand dran ist (vom Anlaufen bis
-   zur anhaltenden Ruhe). Das funktioniert unabhängig von der Griffart. Ohne Objekt (`--object none`) wird der
-   Daumen-Zeigefinger-Abstand verwendet – das klappt nur beim Pinzettengriff.
-4. **3D-Rekonstruktion:** Aus 2D-Bildpunkten und metrischer Handform wird pro Frame die Position der Hand
-   im Kameraraum bestimmt (lineares Ausgleichsproblem, Bildwinkel `--fov`). Greifpunkt = Mitte zwischen
-   Daumen- und Zeigefingerspitze.
-5. **Retargeting:** Kamera → Tischkoordinaten (Kameraneigung `--pitch`: 30 = schräg gegenüber, 90 = senkrecht
-   von oben), erster Greifpunkt → Würfelposition, letzter Ablegepunkt → Zielzone (Szene wird nachgestellt und
-   in der Trajektorie gespeichert). Dazu Anpassungen an den Roboter:
-   - Höhenkorrektur an allen Greif-/Ablegepunkten (dort steht das Objekt auf dem Tisch)
+3. **Objekt finden und verfolgen** (`--object auto`, Standard):
+   - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
+     `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
+     wichtig: „cube“ allein erkennt den bunten Würfel von oben kaum.
+   - **Zustandsfolge mit physikalischen Regeln** (Viterbi über den ganzen Clip): Pro Frame ruht das Objekt an
+     einem Ort oder ist in der Hand. Es bewegt sich nur mit der Hand, springt nie zwischen Ruheorten, ein Ort ist
+     nach dem Greifen leer und vor dem Ablegen frei, ein Ruheort muss einmal *ohne* Hand sichtbar sein, und das
+     Farbprofil muss zum Objekt passen. Startobjekt = anfangs da, von der Hand angesteuert, am Ende verschwunden.
+     In der Hand (verdeckt) folgt das Objekt der Hand. So wird z. B. eine liegend gegriffene und stehend
+     abgestellte Figur richtig verfolgt und nicht mit der danebenliegenden Maus verwechselt.
+   - **Zeitpunkte verfeinern:** Greifen/Ablegen werden lokal mit einem Tracker an der tatsächlichen
+     Objektbewegung ausgerichtet (vorwärts ab dem letzten freien Blick, rückwärts ab dem ersten freien Blick).
+   - Rückfall ohne Detektor/Treffer: Veränderungserkennung (`--object change`); manuell: `--object mark` oder
+     `--object-box x,y,w,h --object-time s`. Ohne Objekt (`--object none`): Daumen-Zeigefinger-Abstand.
+4. **Kamerageometrie automatisch** (MoGe-2, pro Einstellung): Bildwinkel und Tischebene (RANSAC in der
+   3D-Punktwolke um das ruhende Objekt) → Neigung und Rollen; „vorwärts“ = Richtung des Unterarms (die Person
+   steht beim Roboterfuß). `--pitch`/`--fov` übersteuern die Schätzung.
+5. **3D-Rekonstruktion:** Aus 2D-Bildpunkten und metrischer Handform wird pro Frame die Position der Hand
+   im Kameraraum bestimmt (lineares Ausgleichsproblem). Greifpunkt = Mitte zwischen Daumen- und
+   Zeigefingerspitze. Ist die Hand am Bildrand abgeschnitten, wird die Tiefe aus den Nachbarframes interpoliert.
+6. **Retargeting:** Kamera → Tischkoordinaten, an Schnitten stetig verbunden; erster Greifpunkt →
+   Würfelposition, letzter Ablegepunkt → Zielzone (Szene wird nachgestellt und gespeichert). Anpassungen an den Roboter:
+   - Höhenkorrektur an allen Greif-/Ablegepunkten; beim Tragen nie unter Greifhöhe (Objekt kann nicht in den Tisch)
    - **Sicherheitstrichter:** außerhalb der Tragephasen bleibt der Greifer über der Objektoberkante, solange er
      nicht über dem Objekt zentriert ist (eine Hand darf sich seitlich nähern, ein Parallelgreifer würde schieben)
    - vor jedem Greifereignis kurz beruhigen, danach Greifer schalten und halten; Anfahrt aus der Home-Pose
-6. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
-   `--preview` (Video mit Hand, Objektbox und Greifzustand), `--compare` (Video und Simulation nebeneinander;
-   bei `--pitch ≥ 60` mit der passenden Sim-Kamera `overhead`).
+7. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
+   `--preview` (Hand, Objektbox – gelb ruht, rot in der Hand – und Greifzustand), `--compare` (Video und
+   Simulation nebeneinander; bei Neigung ≥ 60° mit der passenden Sim-Kamera `overhead`).
 
-Stand mit `Trainings_Videos/` (Würfel per Prompt gefunden, Greifen/Loslassen korrekt, Simulation erfolgreich):
+Stand mit `Trainings_Videos/` – alles automatisch, ohne `--pitch`:
 
-| Video | Perspektive | durch Erkennung bestätigt | Objekt getragen | Simulation |
-|---|---|---|---|---|
-| Video_1 … Video_5 | senkrecht von oben (`--pitch 90`) | 90–99 % | z. B. Video_1: 4,4–10,5 s | 5 × Erfolg |
-| Video_30Grad | schräg gegenüber, Hochformat (`--pitch 30`) | 99 % | 4,4–8,0 s | Erfolg |
+| Video | geschätzte Neigung / Bildwinkel | Objekt getragen | Simulation |
+|---|---|---|---|
+| Video_1 … Video_5 | 66–72° / 71–81° | z. B. Video_1: 4,4–10,4 s | 5 × Erfolg |
+| Video_30Grad (Hochformat) | 26° / 59° | 4,4–8,0 s | Erfolg |
+| Video_1_Figure (Actionfigur, liegend gegriffen, stehend abgestellt) | 62° / 72° | 6,4–14,7 s | Erfolg |
 
-Laufzeit auf der RTX 5060: Objekterkennung ≈ 30 ms pro Frame (YOLOE-26s), ein 12-s-Clip ≈ 45 s gesamt.
+Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
+Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
 
-**Tipps für eigene Aufnahmen:** Kamera fest (Stativ oder angelehnt) und Neigung mit `--pitch` angeben;
-Hand und Objekt gut sichtbar; ein Objekt pro Clip, das am Ende an einer anderen Stelle liegt; Hand am Ende
+**Tipps für eigene Aufnahmen:** Kamera pro Einstellung fest; Hand und Objekt gut sichtbar; die Tischfläche um das
+Objekt sollte etwas Struktur haben (auf einer völlig einfarbigen Fläche fehlen Perspektivhinweise); Hand am Ende
 vom Objekt wegziehen. Normale Rückkamera verwenden; Selfie-Aufnahmen sind oft gespiegelt (`--mirror`).
 Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungsbedingungen und Urheberrecht beachten).
 
-**Grenzen der aktuellen Version:** ein Objekt pro Clip; Kamera muss stillstehen (Handbahn im Kameraframe);
-Prompt muss das Objekt treffen (bei Fehlschlag fällt die Pipeline auf die Veränderungserkennung zurück);
-Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die
-Handdrehung); Tiefe/Höhe aus der Handgröße – bei Draufsicht mehrere cm unsicher (wird an den Greif-/
-Ablegepunkten korrigiert).
+**Grenzen der aktuellen Version:** ein Objekt pro Clip; Kamera innerhalb einer Einstellung fest; Schnitte werden
+als zeitlich durchgehend angenommen (Handposition vor = nach dem Schnitt); metrischer Maßstab aus der Handgröße
+(MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
+um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
+in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
 
 ## Schnittstelle für das Video-Modell: Trajektorienformat
 
@@ -157,7 +166,10 @@ vidlearn/sim/rollout.py     Abspielen + Metriken, MP4-Export
 vidlearn/sim/viz.py         Bahnmarker im Viewer
 vidlearn/video/hands.py     Handerkennung (MediaPipe) → HandTrack, Videozugriff
 vidlearn/video/detector.py  Open-Vocabulary-Objekterkennung per Text-Prompt (YOLOE-26)
-vidlearn/video/objects.py   Objekt finden (Prompt / Veränderungserkennung / Markierung) und verfolgen → ObjectTrack
+vidlearn/video/objects.py   ObjectTrack, Veränderungserkennung, Markierung, CSRT-Verfolgung
+vidlearn/video/object_states.py  Objektzustände (ruht / in der Hand) per Viterbi mit physikalischen Regeln
+vidlearn/video/camera.py    Kamerageometrie (MoGe-2): Bildwinkel, Tischebene, Neigung, Drehung Kamera → Tisch
+vidlearn/video/shots.py     Schnitterkennung (PySceneDetect)
 vidlearn/video/interaction.py  Greifen/Loslassen aus Objektbewegung + Handnähe
 vidlearn/video/geometry.py  Kameramodell, 3D-Rekonstruktion der Hand, Kamera → Tisch
 vidlearn/video/retarget.py  Handbahn → ee_abs-Trajektorie + nachgestellte Szene
@@ -176,11 +188,11 @@ tests/                      pytest
 
 ## Nächste Phasen
 
-1. **Objekterkennung ausbauen:** Aufgabenbefehl → Prompt automatisch („Bewege den Würfel“ → Würfel-Umschreibungen);
-   visueller YOLOE-Prompt (Objekt einmal zeigen, in anderen Videos wiederfinden); bekannte Objektgröße als
-   metrischer Maßstab (genauer als die Handgröße); Segmentierungs-Tracker (z. B. SAM 2) bei starker Verdeckung.
-   Danach: mehrere Objekte, bewegte Kamera / Egoperspektive, genauere 3D-Handmodelle (z. B. HaMeR),
-   Objektgeometrie statt Standardwürfel in der Simulation.
-2. **Gelerntes Modell:** Latent Action Model / Inverse-Dynamics-Modell auf Videos; Decoder mit
+1. **Evaluations-Set:** 20–30 Clips (eigene + YouTube) mit von Hand annotierten Greif-/Ablegezeiten und
+   Objektorten, um Fortschritte messbar zu machen; dazu ein echter Mehrperspektiven-Clip (zwei Kameras gleichzeitig,
+   abwechselnd geschnitten). Danach: Objekt-Stellvertreter mit gemessenen Maßen in der Simulation, metrischer
+   Maßstab über bekannte Objektgröße, mehrere Objekte, bewegte Kamera / Egoperspektive.
+2. **Gelerntes Modell (Phase 3):** Pipeline als Pseudo-Labeler, Simulation als Prüfer (nur gelingende
+   Bahnen werden Trainingsdaten); Latent Action Model / Inverse-Dynamics-Modell auf Videos; Decoder mit
    Sim-Demos (`--with-images`) trainieren (PyTorch mit CUDA 12.8 für die RTX 5060).
 3. **RL-Feintuning** in `vidlearn/Tabletop-v0` mit Video-Prior.
