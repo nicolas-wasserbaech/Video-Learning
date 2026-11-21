@@ -1,6 +1,7 @@
 """Vorschau-/Vergleichsvideos zur Kontrolle der Video-Pipeline.
 
-- write_preview:    Quellvideo mit erkannten Landmarks, Greifpunkt (grün = offen, rot = geschlossen) und Messwerten
+- write_preview:    Quellvideo mit erkannten Landmarks, Greifpunkt (grün = offen, rot = geschlossen), Objektbox
+                    (gelb = liegt, rot = gegriffen) und Messwerten
 - write_comparison: Quellvideo (links) und Simulation (rechts) zeitlich synchron nebeneinander
 Bei synthetischen Tracks (kein Video) wird auf einen neutralen Hintergrund gezeichnet.
 """
@@ -14,6 +15,7 @@ import numpy as np
 
 from vidlearn.sim.rollout import save_video
 from vidlearn.video.hands import HAND_CONNECTIONS, INDEX_TIP, THUMB_TIP, HandTrack, iter_frames
+from vidlearn.video.objects import ObjectTrack
 from vidlearn.video.retarget import RetargetResult
 
 OPEN_RGB, CLOSED_RGB = (40, 220, 80), (235, 50, 50)
@@ -71,9 +73,14 @@ def _source_frames(track: HandTrack, video: str | Path | None):
         yield i, rgb
 
 
-def _annotate(img, track: HandTrack, res: RetargetResult, i: int) -> np.ndarray:
+def _annotate(img, track: HandTrack, res: RetargetResult, i: int, obj: ObjectTrack | None = None) -> np.ndarray:
+    scale = min(MAX_WIDTH, img.shape[1]) / img.shape[1]
     img = _resize(img, width=min(MAX_WIDTH, img.shape[1]))
     closed = bool(res.frame_closed[i])
+    if obj is not None and i < len(obj):
+        x, y, w, h = (obj.boxes[i] * scale).astype(int)
+        color = CLOSED_RGB if closed else (250, 210, 40)
+        cv2.rectangle(img, (x, y), (x + w, y + h), color, 2 if obj.valid[i] else 1, cv2.LINE_AA)
     if track.valid[i]:
         draw_hand(img, track.image_lm[i], closed)
     ap = res.frame_aperture[i]
@@ -89,14 +96,22 @@ def _annotate(img, track: HandTrack, res: RetargetResult, i: int) -> np.ndarray:
     return img
 
 
-def write_preview(track: HandTrack, res: RetargetResult, out: str | Path, video: str | Path | None = None) -> Path:
+def write_preview(
+    track: HandTrack, res: RetargetResult, out: str | Path, video: str | Path | None = None, obj: ObjectTrack | None = None
+) -> Path:
     fps = track.fps / track.meta.get("stride", 1)
-    frames = [_annotate(rgb, track, res, i) for i, rgb in _source_frames(track, video)]
+    frames = [_annotate(rgb, track, res, i, obj) for i, rgb in _source_frames(track, video)]
     return save_video(frames, out, fps=fps)
 
 
 def write_comparison(
-    track: HandTrack, res: RetargetResult, sim_frames: list, out: str | Path, video: str | Path | None, fps: float
+    track: HandTrack,
+    res: RetargetResult,
+    sim_frames: list,
+    out: str | Path,
+    video: str | Path | None,
+    fps: float,
+    obj: ObjectTrack | None = None,
 ) -> Path:
     """sim_frames: gerenderte Frames je Steuerschritt (inkl. Haltephase am Ende)."""
     src_time = res.trajectory.extras["source_time"]
@@ -112,7 +127,7 @@ def write_comparison(
         while nxt is not None and track.t[nxt[0]] <= st + 1e-6:
             cur_i, cur_img = nxt
             nxt = next(frames_iter, None)
-        left = _resize(_annotate(cur_img.copy(), track, res, cur_i), height=h)
+        left = _resize(_annotate(cur_img.copy(), track, res, cur_i, obj), height=h)
         right = sim.copy()
         phase = "Anfahrt" if k < len(src_time) and not np.isfinite(src_time[k]) and st == t_first else ""
         _text(right, ["Simulation" + (f" ({phase})" if phase else "")])

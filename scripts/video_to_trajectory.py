@@ -1,20 +1,29 @@
 """Video → Handbahn → Roboter-Trajektorie (Phase 2).
 
-Erkennt die Hand im Video, rekonstruiert ihre 3D-Bahn, überträgt sie auf den Panda-Greifer,
-stellt die Szene nach (Würfel am Greifpunkt, Ziel am Ablegepunkt) und bewertet das Ergebnis in der Simulation.
+Erkennt Hand und Objekt im Video, rekonstruiert die 3D-Handbahn, erkennt Greifen/Loslassen an der Objektbewegung,
+überträgt die Bahn auf den Panda-Greifer, stellt die Szene nach (Würfel am Greifpunkt, Ziel am Ablegepunkt) und
+bewertet das Ergebnis in der Simulation.
 
 Beispiele:
-  python scripts/video_to_trajectory.py --synthetic --play                  # Vorführung ohne Video
-  python scripts/video_to_trajectory.py meinvideo.mp4 --preview --compare   # Kontrollvideos erzeugen
-  python scripts/video_to_trajectory.py meinvideo.mp4 --start 2 --end 12 --pitch 35 --play
+  python scripts/video_to_trajectory.py --synthetic --play                          # Vorführung ohne Video
+  python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 90 --preview --compare  # Kamera senkrecht von oben
+  python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                 # Objekt per Maus markieren
+  python scripts/video_to_trajectory.py meinvideo.mp4 --object-box 640,570,190,225 --object-time 0
 
-Tipps für eigene Aufnahmen: Kamera fest (Stativ/angelehnt), gegenüber der Person, schräg von oben auf den Tisch;
-Hand gut sichtbar; vor dem Greifen Daumen und Zeigefinger deutlich öffnen; Objekt mit Daumen und Zeigefinger greifen.
+Objekt (--object):
+  auto  Objekt automatisch finden: Bildbereich, der sich zwischen Clipanfang und -ende verändert hat und den die
+        Hand berührt (feste Kamera nötig). Ergebnis wird zwischengespeichert.
+  mark  Objekt in einem Fenster per Rechteck markieren (ENTER bestätigt)
+  none  keine Objektverfolgung; Greifen wird am Daumen-Zeigefinger-Abstand erkannt (nur für Pinzettengriffe)
+
+Tipps für eigene Aufnahmen: Kamera fest (Stativ/angelehnt), Hand und Objekt gut sichtbar, ein Objekt pro Clip;
+Kameraneigung mit --pitch angeben (30 = schräg gegenüber, 90 = senkrecht von oben).
 
 Ausgaben (Standard: data/from_video/<name>...):
   <name>.npz            Trajektorie (abspielbar mit scripts/play_trajectory.py)
   <name>_hands.npz      Zwischenergebnis der Handerkennung (Cache; mit --redetect neu berechnen)
-  <name>_preview.mp4    Video mit eingezeichneter Hand und Greifzustand (--preview)
+  <name>_object.npz     Zwischenergebnis der Objektverfolgung (Cache)
+  <name>_preview.mp4    Video mit eingezeichneter Hand, Objekt und Greifzustand (--preview)
   <name>_compare.mp4    Video und Simulation nebeneinander (--compare)
 """
 
@@ -28,24 +37,60 @@ from vidlearn.paths import VIDEO_OUT_DIR
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import run_trajectory, save_video
 from vidlearn.video.hands import HandTrack, extract_hand_track
+from vidlearn.video.interaction import grip_from_object
+from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
 from vidlearn.video.preview import write_comparison, write_preview
 from vidlearn.video.retarget import RetargetConfig, retarget
 from vidlearn.video.synthetic import make_synthetic_track
 
 
+def _same_range(meta: dict, args) -> bool:
+    return meta.get("start") == args.start and meta.get("end") == args.end and meta.get("stride") == args.stride
+
+
 def load_or_extract(video: Path, cache: Path, args) -> HandTrack:
-    wanted = {"source": str(video), "hand": args.hand, "start": args.start, "end": args.end, "stride": args.stride}
     if cache.exists() and not args.redetect:
         track = HandTrack.load(cache)
         m = track.meta
-        same = all(m.get(k) == v for k, v in wanted.items() if k != "hand") and args.hand in ("auto", m.get("hand"))
-        if same:
+        same_src = Path(m.get("source", "")).resolve() == video.resolve()
+        if same_src and _same_range(m, args) and args.hand in ("auto", m.get("hand")):
             print(f"Handerkennung aus Cache: {cache}")
             return track
     print(f"Handerkennung in {video} ...")
     track = extract_hand_track(video, hand=args.hand, start=args.start, end=args.end, stride=args.stride)
     track.save(cache)
     return track
+
+
+def load_or_track_object(video: Path, track: HandTrack, cache: Path, args) -> ObjectTrack | None:
+    """Startbox bestimmen (Vorgabe, Markierung oder automatisch) und Objekt verfolgen; Ergebnis zwischenspeichern."""
+    t_ref = args.object_time if args.object_time is not None else args.start
+    if args.object_box:
+        box, t_init, method = tuple(float(v) for v in args.object_box.split(",")), t_ref, "vorgegeben"
+    elif args.object == "mark":
+        sel = select_object_interactive(video, t_ref)
+        if sel is None:
+            print("Keine Markierung – Objektverfolgung übersprungen.")
+            return None
+        (box, t_init), method = sel, "markiert"
+    else:
+        if cache.exists() and not args.redetect:
+            obj = ObjectTrack.load(cache)
+            if _same_range(obj.meta, args) and len(obj) == len(track):
+                print(f"Objektverfolgung aus Cache: {cache} ({obj.meta.get('method')})")
+                return obj
+        print("Suche das bewegte Objekt automatisch ...")
+        found = find_moved_object(video, track)
+        if found is None:
+            print("Kein bewegtes Objekt gefunden – mit --object mark von Hand markieren.")
+            return None
+        box, t_init, _ = found
+        method = "automatisch"
+    print(f"Objekt ({method}): Box {[round(v) for v in box]} bei t = {t_init:.2f} s")
+    obj = track_object(video, box, t_init, start=args.start, end=args.end, stride=args.stride)
+    obj.meta["method"] = method
+    obj.save(cache)
+    return obj
 
 
 def main() -> int:
@@ -60,6 +105,10 @@ def main() -> int:
     g.add_argument("--end", type=float, help="Endzeit im Video [s]")
     g.add_argument("--stride", type=int, default=1, help="nur jeden n-ten Frame analysieren")
     g.add_argument("--redetect", action="store_true", help="Cache ignorieren")
+    g = ap.add_argument_group("Objekt & Greiferkennung")
+    g.add_argument("--object", default="auto", choices=["auto", "mark", "none"], help="siehe oben")
+    g.add_argument("--object-box", help="Startbox des Objekts 'x,y,w,h' in Pixeln des Videos")
+    g.add_argument("--object-time", type=float, help="Zeitpunkt [s], zu dem --object-box / die Markierung gilt")
     g = ap.add_argument_group("Kamera & Retargeting")
     g.add_argument("--task", default="pick_place", choices=["pick_place", "stack"])
     g.add_argument("--pitch", type=float, default=30.0, help="Kameraneigung nach unten [Grad]")
@@ -75,7 +124,7 @@ def main() -> int:
     g = ap.add_argument_group("Ausgabe")
     g.add_argument("--preview", action="store_true", help="Video mit eingezeichneter Hand erzeugen")
     g.add_argument("--compare", action="store_true", help="Video und Simulation nebeneinander erzeugen")
-    g.add_argument("--camera", default="front", help="Sim-Kamera für --compare")
+    g.add_argument("--camera", default="auto", help="Sim-Kamera für --compare (auto: overhead bei --pitch >= 60, sonst front)")
     g.add_argument("--play", action="store_true", help="Ergebnis im Viewer abspielen")
     g.add_argument("--speed", type=float, default=1.0, help="Abspielgeschwindigkeit im Viewer")
     args = ap.parse_args()
@@ -83,10 +132,13 @@ def main() -> int:
     if args.synthetic == (args.video is not None):
         ap.error("Entweder eine Videodatei oder --synthetic angeben.")
 
+    obj = None
     if args.synthetic:
         name = "synthetic"
         video = None
-        track, _ = make_synthetic_track(pitch_deg=args.pitch, fov_deg=args.fov, noise_px=2.0, noise_m=0.003, drop_rate=0.1)
+        track, truth = make_synthetic_track(pitch_deg=args.pitch, fov_deg=args.fov, noise_px=2.0, noise_m=0.003, drop_rate=0.1)
+        if args.object != "none":
+            obj = truth["object_track"]
         print("Synthetische Handbewegung erzeugt (Greifen bei A, Ablegen bei B, mit Rauschen und Aussetzern).")
     else:
         if not args.video.exists():
@@ -96,6 +148,18 @@ def main() -> int:
     out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
     if video is not None:
         track = load_or_extract(video, out.with_name(f"{out.stem}_hands.npz"), args)
+        if args.object != "none" or args.object_box:
+            obj = load_or_track_object(video, track, out.with_name(f"{out.stem}_object.npz"), args)
+
+    closed, source = None, "Daumen-Zeigefinger-Abstand"
+    if obj is not None:
+        grip = grip_from_object(track, obj)
+        if grip.segments:
+            closed, source = grip.closed, f"Objektbewegung ({obj.meta.get('method', '?')})"
+            phases = ", ".join(f"{a:.1f}-{b:.1f} s" for a, b, _ in grip.segments)
+            print(f"Objekt getragen: {phases}")
+        else:
+            print("Objekt verfolgt, aber keine Tragebewegung erkannt – Greifen über Daumen-Zeigefinger-Abstand.")
 
     cfg = RetargetConfig(
         task=args.task, fov_deg=args.fov, pitch_deg=args.pitch, mirror=args.mirror, orientation=args.orientation,
@@ -104,7 +168,7 @@ def main() -> int:
         contact_fix=not args.no_contact_fix,
     )  # fmt: skip
     try:
-        res = retarget(track, cfg)
+        res = retarget(track, cfg, closed_override=closed, grip_source=source)
     except ValueError as e:
         print(f"FEHLER: {e}")
         return 1
@@ -117,14 +181,15 @@ def main() -> int:
     env = TabletopEnv(task=cfg.task, render_mode=None, max_steps=None)
     env.reset(seed=0, options=traj.meta.get("scene"))
     frames: list | None = [] if args.compare else None
-    result = run_trajectory(env, traj, hold_s=1.0, record=frames, record_camera=args.camera)
+    camera = args.camera if args.camera != "auto" else ("overhead" if args.pitch >= 60 else "front")
+    result = run_trajectory(env, traj, hold_s=1.0, record=frames, record_camera=camera)
     print(f"Simulation: {result.summary()}")
     env.close()
 
     if args.preview:
-        print(f"Vorschau: {write_preview(track, res, out.with_name(f'{out.stem}_preview.mp4'), video)}")
+        print(f"Vorschau: {write_preview(track, res, out.with_name(f'{out.stem}_preview.mp4'), video, obj)}")
     if frames:
-        cmp = write_comparison(track, res, frames, out.with_name(f"{out.stem}_compare.mp4"), video, fps=1 / traj.dt)
+        cmp = write_comparison(track, res, frames, out.with_name(f"{out.stem}_compare.mp4"), video, fps=1 / traj.dt, obj=obj)
         print(f"Vergleich: {cmp}")
 
     if args.play:

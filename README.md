@@ -47,39 +47,55 @@ Doppelklick = Objekt wählen, Strg + rechte Maus = gewähltes Objekt schieben,
 Leertaste = Pause, `N` = neue Szene (nur `view_scene.py`), Tab/Shift+Tab = Bedienfelder.
 Im Viewer: grün = Soll-Bahn des Greifers, orange = tatsächlich gefahrene Bahn.
 
-Kameras: `front` (Dritte-Person-Sicht, ähnlich Videoaufnahme), `side`, `top`, `wrist` (am Greifer).
+Kameras: `front` (Dritte-Person-Sicht, ähnlich Videoaufnahme), `side`, `top`, `overhead` (steil von oben,
+Roboter oben im Bild – passt zu Draufsicht-Videos), `wrist` (am Greifer).
 
 ## Phase 2: Video → Handbahn → Roboter
 
 ```powershell
-python scripts/video_to_trajectory.py --synthetic --play                      # Vorführung ohne Video
-python scripts/video_to_trajectory.py meinvideo.mp4 --preview --compare       # eigenes Video + Kontrollvideos
-python scripts/video_to_trajectory.py meinvideo.mp4 --start 2 --end 12 --pitch 40 --play
-python scripts/play_trajectory.py data/from_video/meinvideo.npz               # später erneut abspielen
+python scripts/video_to_trajectory.py --synthetic --play                                     # Vorführung ohne Video
+python scripts/video_to_trajectory.py Trainings_Videos/Video_1.mp4 --pitch 90 --preview --compare   # Draufsicht
+python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 35 --start 2 --end 12 --play     # schräg gegenüber
+python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                           # Objekt per Maus markieren
+python scripts/play_trajectory.py data/from_video/Video_1.npz                               # später erneut abspielen
 ```
 
 Ablauf:
 1. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
    Bei zwei Händen wird automatisch die aktivere gewählt (`--hand left|right` erzwingt eine).
-2. **3D-Rekonstruktion:** Aus 2D-Bildpunkten und metrischer Handform wird pro Frame die Position der Hand
+2. **Objekt finden und verfolgen** (`--object auto`, Standard): Das manipulierte Objekt ist der Bildbereich, der
+   sich zwischen Clipanfang und -ende verändert hat (Hand und Arm herausgerechnet) und den die Hand berührt –
+   kein trainiertes Modell nötig, aber feste Kamera. Danach verfolgt ein CSRT-Tracker das Objekt.
+   Alternativ `--object mark` (Rechteck ziehen) oder `--object-box x,y,w,h --object-time s`.
+3. **Greifen erkennen:** gegriffen ist, solange sich das Objekt bewegt und die Hand dran ist (vom Anlaufen bis
+   zur anhaltenden Ruhe). Das funktioniert unabhängig von der Griffart. Ohne Objekt (`--object none`) wird der
+   Daumen-Zeigefinger-Abstand verwendet – das klappt nur beim Pinzettengriff.
+4. **3D-Rekonstruktion:** Aus 2D-Bildpunkten und metrischer Handform wird pro Frame die Position der Hand
    im Kameraraum bestimmt (lineares Ausgleichsproblem, Bildwinkel `--fov`). Greifpunkt = Mitte zwischen
-   Daumen- und Zeigefingerspitze, Greifzustand = Daumen-Zeigefinger-Abstand (Schwelle automatisch).
-3. **Retargeting:** Kamera → Tischkoordinaten (Kameraneigung `--pitch`), Greifpunkt → Würfelposition,
-   Ablegepunkt → Zielzone. Die Szene wird aus dem Video nachgestellt und in der Trajektorie gespeichert.
-   Höhenkorrektur am Ablegepunkt, Haltepausen beim Greifen/Loslassen, Anfahrt aus der Home-Pose.
-4. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
-   `--preview` (Video mit eingezeichneter Hand), `--compare` (Video und Simulation nebeneinander).
+   Daumen- und Zeigefingerspitze.
+5. **Retargeting:** Kamera → Tischkoordinaten (Kameraneigung `--pitch`: 30 = schräg gegenüber, 90 = senkrecht
+   von oben), erster Greifpunkt → Würfelposition, letzter Ablegepunkt → Zielzone (Szene wird nachgestellt und
+   in der Trajektorie gespeichert). Dazu Anpassungen an den Roboter:
+   - Höhenkorrektur an allen Greif-/Ablegepunkten (dort steht das Objekt auf dem Tisch)
+   - **Sicherheitstrichter:** außerhalb der Tragephasen bleibt der Greifer über der Objektoberkante, solange er
+     nicht über dem Objekt zentriert ist (eine Hand darf sich seitlich nähern, ein Parallelgreifer würde schieben)
+   - vor jedem Greifereignis kurz beruhigen, danach Greifer schalten und halten; Anfahrt aus der Home-Pose
+6. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
+   `--preview` (Video mit Hand, Objektbox und Greifzustand), `--compare` (Video und Simulation nebeneinander;
+   bei `--pitch ≥ 60` mit der passenden Sim-Kamera `overhead`).
 
-**Tipps für eigene Aufnahmen:** Kamera fest (Stativ oder angelehnt), gegenüber der Person und schräg von
-oben auf den Tisch (≈ 30–45°, mit `--pitch` angeben); Hand gut sichtbar, nicht vom Objekt verdeckt; vor dem
-Greifen Daumen und Zeigefinger deutlich öffnen und mit Daumen + Zeigefinger greifen; eine Aktion pro Clip
-(Würfel/Box greifen, versetzen, loslassen, Hand wegziehen). Normale Rückkamera verwenden; Selfie-Aufnahmen
-sind oft gespiegelt (`--mirror`). Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen
-(Nutzungsbedingungen und Urheberrecht beachten).
+Stand mit `Trainings_Videos/Video_1..5` (`--pitch 90`): Würfel in allen fünf Videos automatisch gefunden,
+Greifen/Loslassen korrekt erkannt, Pick & Place in der Simulation fünfmal erfolgreich.
 
-**Grenzen der aktuellen Version:** nur eine Greif-/Ablegeaktion pro Clip; Kamera muss stillstehen;
-Greiferorientierung fest senkrecht (mit `--orientation yaw` wird die Handdrehung übernommen);
-Tiefe aus Handgröße – unsicher bei sehr großer Entfernung oder verdeckter Hand.
+**Tipps für eigene Aufnahmen:** Kamera fest (Stativ oder angelehnt) und Neigung mit `--pitch` angeben;
+Hand und Objekt gut sichtbar; ein Objekt pro Clip, das am Ende an einer anderen Stelle liegt; Hand am Ende
+vom Objekt wegziehen. Normale Rückkamera verwenden; Selfie-Aufnahmen sind oft gespiegelt (`--mirror`).
+Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungsbedingungen und Urheberrecht beachten).
+
+**Grenzen der aktuellen Version:** ein Objekt pro Clip; Kamera muss stillstehen; automatische Objektsuche nur,
+wenn das Objekt am Ende woanders liegt; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die
+Handdrehung); Tiefe/Höhe aus der Handgröße – bei Draufsicht mehrere cm unsicher (wird an den Greif-/
+Ablegepunkten korrigiert).
 
 ## Schnittstelle für das Video-Modell: Trajektorienformat
 
@@ -118,6 +134,8 @@ vidlearn/sim/trajectory.py  Trajektorienformat (.npz), Resampling
 vidlearn/sim/rollout.py     Abspielen + Metriken, MP4-Export
 vidlearn/sim/viz.py         Bahnmarker im Viewer
 vidlearn/video/hands.py     Handerkennung (MediaPipe) → HandTrack, Videozugriff
+vidlearn/video/objects.py   Objekt finden (Veränderungserkennung / Markierung) und verfolgen (CSRT) → ObjectTrack
+vidlearn/video/interaction.py  Greifen/Loslassen aus Objektbewegung + Handnähe
 vidlearn/video/geometry.py  Kameramodell, 3D-Rekonstruktion der Hand, Kamera → Tisch
 vidlearn/video/retarget.py  Handbahn → ee_abs-Trajektorie + nachgestellte Szene
 vidlearn/video/preview.py   Kontrollvideos (eingezeichnete Hand, Video ↔ Simulation)
@@ -135,8 +153,12 @@ tests/                      pytest
 
 ## Nächste Phasen
 
-1. **Phase 2 erweitern:** mehrere Aktionen pro Clip, Objekterkennung im Video (statt Szene aus Greifpunkten),
-   genauere 3D-Handmodelle (z. B. HaMeR), bewegte Kamera / Egoperspektive.
+1. **Breit trainierte Objekterkennung:** Ein Open-Vocabulary-Detektor (z. B. Grounding DINO, OWLv2, YOLO-World)
+   liefert Objektkandidaten ohne manuelles Markieren und ohne Annahme „Objekt liegt am Ende woanders“; ein
+   Segmentierungs-Tracker (z. B. SAM 2) ersetzt CSRT und hält das Objekt auch bei starker Verdeckung. Andockpunkt
+   ist `objects.select_candidate` (Kandidaten rein, Auswahl über die Hand bleibt) bzw. `track_object`.
+   Läuft auf der RTX 5060 mit PyTorch/CUDA 12.8. Danach: mehrere Objekte, bewegte Kamera / Egoperspektive,
+   genauere 3D-Handmodelle (z. B. HaMeR), Objektgeometrie statt Standardwürfel in der Simulation.
 2. **Gelerntes Modell:** Latent Action Model / Inverse-Dynamics-Modell auf Videos; Decoder mit
    Sim-Demos (`--with-images`) trainieren (PyTorch mit CUDA 12.8 für die RTX 5060).
 3. **RL-Feintuning** in `vidlearn/Tabletop-v0` mit Video-Prior.

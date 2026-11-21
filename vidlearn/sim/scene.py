@@ -158,6 +158,10 @@ def build_spec(cfg: SceneConfig = SceneConfig()) -> mujoco.MjSpec:
     world.add_camera(name="front", pos=front_pos, quat=lookat_quat(front_pos, [0.3, 0.0, 0.22]), fovy=50)
     side_pos = [0.45, -1.45, 0.7]
     world.add_camera(name="side", pos=side_pos, quat=lookat_quat(side_pos, [0.35, 0.0, 0.25]), fovy=50)
+    # Steil von oben (≈ 57°) von der gegenüberliegenden Tischseite, Roboter am oberen Bildrand – passt zu
+    # Draufsicht-Videos (Person oben im Bild), ohne dass der Arm den Arbeitsbereich verdeckt.
+    over_pos = [1.0, 0.0, 0.85]
+    world.add_camera(name="overhead", pos=over_pos, quat=lookat_quat(over_pos, [0.45, 0.0, 0.0]), fovy=50)
     top_pos = [0.45, 0.0, 1.3]
     world.add_camera(name="top", pos=top_pos, quat=lookat_quat(top_pos, [0.45, 0.0, 0.0], up=(1.0, 0.0, 0.0)), fovy=45)
     return spec
