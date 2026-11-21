@@ -1,0 +1,8 @@
+.venv/
+third_party/
+data/
+*.mp4
+__pycache__/
+*.egg-info/
+.pytest_cache/
+MUJOCO_LOG.TXT

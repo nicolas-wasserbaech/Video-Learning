@@ -1,0 +1,110 @@
+"""Synthetische Hand-Tracks mit bekannter Wahrheit (für Tests und Vorführung ohne Video).
+
+Eine Hand greift einen Würfel bei A und stellt ihn bei B ab. Die 21 Landmarks werden mit einer
+Lochkamera (gegenüber der Person, nach unten geneigt) projiziert – im gleichen Format, das MediaPipe liefert.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from vidlearn.video.geometry import Intrinsics, cam_to_table_rotation
+from vidlearn.video.hands import HandTrack
+
+
+def hand_template(aperture: float) -> np.ndarray:
+    """21 Landmarks im Handframe (x vorwärts entlang der Finger, y links, z oben), relativ zum Greifpunkt
+    (Mitte zwischen Daumen- und Zeigefingerspitze)."""
+    a = aperture / 2
+    wrist = np.array([-0.13, 0.0, 0.07])
+    thumb_tip, index_tip = np.array([0.0, -a, 0.0]), np.array([0.0, a, 0.0])
+    lm = np.zeros((21, 3))
+    lm[0] = wrist
+    thumb_base = wrist + np.array([0.03, -0.03, -0.01])
+    for k, s in enumerate((0.0, 1 / 3, 2 / 3, 1.0)):
+        lm[1 + k] = thumb_base + s * (thumb_tip - thumb_base)
+    mcp_y = (0.03, 0.01, -0.01, -0.03)  # Zeige-, Mittel-, Ring-, Kleinfinger
+    for f, y in enumerate(mcp_y):
+        mcp = np.array([-0.045, y, 0.05])
+        tip = index_tip if f == 0 else np.array([-0.01, y + 0.005 * f, 0.005])
+        for k, s in enumerate((0.0, 1 / 3, 2 / 3, 1.0)):
+            lm[5 + 4 * f + k] = mcp + s * (tip - mcp)
+    return lm
+
+
+def _min_jerk(s):
+    return 10 * s**3 - 15 * s**4 + 6 * s**5
+
+
+def demo_keyframes(A, B, open_ap=0.10, closed_ap=0.052):
+    """(zeit, greifpunkt, öffnung) – typische Pick-and-Place-Bewegung im Tischframe."""
+    A, B = np.asarray(A, float), np.asarray(B, float)
+    up = np.array([0.0, 0.0, 0.12])
+    return [
+        (0.0, A + np.array([-0.18, 0.06, 0.22]), open_ap),
+        (1.2, A + np.array([0.0, 0.0, 0.10]), open_ap),
+        (2.0, A, open_ap),
+        (2.5, A, closed_ap),
+        (3.2, A + up, closed_ap),
+        (4.5, B + up, closed_ap),
+        (5.2, B, closed_ap),
+        (5.6, B, open_ap),
+        (6.3, B + up, open_ap),
+        (6.8, B + up + np.array([-0.05, 0.0, 0.03]), open_ap),
+    ]
+
+
+def make_synthetic_track(
+    A=(0.0, -0.10, 0.025),
+    B=(0.05, 0.15, 0.025),
+    fps: float = 30.0,
+    width: int = 1280,
+    height: int = 720,
+    fov_deg: float = 66.0,
+    pitch_deg: float = 30.0,
+    cam_distance: float = 0.9,
+    noise_px: float = 0.0,
+    noise_m: float = 0.0,
+    drop_rate: float = 0.0,
+    seed: int = 0,
+) -> tuple[HandTrack, dict]:
+    rng = np.random.default_rng(seed)
+    keys = demo_keyframes(A, B)
+    t = np.arange(0.0, keys[-1][0] + 1e-9, 1.0 / fps)
+    grasp = np.zeros((len(t), 3))
+    ap = np.zeros(len(t))
+    for (t0, p0, a0), (t1, p1, a1) in zip(keys[:-1], keys[1:]):
+        m = (t >= t0) & (t <= t1)
+        s = _min_jerk((t[m] - t0) / (t1 - t0))
+        grasp[m] = p0 + s[:, None] * (p1 - p0)
+        ap[m] = a0 + s * (a1 - a0)
+
+    R = cam_to_table_rotation(pitch_deg)  # Kamera → Tisch
+    look = 0.5 * (np.asarray(A) + np.asarray(B))
+    s_, c_ = np.sin(np.radians(pitch_deg)), np.cos(np.radians(pitch_deg))
+    cam_pos = look + cam_distance * np.array([c_, 0.0, s_])
+    K = Intrinsics.from_fov(width, height, fov_deg)
+
+    n = len(t)
+    image_lm = np.zeros((n, 21, 3), np.float32)
+    world_lm = np.zeros((n, 21, 3), np.float32)
+    for i in range(n):
+        P = grasp[i] + hand_template(ap[i])  # Handframe = Tischframe-Ausrichtung
+        p_cam = (P - cam_pos) @ R  # = R^T (P - cam_pos)
+        uv = K.project(p_cam) + rng.normal(0.0, noise_px, (21, 2))
+        image_lm[i, :, 0] = uv[:, 0] / width
+        image_lm[i, :, 1] = uv[:, 1] / height
+        w = p_cam - p_cam.mean(0) + rng.normal(0.0, noise_m, (21, 3))
+        world_lm[i] = w
+    valid = rng.random(n) >= drop_rate
+    valid[[0, -1]] = True
+    image_lm[~valid] = 0
+    world_lm[~valid] = 0
+    track = HandTrack(
+        t=t, frame_idx=np.arange(n), valid=valid, image_lm=image_lm, world_lm=world_lm,
+        score=valid.astype(np.float32), width=width, height=height, fps=fps,
+        meta={"source": "synthetic", "hand": "right"},
+    )  # fmt: skip
+    truth = {"A": np.asarray(A, float), "B": np.asarray(B, float), "grasp_table": grasp, "aperture": ap,
+             "cam_pos": cam_pos, "t_grasp": 2.0, "t_release": 5.2}  # fmt: skip
+    return track, truth

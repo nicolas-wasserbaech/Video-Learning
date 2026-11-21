@@ -1,0 +1,63 @@
+"""Lädt externe Assets:
+- Franka-Panda-Modell aus MuJoCo Menagerie (Sparse-Checkout, nur benötigter Ordner)
+- MediaPipe-Handmodell (hand_landmarker.task) für die Video-Pipeline
+
+Aufruf:  python scripts/setup_assets.py
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "third_party" / "mujoco_menagerie"
+REPO = "https://github.com/google-deepmind/mujoco_menagerie.git"
+FOLDERS = ["franka_emika_panda"]
+HAND_MODEL = ROOT / "third_party" / "models" / "hand_landmarker.task"
+HAND_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+)
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> None:
+    print("$", " ".join(cmd))
+    subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def setup_menagerie() -> bool:
+    if (TARGET / FOLDERS[0] / "panda.xml").exists():
+        print(f"Robotermodell bereits vorhanden: {TARGET / FOLDERS[0]}")
+        return True
+    TARGET.parent.mkdir(parents=True, exist_ok=True)
+    if not TARGET.exists():
+        run(["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", REPO, str(TARGET)])
+    run(["git", "sparse-checkout", "set", *FOLDERS], cwd=TARGET)
+    ok = (TARGET / FOLDERS[0] / "panda.xml").exists()
+    print("Robotermodell OK" if ok else "FEHLER: panda.xml nicht gefunden")
+    return ok
+
+
+def setup_hand_model() -> bool:
+    if HAND_MODEL.exists() and HAND_MODEL.stat().st_size > 1_000_000:
+        print(f"Handmodell bereits vorhanden: {HAND_MODEL}")
+        return True
+    HAND_MODEL.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Lade {HAND_MODEL_URL}")
+    tmp = HAND_MODEL.with_suffix(".part")
+    urllib.request.urlretrieve(HAND_MODEL_URL, tmp)
+    tmp.replace(HAND_MODEL)
+    print(f"Handmodell OK ({HAND_MODEL.stat().st_size / 1e6:.1f} MB)")
+    return True
+
+
+def main() -> int:
+    ok = setup_menagerie()
+    ok = setup_hand_model() and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
