@@ -35,6 +35,7 @@ class Detection:
     label: str
     mask_center: tuple[float, float] | None = None  # Schwerpunkt der Segmentierungsmaske [px]
     mask_area: float | None = None  # [px²]
+    polygon: np.ndarray | None = None  # Umriss der Maske (K, 2) [px], für das Farbprofil
 
     @property
     def center(self) -> np.ndarray:
@@ -122,5 +123,10 @@ class OpenVocabDetector:
                 if m["m00"] > 1e-6:
                     center, area = (m["m10"] / m["m00"], m["m01"] / m["m00"]), float(m["m00"])
             label = self.prompts[c] if 0 <= c < len(self.prompts) else str(c)
-            out.append(Detection((float(x0), float(y0), float(x1 - x0), float(y1 - y0)), float(s), label, center, area))
+            out.append(
+                Detection(
+                    (float(x0), float(y0), float(x1 - x0), float(y1 - y0)), float(s), label, center, area,
+                    np.asarray(poly, np.float32) if poly is not None and len(poly) >= 3 else None,
+                )  # fmt: skip
+            )
         return sorted(out, key=lambda d: -d.score)

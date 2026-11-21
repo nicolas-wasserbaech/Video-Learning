@@ -1,7 +1,7 @@
 # Richtet die Python-Umgebung für Video_Learning ein (mehrfach ausführbar).
 #   Aufruf:  powershell -ExecutionPolicy Bypass -File setup.ps1
 #   Optional: -Locked     installiert exakt die getesteten Versionen aus requirements-lock.txt
-#             -NoDetect   ohne Objekterkennung (kein PyTorch/Ultralytics, spart ~3 GB)
+#             -NoDetect   ohne Objekterkennung und Kamerageometrie (kein PyTorch/Ultralytics/MoGe, spart ~3,5 GB)
 #             -Cpu        PyTorch ohne CUDA (Objekterkennung läuft dann deutlich langsamer)
 param([switch]$Locked, [switch]$NoDetect, [switch]$Cpu)
 $TorchIndex = if ($Cpu) { "https://download.pytorch.org/whl/cpu" } else { "https://download.pytorch.org/whl/cu128" }
@@ -25,12 +25,13 @@ if ($NoDetect) {
     & $py -m pip install -e ".[dev]" -q
 } else {
     # PyTorch zuerst aus dem passenden Index (RTX 50xx / Blackwell braucht CUDA 12.8), dann Ultralytics (YOLOE-26)
+    # und MoGe-2 (Kamerageometrie)
     & $py -m pip install torch torchvision --index-url $TorchIndex -q
     if ($LASTEXITCODE -ne 0) { throw "PyTorch-Installation fehlgeschlagen" }
-    & $py -m pip install -e ".[dev,detect]" -q
-    # Ultralytics zieht opencv-python nach, das die Contrib-Variante (mit CSRT-Tracker, von MediaPipe genutzt)
-    # überschreibt – beide teilen sich das Modul cv2. Daher die einfache Variante entfernen und Contrib reparieren.
-    & $py -m pip uninstall -y opencv-python -q 2>$null
+    & $py -m pip install -e ".[dev,detect,geometry]" -q
+    # Ultralytics zieht opencv-python nach, MoGe opencv-python-headless – beide überschreiben die Contrib-Variante
+    # (mit CSRT-Tracker, von MediaPipe genutzt); alle teilen sich das Modul cv2. Daher entfernen und Contrib reparieren.
+    & $py -m pip uninstall -y opencv-python opencv-python-headless -q 2>$null
     $cv = (& $py -m pip show opencv-contrib-python | Select-String "^Version:").ToString().Split(" ")[-1]
     & $py -m pip install --force-reinstall --no-deps "opencv-contrib-python==$cv" -q
 }

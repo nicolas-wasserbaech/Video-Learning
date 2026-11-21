@@ -21,7 +21,7 @@ from vidlearn.sim.scene import CUBE_HALF
 from vidlearn.sim.scripted import waypoints_to_trajectory
 from vidlearn.sim.trajectory import Trajectory
 from vidlearn.video.geometry import Intrinsics, LiftedHand, cam_to_table_rotation, lift_track
-from vidlearn.video.hands import HandTrack
+from vidlearn.video.hands import INDEX_TIP, THUMB_TIP, HandTrack
 
 HOME_TCP_POS = np.array([0.307, 0.0, 0.487])  # TCP in der Home-Pose (siehe tests/test_ik.py)
 WS_LO = np.array([0.28, -0.32])  # erreichbarer, sinnvoller Tischbereich (xy)
@@ -34,6 +34,8 @@ PLACE_CLEARANCE = 0.006  # TCP etwas über der Ablagehöhe öffnen
 # läuft die Grenze sanft aus (kein Höhensprung, wenn sich die Hand entfernt).
 CLEAR_R0, CLEAR_R1, CLEAR_R2, CLEAR_R3 = 0.008, 0.02, 0.07, 0.15
 CLEAR_Z = 2 * CUBE_HALF + 0.025
+BORDER_MARGIN = 0.01  # Landmarks so nah am Bildrand (normiert) → Hand abgeschnitten, Tiefe unbrauchbar
+CUT_FIT = 0.25  # an Schnitten: so lange Abschnitte [s] je Seite für die Geradenanpassung
 
 
 def _smoothstep(x: np.ndarray) -> np.ndarray:
@@ -79,6 +81,7 @@ class RetargetResult:
         lines = [
             f"  Hand erkannt:        {r['detection_rate'] * 100:.0f} % der Frames ({r['frames']} Frames, {r['duration_s']:.1f} s), größte Lücke {r['max_gap_s']:.2f} s",
             f"  Handabstand Kamera:  Ø {r['mean_depth_m']:.2f} m",
+            f"  Kamera:              {r['camera']}",
             f"  Daumen-Zeigefinger:  offen Ø {r['aperture_open_cm']:.1f} cm, geschlossen Ø {r['aperture_closed_cm']:.1f} cm, Schwelle {r['grip_threshold_cm']:.1f} cm",
             f"  Greiferkennung über: {r['grip_source']}",
             f"  Greifereignisse:     {r['n_grasps']} (erstes Greifen bei {r['t_grasp']} s, letztes Loslassen bei {r['t_release']} s)",
@@ -96,13 +99,18 @@ class RetargetResult:
 
 
 # ---------------------------------------------------------------------------------------------- Signalverarbeitung
-def gaussian_smooth(x: np.ndarray, sigma_samples: float) -> np.ndarray:
+def gaussian_smooth(x: np.ndarray, sigma_samples: float, odd: bool = False) -> np.ndarray:
+    """Gauß-Glättung entlang der Zeit. odd=True: Rand per Punktspiegelung fortsetzen (erhält lineare Trends, kein
+    Nachhinken am Rand – wichtig an Schnitten, wo die Bewegung weitergeht)."""
     if sigma_samples <= 0.3 or len(x) < 3:
         return x.copy()
     r = int(np.ceil(3 * sigma_samples))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma_samples) ** 2)
     k /= k.sum()
-    pad = np.pad(x, [(r, r)] + [(0, 0)] * (x.ndim - 1), mode="edge")
+    if odd and len(x) > r + 1:
+        pad = np.concatenate([2 * x[:1] - x[r:0:-1], x, 2 * x[-1:] - x[-2 : -r - 2 : -1]])
+    else:
+        pad = np.pad(x, [(r, r)] + [(0, 0)] * (x.ndim - 1), mode="edge")
     if x.ndim == 1:
         return np.convolve(pad, k, mode="valid")
     return np.stack([np.convolve(pad[:, j], k, mode="valid") for j in range(x.shape[1])], axis=1)
@@ -200,15 +208,29 @@ def resting_object_xy(r: np.ndarray, grasp_runs: list[tuple[int, int]]) -> np.nd
     return out
 
 
+def _line_at(ts: np.ndarray, xs: np.ndarray, t: float) -> np.ndarray:
+    """Ausgleichsgerade durch (ts, xs) – (N,) und (N, D) – ausgewertet bei t."""
+    if len(ts) < 2:
+        return xs[-1] if abs(t - ts[-1]) <= abs(t - ts[0]) else xs[0]
+    A = np.column_stack([ts - t, np.ones_like(ts)])
+    coef, *_ = np.linalg.lstsq(A, xs, rcond=None)
+    return coef[1]
+
+
 # ---------------------------------------------------------------------------------------------- Hauptfunktion
 def retarget(
     track: HandTrack,
     cfg: RetargetConfig = RetargetConfig(),
     closed_override: np.ndarray | None = None,
     grip_source: str = "Daumen-Zeigefinger-Abstand",
+    camera=None,
+    shots: list[tuple[int, int]] | None = None,
+    cameras: list | None = None,
 ) -> RetargetResult:
     """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
-    ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt."""
+    ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt.
+    camera: geschätzte Kamera (eine Einstellung). shots + cameras: Indexbereiche der Einstellungen auf dem Track
+    und je eine Kamera (oder None = pitch/fov aus cfg) – für Videos mit Schnitten."""
     if cfg.task not in ("pick_place", "stack"):
         raise ValueError("task muss 'pick_place' oder 'stack' sein")
     if cfg.orientation not in ("fixed", "yaw"):
@@ -217,8 +239,12 @@ def retarget(
     if track.valid.sum() < 10:
         raise ValueError(f"Zu wenige Frames mit erkannter Hand ({int(track.valid.sum())}).")
 
-    K = Intrinsics.from_fov(track.width, track.height, cfg.fov_deg)
-    lifted = lift_track(track, K)
+    # --- Einstellungen (Schnitte): jede mit eigener Kamera; ohne Angabe eine Einstellung für den ganzen Clip
+    N = len(track)
+    if shots is None:
+        shots, cameras = [(0, N)], [camera]
+    elif cameras is None:
+        cameras = [None] * len(shots)
     first, last = np.flatnonzero(track.valid)[[0, -1]]
     sl = slice(first, last + 1)
     t = track.t[sl]
@@ -229,12 +255,76 @@ def retarget(
     if max_gap > 0.5:
         warnings.append(f"Hand war bis zu {max_gap:.1f} s nicht sichtbar – Bahn dort nur interpoliert.")
 
-    # --- 3D-Greifpunkt im Kameraframe: Lücken füllen, glätten (Tiefe stärker)
-    g_cam = fill_gaps(t, lifted.grasp_cam[sl], valid)
-    g_cam[:, :2] = gaussian_smooth(g_cam[:, :2], cfg.smooth_xy / dt_v)
-    g_cam[:, 2:] = gaussian_smooth(g_cam[:, 2:], cfg.smooth_depth / dt_v)
-    aperture = gaussian_smooth(median_filter(fill_gaps(t, lifted.aperture[sl], valid), 5), 0.03 / dt_v)
-    palm_cam = gaussian_smooth(fill_gaps(t, lifted.palm_dir_cam[sl], valid), 0.08 / dt_v)
+    n = len(t)
+    p = np.full((n, 3), np.nan)  # Greifpunkt im (gemeinsamen) Tischframe
+    palm = np.full((n, 3), np.nan)
+    aperture = np.full(n, np.nan)
+    depths, cut_frac, cam_notes = [], [], []
+    lifted = None
+    prev_tail = None  # (Zeiten, Rohpositionen) am Ende der vorigen Einstellung – für die Verbindung am Schnitt
+    for si, ((a, b), cam) in enumerate(zip(shots, cameras)):
+        a2, b2 = max(a, first), min(b, last + 1)
+        if b2 <= a2:
+            continue
+        loc = slice(a2 - first, b2 - first)
+        ts, v = t[loc], valid[loc]
+        if v.sum() < 2:  # Einstellung ohne (verwertbare) Hand – wird später überbrückt
+            continue
+        # Kamera: automatisch geschätzt (camera.CameraEstimate: Bildwinkel + Tischebene) oder aus pitch/fov
+        K = cam.K if cam is not None else Intrinsics.from_fov(track.width, track.height, cfg.fov_deg)
+        if cam is not None:
+            R = cam.rotation @ (np.diag([-1.0, 1.0, 1.0]) if cfg.mirror else np.eye(3))
+            cam_notes.append(f"Neigung {cam.pitch_deg:.0f}°, Rollen {cam.roll_deg:.0f}°, Bildwinkel {cam.fov_deg:.0f}°")
+        else:
+            R = cam_to_table_rotation(cfg.pitch_deg, cfg.mirror)
+        lifted = lift_track(track, K)
+
+        # Tiefe bei abgeschnittener Hand unbrauchbar: Die Tiefe stammt aus der Handgröße; ragt die Hand über den
+        # Bildrand, wirkt sie kleiner (= weiter weg) und die Bahn "stürzt" (in Draufsicht nach unten). Dort die Tiefe
+        # aus den Nachbarframes interpolieren und den Punkt auf dem Sehstrahl des (sichtbaren) Greifpunkts neu setzen.
+        g_raw = lifted.grasp_cam[a2:b2].copy()
+        lm = track.image_lm[a2:b2, :, :2]
+        cut = v & ((lm < BORDER_MARGIN) | (lm > 1.0 - BORDER_MARGIN)).any(axis=(1, 2))
+        good = v & ~cut
+        if cut.any() and good.sum() >= 2:
+            depth = np.interp(ts, ts[good], g_raw[good, 2])
+            uv = lm[:, [THUMB_TIP, INDEX_TIP]].mean(axis=1) * [track.width, track.height]
+            g_raw[cut, 0] = (uv[cut, 0] - K.cx) / K.fx * depth[cut]
+            g_raw[cut, 1] = (uv[cut, 1] - K.cy) / K.fy * depth[cut]
+            g_raw[cut, 2] = depth[cut]
+        cut_frac.append((int(cut.sum()), len(cut)))
+
+        # 3D-Greifpunkt im Kameraframe: Lücken füllen, glätten (Tiefe stärker) – nur innerhalb der Einstellung
+        g = fill_gaps(ts, g_raw, v)
+        raw = (g @ R.T) * cfg.scale  # ungeglättet, für die Verbindung am Schnitt
+        odd = len(shots) > 1  # an Schnitten Rand fortsetzen statt festhalten
+        g[:, :2] = gaussian_smooth(g[:, :2], cfg.smooth_xy / dt_v, odd)
+        g[:, 2:] = gaussian_smooth(g[:, 2:], cfg.smooth_depth / dt_v, odd)
+        ps = (g @ R.T) * cfg.scale
+        # Stetigkeit am Schnitt: Ein Schnitt ändert die Position der Hand nicht (zeitlich durchgehender Schnitt).
+        # Beide Seiten werden aus ihren Rohpositionen (je CUT_FIT s) linear auf den Schnittzeitpunkt extrapoliert –
+        # geglättete Randwerte hinken bei bewegter Hand hinterher und würden einen bleibenden Versatz erzeugen.
+        if prev_tail is not None:
+            tc = 0.5 * (prev_tail[0][-1] + ts[0])
+            head = ts <= ts[0] + CUT_FIT
+            ps += _line_at(prev_tail[0], prev_tail[1], tc) - _line_at(ts[head], raw[head], tc)
+        tail = ts >= ts[-1] - CUT_FIT
+        prev_tail = (ts[tail], raw[tail] + (ps[-1] - (g[-1] @ R.T) * cfg.scale))
+        p[loc] = ps
+        palm[loc] = gaussian_smooth(fill_gaps(ts, lifted.palm_dir_cam[a2:b2], v), 0.08 / dt_v) @ R.T
+        aperture[loc] = gaussian_smooth(median_filter(fill_gaps(ts, lifted.aperture[a2:b2], v), 5), 0.03 / dt_v)
+        depths.append(float(np.nanmean(lifted.grasp_cam[a2:b2, 2])))
+    ok = np.isfinite(p[:, 0])
+    if ok.sum() < 2:
+        raise ValueError("Keine Einstellung mit ausreichend erkannter Hand.")
+    if not ok.all():  # Einstellungen ohne Hand überbrücken
+        p, palm = fill_gaps(t, np.nan_to_num(p), ok), fill_gaps(t, np.nan_to_num(palm), ok)
+        aperture = fill_gaps(t, np.nan_to_num(aperture), ok)
+    n_cut = sum(c for c, _ in cut_frac)
+    if n_cut > 0.1 * n:
+        warnings.append(f"Hand in {n_cut / n * 100:.0f} % der Frames am Bildrand abgeschnitten – Tiefe dort interpoliert.")
+    if len(depths) > 1:  # nur Einstellungen mit Hand zählen (z. B. nicht ein schwarzer Vorspann)
+        warnings.append(f"{len(depths)} Einstellungen (Schnitte) mit Hand – Bahn an den Schnitten stetig verbunden.")
 
     # --- Greifzustand: aus der Objektbewegung (falls übergeben) oder aus dem Daumen-Zeigefinger-Abstand
     closed_ap, thr, open_mean, closed_mean, note = detect_grip(aperture, dt_v, cfg.grip_threshold, cfg.grip_min_duration)
@@ -246,11 +336,6 @@ def retarget(
         if note:
             warnings.append(note)
     grasp_runs = _runs(closed)
-
-    # --- Kameraframe → Tischframe
-    R = cam_to_table_rotation(cfg.pitch_deg, cfg.mirror)
-    p = (g_cam @ R.T) * cfg.scale
-    palm = palm_cam @ R.T
 
     # Szene: Objekt am ersten Greifpunkt, Ziel am letzten Ablegepunkt
     i_g = grasp_runs[0][0] if grasp_runs else None
@@ -308,6 +393,8 @@ def retarget(
     if (r[:, 2] > Z_MAX).any():
         warnings.append("Bahn reicht über die maximale Höhe – wird begrenzt.")
     r[:, 2] = np.clip(r[:, 2], Z_MIN, Z_MAX)
+    # Getragenes Objekt kann nicht in den Tisch: während des Greifens mindestens Greifhöhe
+    r[closed, 2] = np.maximum(r[closed, 2], GRASP_Z)
 
     # --- Orientierung
     if cfg.orientation == "yaw":
@@ -379,7 +466,8 @@ def retarget(
         "source_kind": "video",
         "hand": track.meta.get("hand"),
         "seed": 0,
-        "retarget": {**asdict(cfg), "scale_used": cfg.scale * scale_fit, "grip_threshold_used": float(thr), "grip_source": grip_source},
+        "retarget": {**asdict(cfg), "scale_used": cfg.scale * scale_fit, "grip_threshold_used": float(thr), "grip_source": grip_source,
+                     "cameras": [c.to_dict() if c is not None else None for c in cameras], "shots": [list(x) for x in shots]},
     }
     if scene is not None:
         meta["scene"] = scene
@@ -390,7 +478,12 @@ def retarget(
         "detection_rate": track.detection_rate,
         "duration_s": float(track.t[-1] - track.t[0]) if len(track) > 1 else 0.0,
         "max_gap_s": max_gap,
-        "mean_depth_m": float(np.nanmean(lifted.grasp_cam[:, 2])),
+        "mean_depth_m": float(np.mean(depths)),
+        "camera": (
+            ("automatisch – " + " | ".join(cam_notes)) if cam_notes
+            else f"vorgegeben – Neigung {cfg.pitch_deg:.0f}°, Bildwinkel {cfg.fov_deg:.0f}°"
+        ),
+        "shots": len(depths),
         "aperture_open_cm": open_mean * 100,
         "aperture_closed_cm": closed_mean * 100,
         "grip_threshold_cm": thr * 100,

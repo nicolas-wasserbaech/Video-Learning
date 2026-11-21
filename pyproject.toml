@@ -26,6 +26,9 @@ detect = [
     # selbst nachinstallieren (und einen Neustart verlangen).
     "clip @ git+https://github.com/ultralytics/CLIP.git",
 ]
+# Automatische Kamerageometrie (Neigung, Bildwinkel) aus einem Bild: MoGe-2 (Microsoft, MIT-Lizenz), und
+# Schnitterkennung (PySceneDetect, BSD-3). Beide ziehen eine andere OpenCV-Variante nach – setup.ps1 repariert das.
+geometry = ["moge @ git+https://github.com/microsoft/MoGe.git", "scenedetect>=0.7"]
 
 [tool.setuptools.packages.find]
 include = ["vidlearn*"]

@@ -39,6 +39,7 @@ class ObjectTrack:
     fps: float
     meta: dict = field(default_factory=dict)
     detected: np.ndarray | None = None  # (N,) Box stammt aus einer Erkennung (sonst überbrückt/angenommen)
+    state: np.ndarray | None = None  # (N,) -1 = in der Hand, k >= 0 = ruht an Ort k (nur object_states)
 
     def __len__(self) -> int:
         return len(self.t)
@@ -55,7 +56,7 @@ class ObjectTrack:
     def save(self, path: str | Path) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        extra = {"detected": self.detected} if self.detected is not None else {}
+        extra = {k: v for k, v in (("detected", self.detected), ("state", self.state)) if v is not None}
         np.savez_compressed(
             path, t=self.t, frame_idx=self.frame_idx, valid=self.valid, boxes=self.boxes,
             width=self.width, height=self.height, fps=self.fps, meta=np.array(json.dumps(self.meta)), **extra,
@@ -69,6 +70,7 @@ class ObjectTrack:
                 t=f["t"], frame_idx=f["frame_idx"], valid=f["valid"], boxes=f["boxes"], width=int(f["width"]),
                 height=int(f["height"]), fps=float(f["fps"]), meta=json.loads(str(f["meta"])),
                 detected=f["detected"] if "detected" in f.files else None,
+                state=f["state"] if "state" in f.files else None,
             )  # fmt: skip
 
 

@@ -1,6 +1,7 @@
 """Lädt externe Assets:
 - Franka-Panda-Modell aus MuJoCo Menagerie (Sparse-Checkout, nur benötigter Ordner)
 - MediaPipe-Handmodell (hand_landmarker.task) für die Video-Pipeline
+- optional: YOLOE-26 (Objekterkennung) und MoGe-2 (Kamerageometrie), falls installiert
 
 Aufruf:  python scripts/setup_assets.py
 """
@@ -67,10 +68,24 @@ def setup_detector() -> bool:
     return True
 
 
+def setup_geometry() -> bool:
+    """MoGe-2-Gewichte (Kamerageometrie) vorab laden (nur wenn MoGe installiert ist)."""
+    sys.path.insert(0, str(ROOT))
+    from vidlearn.video.camera import GeometryEstimator, geometry_available
+
+    if not geometry_available():
+        print("Kamerageometrie (MoGe) nicht installiert (optional) – übersprungen.")
+        return True
+    GeometryEstimator()
+    print("Kamerageometrie OK")
+    return True
+
+
 def main() -> int:
     ok = setup_menagerie()
     ok = setup_hand_model() and ok
     ok = setup_detector() and ok
+    ok = setup_geometry() and ok
     return 0 if ok else 1
 
 
