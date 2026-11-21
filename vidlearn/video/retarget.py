@@ -29,6 +29,16 @@ WS_HI = np.array([0.72, 0.32])
 Z_MIN, Z_MAX = 0.015, 0.6
 GRASP_Z = CUBE_HALF + 0.002  # TCP-Höhe beim Greifen (Würfelmitte)
 PLACE_CLEARANCE = 0.006  # TCP etwas über der Ablagehöhe öffnen
+# Sicherheitstrichter: ab CLEAR_R0 seitlichem Versatz zur Objektmitte steigt die Mindesthöhe, ab CLEAR_R1 muss
+# der TCP über der Objektoberkante (Fingerspitzen ragen ~1 cm unter den TCP) bleiben; zwischen CLEAR_R2 und CLEAR_R3
+# läuft die Grenze sanft aus (kein Höhensprung, wenn sich die Hand entfernt).
+CLEAR_R0, CLEAR_R1, CLEAR_R2, CLEAR_R3 = 0.008, 0.02, 0.07, 0.15
+CLEAR_Z = 2 * CUBE_HALF + 0.025
+
+
+def _smoothstep(x: np.ndarray) -> np.ndarray:
+    x = np.clip(x, 0.0, 1.0)
+    return 3 * x**2 - 2 * x**3
 
 
 @dataclass
@@ -43,7 +53,9 @@ class RetargetConfig:
     time_scale: float = 1.0  # > 1: langsamer als im Video ausführen
     grip_threshold: float | None = None  # Daumen-Zeigefinger-Abstand [m] für "geschlossen"; None = automatisch
     grip_min_duration: float = 0.25  # kürzere Greif-/Öffnungsphasen werden ignoriert [s]
-    grip_pause: float = 0.4  # Haltezeit an jedem Greif-/Loslassereignis [s]
+    grip_pause: float = 0.4  # Haltezeit nach jedem Greif-/Loslassereignis [s]
+    grip_settle: float = 0.3  # Haltezeit davor, damit der Arm zur Ruhe kommt [s]
+    clearance: bool = True  # Sicherheitstrichter um das ruhende Objekt
     smooth_xy: float = 0.04  # Glättung in der Bildebene (Gauß-Sigma) [s]
     smooth_depth: float = 0.12  # Glättung in Tiefenrichtung (verrauschter) [s]
     contact_fix: bool = True  # Höhe am Ablegepunkt auf Tischkontakt korrigieren
@@ -68,11 +80,12 @@ class RetargetResult:
             f"  Hand erkannt:        {r['detection_rate'] * 100:.0f} % der Frames ({r['frames']} Frames, {r['duration_s']:.1f} s), größte Lücke {r['max_gap_s']:.2f} s",
             f"  Handabstand Kamera:  Ø {r['mean_depth_m']:.2f} m",
             f"  Daumen-Zeigefinger:  offen Ø {r['aperture_open_cm']:.1f} cm, geschlossen Ø {r['aperture_closed_cm']:.1f} cm, Schwelle {r['grip_threshold_cm']:.1f} cm",
-            f"  Greifereignisse:     {r['n_grasps']} (Greifen bei {r['t_grasp']} s, Loslassen bei {r['t_release']} s)",
+            f"  Greiferkennung über: {r['grip_source']}",
+            f"  Greifereignisse:     {r['n_grasps']} (erstes Greifen bei {r['t_grasp']} s, letztes Loslassen bei {r['t_release']} s)",
             f"  Maßstab:             {r['scale_used']:.2f}" + (" (an Arbeitsraum angepasst)" if r["scaled_to_fit"] else ""),
         ]
         if r.get("contact_correction_cm") is not None:
-            lines.append(f"  Höhenkorrektur:      {r['contact_correction_cm']:+.1f} cm am Ablegepunkt")
+            lines.append(f"  Höhenkorrektur:      max. {r['contact_correction_cm']:+.1f} cm an Greif-/Ablegepunkten")
         if r.get("scene"):
             s = r["scene"]
             lines.append(f"  Szene:               Würfel {np.round(s['cube'], 3).tolist()}  ->  Ziel {np.round(s['goal'], 3).tolist()}")
@@ -172,8 +185,30 @@ def detect_grip(aperture: np.ndarray, dt: float, threshold: float | None, min_du
     return closed, thr, open_mean, closed_mean, None
 
 
+def resting_object_xy(r: np.ndarray, grasp_runs: list[tuple[int, int]]) -> np.ndarray:
+    """xy-Position des ruhenden Objekts pro Frame (NaN während des Tragens): anfangs am ersten Greifpunkt,
+    nach jedem Loslassen am jeweiligen Ablegepunkt."""
+    n = len(r)
+    out = np.full((n, 2), np.nan)
+    pos, t0 = r[grasp_runs[0][0], :2], 0
+    for s, e in grasp_runs:
+        out[t0:s] = pos
+        if e >= n:
+            return out
+        pos, t0 = r[e, :2], e
+    out[t0:] = pos
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- Hauptfunktion
-def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> RetargetResult:
+def retarget(
+    track: HandTrack,
+    cfg: RetargetConfig = RetargetConfig(),
+    closed_override: np.ndarray | None = None,
+    grip_source: str = "Daumen-Zeigefinger-Abstand",
+) -> RetargetResult:
+    """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
+    ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt."""
     if cfg.task not in ("pick_place", "stack"):
         raise ValueError("task muss 'pick_place' oder 'stack' sein")
     if cfg.orientation not in ("fixed", "yaw"):
@@ -201,10 +236,15 @@ def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> Retarg
     aperture = gaussian_smooth(median_filter(fill_gaps(t, lifted.aperture[sl], valid), 5), 0.03 / dt_v)
     palm_cam = gaussian_smooth(fill_gaps(t, lifted.palm_dir_cam[sl], valid), 0.08 / dt_v)
 
-    # --- Greifzustand
-    closed, thr, open_mean, closed_mean, note = detect_grip(aperture, dt_v, cfg.grip_threshold, cfg.grip_min_duration)
-    if note:
-        warnings.append(note)
+    # --- Greifzustand: aus der Objektbewegung (falls übergeben) oder aus dem Daumen-Zeigefinger-Abstand
+    closed_ap, thr, open_mean, closed_mean, note = detect_grip(aperture, dt_v, cfg.grip_threshold, cfg.grip_min_duration)
+    if closed_override is not None:
+        closed = np.asarray(closed_override, bool)[sl].copy()
+        closed[0] = False  # Roboter startet mit offenem Greifer
+    else:
+        closed = closed_ap
+        if note:
+            warnings.append(note)
     grasp_runs = _runs(closed)
 
     # --- Kameraframe → Tischframe
@@ -212,10 +252,11 @@ def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> Retarg
     p = (g_cam @ R.T) * cfg.scale
     palm = palm_cam @ R.T
 
+    # Szene: Objekt am ersten Greifpunkt, Ziel am letzten Ablegepunkt
     i_g = grasp_runs[0][0] if grasp_runs else None
-    i_l = grasp_runs[0][1] if grasp_runs and grasp_runs[0][1] < len(closed) else None
+    i_l = grasp_runs[-1][1] if grasp_runs and grasp_runs[-1][1] < len(closed) else None
     if len(grasp_runs) > 1:
-        warnings.append(f"{len(grasp_runs)} Greifphasen erkannt – für die Szene wird nur die erste verwendet.")
+        warnings.append(f"{len(grasp_runs)} Greifphasen erkannt – Ziel ist der letzte Ablegepunkt.")
     if i_g is not None and i_l is None:
         warnings.append("Objekt wird bis zum Videoende gehalten (kein Loslassen erkannt).")
 
@@ -246,12 +287,20 @@ def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> Retarg
     r = rel + target
     r[:, :2] = np.clip(r[:, :2], WS_LO, WS_HI)
 
-    # --- Kontaktkorrektur der Höhe: am Ablegepunkt muss der Würfel auf dem Tisch/Zielwürfel stehen
+    # --- Kontaktkorrektur der Höhe: bei jedem Greifen/Loslassen steht das Objekt auf dem Tisch (bzw. beim letzten
+    # Ablegen im Stack-Task auf dem Zielwürfel). Abweichungen (Tiefendrift) werden dazwischen linear ausgeglichen.
     contact_corr = None
-    if cfg.contact_fix and i_g is not None and i_l is not None:
-        contact_corr = place_z - r[i_l, 2]
-        ramp = np.clip((np.arange(len(r)) - i_g) / max(i_l - i_g, 1), 0.0, 1.0)
-        r[:, 2] += ramp * contact_corr
+    if cfg.contact_fix and grasp_runs:
+        idx, req = [], []
+        for k, (s, e) in enumerate(grasp_runs):
+            idx.append(s)
+            req.append(GRASP_Z)
+            if e < len(r):
+                idx.append(e)
+                req.append(place_z if k == len(grasp_runs) - 1 else GRASP_Z + PLACE_CLEARANCE)
+        offsets = np.array(req) - r[idx, 2]
+        r[:, 2] += np.interp(np.arange(len(r)), idx, offsets)
+        contact_corr = float(offsets[np.argmax(np.abs(offsets))])
         if abs(contact_corr) > 0.06:
             warnings.append(
                 f"Große Höhenkorrektur ({contact_corr * 100:+.0f} cm) – Kameraneigung (--pitch) oder Bildwinkel (--fov) prüfen."
@@ -276,14 +325,29 @@ def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> Retarg
     closed_g = np.interp(tg, t_rel, closed.astype(float)) >= 0.5
     src_g = t[0] + tg / cfg.time_scale
 
-    # --- Pausen an Greifereignissen einfügen
+    # --- Sicherheitstrichter um das ruhende Objekt: Eine menschliche Hand darf sich seitlich und tief nähern,
+    # ein Parallelgreifer würde das Objekt dabei wegschieben. Außerhalb der Tragephasen muss der TCP daher über der
+    # Objektoberkante bleiben, solange er nicht über dem Objekt zentriert ist (Anfahren/Wegziehen senkrecht).
+    if cfg.clearance and grasp_runs:
+        frame_of_grid = np.clip(np.searchsorted(t_rel, tg, side="right") - 1, 0, len(t_rel) - 1)
+        obj_g = resting_object_xy(r, grasp_runs)[frame_of_grid]
+        obj_g[closed_g] = np.nan
+        d = np.linalg.norm(pos_g[:, :2] - obj_g, axis=1)
+        inner = _smoothstep((d - CLEAR_R0) / (CLEAR_R1 - CLEAR_R0))
+        outer = 1.0 - _smoothstep((d - CLEAR_R2) / (CLEAR_R3 - CLEAR_R2))
+        z_safe = np.where(np.isfinite(d), GRASP_Z + inner * outer * (CLEAR_Z - GRASP_Z), -np.inf)
+        pos_g[:, 2] = np.maximum(pos_g[:, 2], z_safe)
+
+    # --- Pausen an Greifereignissen: erst Arm beruhigen (alter Greiferzustand), dann Greifer schalten und halten
+    n_settle = int(round(cfg.grip_settle / cfg.dt))
     n_pause = int(round(cfg.grip_pause / cfg.dt))
     rows, src = [], []
     for k in range(n):
         if k > 0 and closed_g[k] != closed_g[k - 1]:
-            for _ in range(n_pause):
-                rows.append((pos_g[k], yaw_g[k], closed_g[k]))
-                src.append(src_g[k])
+            for state, count in ((closed_g[k - 1], n_settle), (closed_g[k], n_pause)):
+                for _ in range(count):
+                    rows.append((pos_g[k], yaw_g[k], state))
+                    src.append(src_g[k])
         rows.append((pos_g[k], yaw_g[k], closed_g[k]))
         src.append(src_g[k])
     body = np.array([np.concatenate([pp, topdown_quat(yy), [float(cc)]]) for pp, yy, cc in rows])
@@ -315,7 +379,7 @@ def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> Retarg
         "source_kind": "video",
         "hand": track.meta.get("hand"),
         "seed": 0,
-        "retarget": {**asdict(cfg), "scale_used": cfg.scale * scale_fit, "grip_threshold_used": float(thr)},
+        "retarget": {**asdict(cfg), "scale_used": cfg.scale * scale_fit, "grip_threshold_used": float(thr), "grip_source": grip_source},
     }
     if scene is not None:
         meta["scene"] = scene
@@ -331,6 +395,7 @@ def retarget(track: HandTrack, cfg: RetargetConfig = RetargetConfig()) -> Retarg
         "aperture_closed_cm": closed_mean * 100,
         "grip_threshold_cm": thr * 100,
         "n_grasps": len(grasp_runs),
+        "grip_source": grip_source,
         "t_grasp": round(float(t[i_g]), 2) if i_g is not None else None,
         "t_release": round(float(t[i_l]), 2) if i_l is not None else None,
         "scale_used": cfg.scale * scale_fit,

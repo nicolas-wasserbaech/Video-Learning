@@ -146,3 +146,78 @@ def test_mediapipe_runs_on_video_without_hands(tmp_path):
     imageio.mimwrite(path, [np.full((240, 320, 3), 128, np.uint8)] * 10, fps=10, macro_block_size=1)
     track = extract_hand_track(path, progress=False)
     assert len(track) == 10 and not track.valid.any()
+
+
+# ------------------------------------------------------------------ Objektbasierte Greiferkennung
+def test_grip_from_object_matches_truth():
+    from vidlearn.video.interaction import grip_from_object
+
+    track, truth = make_synthetic_track(noise_px=1.0, seed=2)
+    g = grip_from_object(track, truth["object_track"])
+    assert len(g.segments) == 1
+    start, end, disp = g.segments[0]
+    assert abs(start - 2.5) < 0.2 and abs(end - 5.2) < 0.2 and disp > 1.0
+
+
+def test_grip_from_object_ignores_resting_object():
+    from vidlearn.video.interaction import grip_from_object
+    from vidlearn.video.objects import ObjectTrack
+
+    track, truth = make_synthetic_track()
+    o = truth["object_track"]
+    still = ObjectTrack(o.t, o.frame_idx, o.valid, np.repeat(o.boxes[:1], len(o), 0), o.width, o.height, o.fps)
+    still.boxes[:, :2] += np.random.default_rng(0).normal(0, 1.0, (len(o), 2))  # Tracker-Rauschen
+    g = grip_from_object(track, still)
+    assert not g.closed.any() and g.segments == []
+
+
+def test_resting_object_xy_with_two_moves():
+    from vidlearn.video.retarget import resting_object_xy
+
+    r = np.zeros((10, 3))
+    r[:, 0] = np.arange(10)
+    out = resting_object_xy(r, [(2, 4), (6, 8)])
+    assert np.all(out[:2, 0] == 2) and np.isnan(out[2:4]).all()
+    assert np.all(out[4:6, 0] == 4) and np.isnan(out[6:8]).all() and np.all(out[8:, 0] == 8)
+
+
+def test_object_grip_whole_hand_grasp_in_sim():
+    """Greifen nur am Objekt erkennbar (Fingeröffnung bleibt konstant, wie beim Griff mit der ganzen Hand)."""
+    from vidlearn.video.interaction import grip_from_object
+
+    track, truth = make_synthetic_track(noise_px=1.0, seed=3)
+    track.world_lm[:] = track.world_lm[0]  # Handform konstant → Daumen-Zeigefinger-Abstand ändert sich nicht
+    assert retarget(track).report["n_grasps"] == 0
+    res = retarget(track, closed_override=grip_from_object(track, truth["object_track"]).closed, grip_source="Objekt")
+    assert res.report["n_grasps"] == 1
+    assert _run_in_sim(res).success
+
+
+def test_clearance_funnel_prevents_pushing_on_side_approach():
+    from vidlearn.video.interaction import grip_from_object
+
+    track, truth = make_synthetic_track(side_approach=True, noise_px=1.0, seed=5)
+    closed = grip_from_object(track, truth["object_track"]).closed
+    with_funnel = retarget(track, RetargetConfig(clearance=True), closed_override=closed)
+    without = retarget(track, RetargetConfig(clearance=False), closed_override=closed)
+    assert _run_in_sim(with_funnel).success
+    assert not _run_in_sim(without).success  # Greifer schiebt den Würfel beim seitlichen Anfahren weg
+
+
+def test_find_and_track_object_in_rendered_video(tmp_path):
+    from vidlearn.video.interaction import grip_from_object
+    from vidlearn.video.objects import find_moved_object, track_object
+    from vidlearn.video.synthetic import render_synthetic_video
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, noise_px=0.5, seed=2)
+    path = tmp_path / "syn.mp4"
+    render_synthetic_video(track, truth, path, scale=1.0)
+    found = find_moved_object(path, track)
+    assert found is not None
+    box, t_init, _ = found
+    true_box = truth["object_track"].boxes[0]
+    assert np.linalg.norm((np.array(box[:2]) + np.array(box[2:]) / 2) - (true_box[:2] + true_box[2:] / 2)) < 8
+    obj = track_object(path, box, t_init, progress=False)
+    assert np.median(np.linalg.norm(obj.centers - truth["object_track"].centers, axis=1)) < 4
+    g = grip_from_object(track, obj)
+    assert len(g.segments) == 1 and abs(g.segments[0][0] - 2.5) < 0.25 and abs(g.segments[0][1] - 5.2) < 0.25
