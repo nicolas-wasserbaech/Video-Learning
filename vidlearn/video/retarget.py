@@ -226,11 +226,15 @@ def retarget(
     camera=None,
     shots: list[tuple[int, int]] | None = None,
     cameras: list | None = None,
+    groups: list[int] | None = None,
+    skip: set[int] | None = None,
 ) -> RetargetResult:
     """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
     ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt.
     camera: geschätzte Kamera (eine Einstellung). shots + cameras: Indexbereiche der Einstellungen auf dem Track
-    und je eine Kamera (oder None = pitch/fov aus cfg) – für Videos mit Schnitten."""
+    und je eine Kamera (oder None = pitch/fov aus cfg) – für Videos mit Schnitten. groups: Kameragruppe je
+    Einstellung (gleiche Kamera = gleiches Koordinatensystem, keine Verbindung über den Schnitt nötig). skip:
+    Einstellungen ohne brauchbare Kamera – werden ausgelassen und überbrückt."""
     if cfg.task not in ("pick_place", "stack"):
         raise ValueError("task muss 'pick_place' oder 'stack' sein")
     if cfg.orientation not in ("fixed", "yaw"):
@@ -262,13 +266,16 @@ def retarget(
     depths, cut_frac, cam_notes = [], [], []
     lifted = None
     prev_tail = None  # (Zeiten, Rohpositionen) am Ende der vorigen Einstellung – für die Verbindung am Schnitt
+    prev_si = None  # zuletzt verarbeitete Einstellung (nur direkt anschließende werden extrapoliert verbunden)
+    group_offset: dict[int, np.ndarray] = {}  # Versatz je Kameragruppe (gleiche Kamera = gleiches Koordinatensystem)
+    skip = skip or set()
     for si, ((a, b), cam) in enumerate(zip(shots, cameras)):
         a2, b2 = max(a, first), min(b, last + 1)
         if b2 <= a2:
             continue
         loc = slice(a2 - first, b2 - first)
         ts, v = t[loc], valid[loc]
-        if v.sum() < 2:  # Einstellung ohne (verwertbare) Hand – wird später überbrückt
+        if v.sum() < 2 or si in skip:  # ohne (verwertbare) Hand bzw. ohne brauchbare Kamera – wird überbrückt
             continue
         # Kamera: automatisch geschätzt (camera.CameraEstimate: Bildwinkel + Tischebene) oder aus pitch/fov
         K = cam.K if cam is not None else Intrinsics.from_fov(track.width, track.height, cfg.fov_deg)
@@ -304,12 +311,24 @@ def retarget(
         # Stetigkeit am Schnitt: Ein Schnitt ändert die Position der Hand nicht (zeitlich durchgehender Schnitt).
         # Beide Seiten werden aus ihren Rohpositionen (je CUT_FIT s) linear auf den Schnittzeitpunkt extrapoliert –
         # geglättete Randwerte hinken bei bewegter Hand hinterher und würden einen bleibenden Versatz erzeugen.
-        if prev_tail is not None:
-            tc = 0.5 * (prev_tail[0][-1] + ts[0])
-            head = ts <= ts[0] + CUT_FIT
-            ps += _line_at(prev_tail[0], prev_tail[1], tc) - _line_at(ts[head], raw[head], tc)
+        # Gleiche Kamera wie eine frühere Einstellung: deren Koordinatensystem übernehmen (z. B. Hauptkamera →
+        # Nahaufnahme → zurück); sonst stetig an die vorige Einstellung anschließen.
+        gid = groups[si] if groups is not None else si
+        offset = np.zeros(3)
+        if gid in group_offset:
+            offset = group_offset[gid]
+        elif prev_tail is not None:
+            if prev_si == si - 1:  # direkt anschließend: beidseitig auf den Schnittzeitpunkt extrapolieren
+                tc = 0.5 * (prev_tail[0][-1] + ts[0])
+                head = ts <= ts[0] + CUT_FIT
+                offset = _line_at(prev_tail[0], prev_tail[1], tc) - _line_at(ts[head], raw[head], tc)
+            else:  # dazwischen ausgelassene Einstellung: ohne Extrapolation an die letzte bekannte Position
+                offset = prev_tail[1][-1] - raw[0]
+        group_offset.setdefault(gid, offset)
+        ps += offset
         tail = ts >= ts[-1] - CUT_FIT
-        prev_tail = (ts[tail], raw[tail] + (ps[-1] - (g[-1] @ R.T) * cfg.scale))
+        prev_tail = (ts[tail], raw[tail] + offset)
+        prev_si = si
         p[loc] = ps
         palm[loc] = gaussian_smooth(fill_gaps(ts, lifted.palm_dir_cam[a2:b2], v), 0.08 / dt_v) @ R.T
         aperture[loc] = gaussian_smooth(median_filter(fill_gaps(ts, lifted.aperture[a2:b2], v), 5), 0.03 / dt_v)
@@ -324,7 +343,11 @@ def retarget(
     if n_cut > 0.1 * n:
         warnings.append(f"Hand in {n_cut / n * 100:.0f} % der Frames am Bildrand abgeschnitten – Tiefe dort interpoliert.")
     if len(depths) > 1:  # nur Einstellungen mit Hand zählen (z. B. nicht ein schwarzer Vorspann)
-        warnings.append(f"{len(depths)} Einstellungen (Schnitte) mit Hand – Bahn an den Schnitten stetig verbunden.")
+        same = groups is not None and len(set(groups)) < len(groups)
+        warnings.append(f"{len(depths)} Einstellungen (Schnitte) mit Hand verbunden"
+                        + (" – gleiche Kamera erkannt, gemeinsames Koordinatensystem." if same else "."))  # fmt: skip
+    if skip:
+        warnings.append(f"{len(skip)} Einstellung(en) ohne brauchbare Kamerageometrie überbrückt.")
 
     # --- Greifzustand: aus der Objektbewegung (falls übergeben) oder aus dem Daumen-Zeigefinger-Abstand
     closed_ap, thr, open_mean, closed_mean, note = detect_grip(aperture, dt_v, cfg.grip_threshold, cfg.grip_min_duration)

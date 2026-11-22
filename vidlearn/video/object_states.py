@@ -501,7 +501,9 @@ def _track_local(video, box, t_first: float, t_last: float, stride: int, backwar
     return np.array([f[1] for f in frames]), np.array(centers)
 
 
-def refine_events(video, res: StateResult, dets: FrameDetections, search: float = 6.0, lead: float = 0.1) -> list[tuple]:
+def refine_events(
+    video, res: StateResult, dets: FrameDetections, search: float = 6.0, lead: float = 0.1, hand: HandTrack | None = None
+) -> list[tuple]:
     """Ereigniszeiten aus der Viterbi-Folge an der tatsächlichen Objektbewegung ausrichten.
 
     Viterbi erkennt das Greifen erst, wenn die Hand den Startort verlässt, und das Ablegen schon, sobald der Zielort
@@ -509,8 +511,12 @@ def refine_events(video, res: StateResult, dets: FrameDetections, search: float 
     *freien* Blick auf den Startort (erkannt, Hand noch nicht dran), fürs Ablegen rückwärts ab dem ersten freien
     Blick auf den Zielort (Hand schon weg). Der Bewegungsbeginn (rückwärts: das Bewegungsende) ist der verfeinerte
     Zeitpunkt. "Erkannt" allein reicht nicht: In der Draufsicht bleibt ein angehobenes Objekt an derselben
-    Bildstelle und wird dort weiter erkannt. Ändert die Zustandsfolge in res.track.state."""
-    from vidlearn.video.interaction import motion_onset, object_speed
+    Bildstelle und wird dort weiter erkannt. Ändert die Zustandsfolge in res.track.state.
+
+    Mit `hand` werden die Zeitpunkte zusätzlich auf den Kontakt bezogen (wie von Hand annotiert): Aufnahme = Mitte
+    der Ruhephase der Hand am Objekt vor dem Anheben, Ablage = Moment, in dem sich die Hand vom abgestellten
+    Objekt wegbewegt (das Objekt kommt meist früher zur Ruhe, die Hand hält es dann noch)."""
+    from vidlearn.video.interaction import contact_grasp_time, contact_release_time, motion_onset, object_speed, palm_speed
 
     stride = int(dets.meta.get("stride") or 1)
     t = dets.t
@@ -532,11 +538,14 @@ def refine_events(video, res: StateResult, dets: FrameDetections, search: float 
         if kind == "greifen":
             seen = np.flatnonzero(res.free[:, k] & (t <= te) & (t >= max(lo, te - search)))
             t_a = float(t[seen[-1]]) if len(seen) else max(lo, te - search)
-            r = _track_local(video, p.box, t_a, min(hi, te + 1.5), stride, backward=False)
+            # bis 3 s nach der Viterbi-Zeit suchen: ein kurzer Stups davor (verworfen) lässt Viterbi zu früh umschalten
+            r = _track_local(video, p.box, t_a, min(hi, te + 3.0), stride, backward=False)
             if r is not None:
-                onset = motion_onset(r[0], object_speed(r[0], r[1], size))
+                onset = motion_onset(r[0], object_speed(r[0], r[1], size), centers=r[1], size=size)
                 if onset is not None:
                     new = max(lo, onset - lead)
+                    if hand is not None:
+                        new = max(lo, contact_grasp_time(t, palm_speed(hand, size), onset, lo))
         else:
             seen = np.flatnonzero(res.free[:, k] & (t >= te) & (t <= min(hi, te + search)))
             t_b = float(t[seen[0]]) if len(seen) else te
@@ -546,6 +555,8 @@ def refine_events(video, res: StateResult, dets: FrameDetections, search: float 
                 onset = motion_onset(tp, object_speed(tp, r[1], size))
                 if onset is not None:
                     new = min(hi, t_b - onset)
+            if hand is not None:
+                new = min(hi, contact_release_time(t, palm_speed(hand, size), new, hi))
         # Zustandsfolge anpassen
         if kind == "greifen":
             if new < te:
@@ -561,3 +572,44 @@ def refine_events(video, res: StateResult, dets: FrameDetections, search: float 
     res.events = refined
     res.track.meta["events"] = refined
     return refined
+
+
+# ---------------------------------------------------------------------------------------------- Hand wählen
+def choose_interacting_hand(track: HandTrack, dets: FrameDetections, ranges: list[tuple[int, int]], near_factor: float = 0.3):
+    """Pro Einstellung die Hand wählen, die mit dem Objekt hantiert: die Hand, die öfter an einer Objekterkennung ist
+    (sind beide Hände im Bild, ruht die andere oft – "meiste Bewegung" allein reicht nicht, z. B. an Schnitten).
+    Gibt (HandTrack mit ggf. vertauschter Haupthand, Wahl je Einstellung) zurück."""
+    if track.alt_valid is None:
+        return track, ["haupt"] * len(ranges)
+    out, choice = track, []
+    size = np.sqrt(dets.box[:, 2] * dets.box[:, 3]) if len(dets.box) else np.zeros(0)
+    for a, b in ranges:
+        scores = []
+        for alt in (False, True):
+            lm = (track.alt_image_lm if alt else track.image_lm)[:, :, :2] * [track.width, track.height]
+            va = track.alt_valid if alt else track.valid
+            pts_v = lm[a:b][va[a:b]]
+            hsz = float(np.median(np.linalg.norm(pts_v[:, MIDDLE_MCP] - pts_v[:, WRIST], axis=1))) if len(pts_v) else 100.0
+            count = 0
+            for i in range(a, b):
+                if not va[i]:
+                    continue
+                for m in np.flatnonzero(dets.frame == i):
+                    if size[m] <= MAX_SIZE_HANDS * hsz and _box_distance(lm[i], dets.box[m]) <= near_factor * size[m]:
+                        count += 1
+                        break
+            scores.append(count)
+        if scores[1] > scores[0]:
+            out = out.swapped(a, b)
+            choice.append("andere")
+        else:
+            choice.append("haupt")
+    return out, choice
+
+
+def apply_hand_choice(track: HandTrack, ranges: list[tuple[int, int]], choice: list[str]) -> HandTrack:
+    """Gespeicherte Wahl (choose_interacting_hand) erneut anwenden, z. B. beim Laden aus dem Cache."""
+    for (a, b), c in zip(ranges, choice):
+        if c == "andere":
+            track = track.swapped(a, b)
+    return track

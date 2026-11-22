@@ -1,0 +1,318 @@
+"""Gesamtablauf Video → Roboter-Trajektorie als Bibliotheksfunktion (genutzt von scripts/video_to_trajectory.py und
+scripts/evaluate_videos.py).
+
+Zwischenergebnisse werden neben der Ausgabedatei zwischengespeichert:
+<name>_hands.npz, <name>_detections.npz, <name>_object.npz, <name>_camera.json
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from vidlearn.sim.env import TabletopEnv
+from vidlearn.sim.rollout import RolloutResult, run_trajectory
+from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
+from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available
+from vidlearn.video.hands import HAND_TRACK_VERSION, HandTrack, extract_hand_track, video_info
+from vidlearn.video.interaction import grip_from_object, grip_from_states
+from vidlearn.video.object_states import (
+    FrameDetections,
+    apply_hand_choice,
+    choose_interacting_hand,
+    detect_all,
+    refine_events,
+    track_object_states_shots,
+)
+from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
+from vidlearn.video.retarget import RetargetConfig, RetargetResult, retarget
+from vidlearn.video.shots import camera_groups, detect_shots, shot_ranges
+
+# Kameraschätzung gilt als unbrauchbar bei wenigen Ebenenpunkten oder starkem Rollen (z. B. Nahaufnahme der Hand
+# ohne sichtbaren Tisch) – solche Einstellungen werden ausgelassen und überbrückt.
+MIN_PLANE_INLIERS = 0.6
+MAX_ROLL_DEG = 45.0
+
+# "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
+OBJECT_CACHE_VERSION = 9
+
+
+@dataclass
+class PipelineOptions:
+    # Handerkennung / Ausschnitt
+    hand: str = "auto"
+    start: float = 0.0
+    end: float | None = None
+    stride: int = 1
+    redetect: bool = False
+    # Objekt
+    object: str = "auto"  # auto | prompt | change | mark | none
+    object_prompt: str = DEFAULT_PROMPT
+    detector_model: str = DEFAULT_MODEL
+    object_box: str | None = None
+    object_time: float | None = None
+    # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
+    task: str = "pick_place"
+    pitch: float | None = None
+    fov: float | None = None
+    mirror: bool = False
+    orientation: str = "fixed"
+    scale: float = 1.0
+    fit_workspace: bool = True
+    time_scale: float = 1.0
+    grip_threshold_cm: float | None = None
+    grip_pause: float = 0.4
+    contact_fix: bool = True
+
+
+@dataclass
+class PipelineResult:
+    track: HandTrack
+    obj: ObjectTrack | None
+    ranges: list | None
+    cameras: list | None
+    cfg: RetargetConfig
+    groups: list | None = None
+    skip: set | None = None
+    retarget: RetargetResult = None
+    sim: RolloutResult = None
+    frames: list | None = field(default=None, repr=False)  # Simulationsbilder (falls record_camera gesetzt)
+
+    @property
+    def t_grasp(self) -> float | None:
+        return self.retarget.report["t_grasp"]
+
+    @property
+    def t_release(self) -> float | None:
+        return self.retarget.report["t_release"]
+
+
+def _same_range(meta: dict, opts) -> bool:
+    return meta.get("start") == opts.start and meta.get("end") == opts.end and meta.get("stride") == opts.stride
+
+
+def load_or_extract(video: Path, cache: Path, opts, cuts: list[float] = ()) -> HandTrack:
+    """Handerkennung (beide Hände; Neuanfang an Schnitten), zwischengespeichert."""
+    cuts = [round(float(c), 3) for c in cuts]
+    if cache.exists() and not opts.redetect:
+        track = HandTrack.load(cache)
+        m = track.meta
+        same_src = Path(m.get("source", "")).resolve() == Path(video).resolve()
+        same_cuts = [round(float(c), 3) for c in m.get("cuts", [])] == cuts
+        if same_src and _same_range(m, opts) and m.get("hand") == opts.hand and same_cuts and m.get("version") == HAND_TRACK_VERSION:
+            print(f"Handerkennung aus Cache: {cache}")
+            return track
+    print(f"Handerkennung in {video} ...")
+    track = extract_hand_track(video, hand=opts.hand, start=opts.start, end=opts.end, stride=opts.stride, cuts=cuts)
+    track.save(cache)
+    return track
+
+
+def make_detector(opts):
+    """YOLOE-Detektor mit den Prompts aus object_prompt, oder None (nicht installiert / nicht gewünscht)."""
+    if opts.object in ("change", "none") or not detector_available():
+        if opts.object == "prompt":
+            raise SystemExit("--object prompt braucht Ultralytics: powershell -ExecutionPolicy Bypass -File setup.ps1")
+        return None
+    det = OpenVocabDetector(model=opts.detector_model)
+    det.set_prompts(opts.object_prompt.split(","))
+    print(f"Objekterkennung: {opts.detector_model} auf {det.device}, Prompt {det.prompts}")
+    return det
+
+
+def load_or_detect(video: Path, det, cache: Path, opts) -> FrameDetections:
+    """Objekterkennung auf allen Frames (zwischengespeichert; neu bei anderem Prompt/Modell/Ausschnitt)."""
+    if cache.exists() and not opts.redetect:
+        dets = FrameDetections.load(cache)
+        m = dets.meta
+        if _same_range(m, opts) and m.get("prompts") == det.prompts and m.get("model") == det.model_name:
+            print(f"Objekterkennung aus Cache: {cache}")
+            return dets
+    print("Objekterkennung auf allen Frames ...")
+    dets = detect_all(video, det, start=opts.start, end=opts.end, stride=opts.stride)
+    dets.save(cache)
+    return dets
+
+
+def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=None) -> tuple[ObjectTrack | None, HandTrack]:
+    """Objekt bestimmen und verfolgen; Ergebnis zwischenspeichern. Gibt (Objektspur, Handspur) zurück – die
+    Handspur ggf. mit der Hand, die mit dem Objekt hantiert (pro Einstellung gewählt).
+
+    Mit Detektor: Erkennung auf allen Frames → hantierende Hand wählen → Zustandsfolge (ruht / in der Hand) per
+    Viterbi mit physikalischen Regeln → Zeitpunkte lokal verfeinern. Ohne Detektor / ohne Treffer:
+    Veränderungserkennung + CSRT."""
+    ranges = ranges or [(0, len(track))]
+    cache = out.with_name(f"{out.stem}_object.npz")
+    wanted = {"object": opts.object, "prompt": opts.object_prompt, "model": opts.detector_model,
+              "version": OBJECT_CACHE_VERSION, "shots": [list(r) for r in (ranges or [(0, len(track))])]}  # fmt: skip
+    manual = bool(opts.object_box) or opts.object == "mark"
+    if not manual and cache.exists() and not opts.redetect:
+        obj = ObjectTrack.load(cache)
+        if _same_range(obj.meta, opts) and len(obj) == len(track) and all(obj.meta.get(k) == v for k, v in wanted.items()):
+            print(f"Objektverfolgung aus Cache: {cache} ({obj.meta.get('method')})")
+            return obj, apply_hand_choice(track, ranges, obj.meta.get("hand_choice", []))
+
+    det = make_detector(opts)
+    t_ref = opts.object_time if opts.object_time is not None else opts.start
+    found, method = None, None
+    if opts.object_box:
+        found, method = (tuple(float(v) for v in opts.object_box.split(",")), t_ref), "vorgegeben"
+    elif opts.object == "mark":
+        found, method = select_object_interactive(video, t_ref), "markiert"
+        if found is None:
+            print("Keine Markierung – Objektverfolgung übersprungen.")
+            return None, track
+
+    if det is not None:
+        dets = load_or_detect(video, det, out.with_name(f"{out.stem}_detections.npz"), opts)
+        width, height, fps, _ = video_info(video)
+        hand_track, choice = choose_interacting_hand(track, dets, ranges)
+        if "andere" in choice:
+            print("Hantierende Hand je Einstellung: " + ", ".join(choice))
+        res = track_object_states_shots(dets, hand_track, (width, height), fps, ranges,
+                                        start_box=found[0] if found else None)  # fmt: skip
+        if res is not None:
+            refine_events(video, res, dets, hand=hand_track)
+            obj = res.track
+            obj.meta.update(wanted, method="Zustände" + (f", {method}" if method else ""), hand_choice=choice)
+            p0 = res.places[res.start_place]
+            print(f"Objekt: Startort {[round(v) for v in p0.box]}, {len(res.places)} Orte erkannt")
+            for kind, te, k in res.events:
+                where = f"(Ort {[round(v) for v in res.places[k].center]})" if k >= 0 else ""
+                print(f"  {kind:9s} bei {te:5.2f} s  {where}")
+            obj.save(cache)
+            return obj, hand_track
+        print("  Kein greifbares Objekt in Handnähe erkannt – Rückfall auf Veränderungserkennung.")
+
+    if found is None and opts.object in ("auto", "change"):
+        print("Suche das bewegte Objekt über Veränderungserkennung ...")
+        res = find_moved_object(video, track)
+        if res is not None:
+            found, method = res[:2], "change"
+    if found is None:
+        print("Kein Objekt gefunden – mit --object mark von Hand markieren oder --object-prompt anpassen.")
+        return None, track
+    box, t_init = found
+    print(f"Objekt ({method}): Box {[round(v) for v in box]} bei t = {t_init:.2f} s")
+    obj = track_object(video, box, t_init, start=opts.start, end=opts.end, stride=opts.stride)
+    obj.meta.update(wanted, method=method)
+    obj.save(cache)
+    return obj, track
+
+
+def obj_signature(obj) -> list | None:
+    """Kennung der Objektverfolgung, von der die Kameraschätzung abhängt (Ruhezeiten/Boxen)."""
+    if obj is None:
+        return None
+    return [len(obj), round(float(obj.t[0]), 3), round(float(obj.t[-1]), 3), str(obj.meta.get("method")),
+            [round(float(v), 1) for v in obj.boxes[0]]]  # fmt: skip
+
+
+def camera_reliable(cam) -> bool:
+    return cam is not None and cam.inlier_ratio >= MIN_PLANE_INLIERS and abs(cam.roll_deg) <= MAX_ROLL_DEG
+
+
+def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, opts, ranges, groups=None) -> list[CameraEstimate | None]:
+    """Kamerageometrie (Neigung, Rollen, Bildwinkel) je Einstellung automatisch schätzen; Cache <name>_camera.json.
+    Einstellungen derselben Kameragruppe erhalten die zuverlässigste Schätzung der Gruppe."""
+    cache = out.with_name(f"{out.stem}_camera.json")
+    groups = groups or list(range(len(ranges)))
+    key = {"object_cache": obj_signature(obj), "shots": [list(r) for r in ranges], "groups": list(groups)}
+    if cache.exists() and not opts.redetect:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if all(data.get(k) == v for k, v in key.items()):
+            print(f"Kamerageometrie aus Cache: {cache}")
+            return [CameraEstimate(**c) if c else None for c in data["cameras"]]
+    if not geometry_available():
+        print("WARNUNG: Kamerageometrie-Schätzung nicht installiert (MoGe) – Neigung 30° angenommen, mit --pitch angeben.")
+        return [None] * len(ranges)
+    print(f"Schätze Kamerageometrie (MoGe-2) für {len(ranges)} Einstellung(en) ...")
+    est = GeometryEstimator()
+    cams = []
+    for i, r in enumerate(ranges):
+        if track.valid[r[0] : r[1]].sum() < 3:  # z. B. schwarzer Vorspann, Zwischenschnitt ohne Hand
+            print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): keine Hand – übersprungen")
+            cams.append(None)
+            continue
+        cam = estimate_camera(video, track, obj, est, frame_range=r)
+        if cam is None:
+            print(f"  Einstellung {i + 1}: keine geeigneten Bilder – Neigung 30° angenommen (mit --pitch angeben).")
+        else:
+            print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): Neigung {cam.pitch_deg:.1f}°, "
+                  f"Rollen {cam.roll_deg:.1f}°, Bildwinkel {cam.fov_deg:.1f}° ({cam.inlier_ratio * 100:.0f} % Ebenenpunkte)")  # fmt: skip
+        cams.append(cam)
+    # gleiche Kamera → beste Schätzung der Gruppe für alle Einstellungen der Gruppe
+    for gid in set(groups):
+        members = [i for i, g in enumerate(groups) if g == gid and cams[i] is not None]
+        if len(members) > 1:
+            best = max(members, key=lambda i: (camera_reliable(cams[i]), cams[i].inlier_ratio))
+            for i in members:
+                cams[i] = cams[best]
+    cache.write_text(json.dumps({**key, "cameras": [c.to_dict() if c else None for c in cams]}, indent=1), encoding="utf-8")
+    return cams
+
+
+def process_track(
+    track: HandTrack,
+    obj: ObjectTrack | None,
+    opts: PipelineOptions,
+    ranges=None,
+    cameras=None,
+    record_camera: str | None = None,
+    groups=None,
+) -> PipelineResult:
+    """Greifphasen → Retargeting → Bewertung in der Simulation (headless)."""
+    skip = set()
+    if cameras is not None and ranges is not None and len(ranges) > 1:
+        for i, c in enumerate(cameras):
+            if not camera_reliable(c) and track.valid[ranges[i][0] : ranges[i][1]].sum() >= 3:
+                skip.add(i)
+                print(f"  Einstellung {i + 1}: Kamerageometrie unbrauchbar – wird überbrückt.")
+    usable = [c for i, c in enumerate(cameras or []) if c is not None and i not in skip]
+    camera = usable[0] if usable else None
+    closed, source = None, "Daumen-Zeigefinger-Abstand"
+    if obj is not None:
+        grip = grip_from_states(obj) if obj.state is not None else grip_from_object(track, obj)
+        if grip.segments:
+            closed, source = grip.closed, f"Objektbewegung ({obj.meta.get('method', '?')})"
+            print("Objekt getragen: " + ", ".join(f"{a:.1f}-{b:.1f} s" for a, b, _ in grip.segments))
+        else:
+            print("Objekt verfolgt, aber keine Tragebewegung erkannt – Greifen über Daumen-Zeigefinger-Abstand.")
+    cfg = RetargetConfig(
+        task=opts.task, fov_deg=opts.fov or (camera.fov_deg if camera else 66.0),
+        pitch_deg=opts.pitch if opts.pitch is not None else (camera.pitch_deg if camera else 30.0),
+        mirror=opts.mirror, orientation=opts.orientation, scale=opts.scale, fit_workspace=opts.fit_workspace,
+        time_scale=opts.time_scale, grip_threshold=opts.grip_threshold_cm / 100 if opts.grip_threshold_cm else None,
+        grip_pause=opts.grip_pause, contact_fix=opts.contact_fix,
+    )  # fmt: skip
+    res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera, shots=ranges, cameras=cameras,
+                   groups=groups, skip=skip)  # fmt: skip
+    env = TabletopEnv(task=cfg.task, render_mode=None, max_steps=None)
+    env.reset(seed=0, options=res.trajectory.meta.get("scene"))
+    frames: list | None = [] if record_camera else None
+    sim = run_trajectory(env, res.trajectory, hold_s=1.0, record=frames, record_camera=record_camera or "front")
+    env.close()
+    return PipelineResult(track, obj, ranges, cameras, cfg, groups, skip, res, sim, frames)
+
+
+def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str | None = None) -> PipelineResult:
+    """Kompletter Ablauf für eine Videodatei: Hand, Schnitte, Objekt, Kamera, Retargeting, Simulation."""
+    video, out = Path(video), Path(out)
+    shots = detect_shots(video, opts.start, opts.end)
+    track = load_or_extract(video, out.with_name(f"{out.stem}_hands.npz"), opts, cuts=[s for s, _ in shots[1:]])
+    ranges = shot_ranges(shots, track.t)
+    if len(ranges) > 1:
+        print(f"{len(ranges)} Einstellungen (Schnitte bei " + ", ".join(f"{track.t[a]:.1f} s" for a, _ in ranges[1:]) + ")")
+    obj = None
+    if opts.object != "none" or opts.object_box:
+        obj, track = load_or_track_object(video, track, out, opts, ranges)
+    groups = camera_groups(video, ranges, track)
+    if len(set(groups)) < len(groups):
+        print("Kameragruppen je Einstellung: " + ", ".join(str(g + 1) for g in groups) + " (gleiche Nummer = gleiche Kamera)")
+    cameras = load_or_estimate_cameras(video, track, obj, out, opts, ranges, groups) if opts.pitch is None else None
+    if record_camera == "auto":
+        cam = next((c for c in cameras if c is not None), None) if cameras else None
+        pitch = opts.pitch if opts.pitch is not None else (cam.pitch_deg if cam else 30.0)
+        record_camera = "overhead" if pitch >= 60 else "front"
+    return process_track(track, obj, opts, ranges, cameras, record_camera, groups)

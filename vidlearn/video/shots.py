@@ -45,3 +45,58 @@ def shot_ranges(shots: list[tuple[float, float]], t: np.ndarray) -> list[tuple[i
         if len(idx):
             ranges.append((int(idx[0]), int(idx[-1]) + 1))
     return ranges or [(0, len(t))]
+
+
+def camera_groups(video, ranges: list[tuple[int, int]], hand=None, similarity: float = 0.7) -> list[int]:
+    """Einstellungen derselben Kamera gruppieren (z. B. Hauptkamera → Nahaufnahme → zurück zur Hauptkamera).
+
+    Vergleicht den Bildhintergrund (verkleinert, Graustufen, Hand und Arm ausgeblendet) per normierter
+    Kreuzkorrelation. Gibt pro Einstellung eine Gruppennummer zurück; gleiche Nummer = gleiche Kameraposition –
+    dann gelten dieselbe Kamerageometrie und dasselbe Koordinatensystem."""
+    import cv2
+
+    from vidlearn.video.objects import _read_frame, hand_arm_mask
+
+    if len(ranges) <= 1:
+        return [0] * len(ranges)
+    descs = []
+    for a, b in ranges:
+        imgs, masks = [], []
+        for f in (0.25, 0.5, 0.75):
+            i = int(a + f * (b - a - 1))
+            t = float(hand.t[i]) if hand is not None else None
+            rgb = _read_frame(video, t) if t is not None else None
+            if rgb is None:
+                continue
+            g = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+            m = np.ones_like(g, bool)
+            if hand is not None and hand.valid[i]:
+                m &= cv2.resize(hand_arm_mask(hand.image_lm[i], rgb.shape[1], rgb.shape[0]), (160, 90)) == 0
+            imgs.append(g)
+            masks.append(m)
+        if not imgs:
+            descs.append(None)
+            continue
+        descs.append((np.median(imgs, axis=0), np.all(masks, axis=0)))
+
+    def ncc(d1, d2) -> float:
+        if d1 is None or d2 is None:
+            return -1.0
+        m = d1[1] & d2[1]
+        if m.sum() < 500:
+            return -1.0
+        x, y = d1[0][m], d2[0][m]
+        x, y = x - x.mean(), y - y.mean()
+        return float((x * y).sum() / (np.sqrt((x * x).sum() * (y * y).sum()) + 1e-6))
+
+    groups = [-1] * len(ranges)
+    next_id = 0
+    for i in range(len(ranges)):
+        for j in range(i):
+            if groups[j] >= 0 and ncc(descs[i], descs[j]) >= similarity:
+                groups[i] = groups[j]
+                break
+        if groups[i] < 0:
+            groups[i] = next_id
+            next_id += 1
+    return groups
