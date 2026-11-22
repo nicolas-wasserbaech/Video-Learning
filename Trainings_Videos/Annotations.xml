@@ -9,6 +9,7 @@
   <Author>Nicolas Wasserbäch</Author>
   <LastAuthor>Nicolas Wasserbäch</LastAuthor>
   <Created>2026-11-22T09:57:55Z</Created>
+  <LastSaved>2026-11-22T12:00:40Z</LastSaved>
   <Version>16.00</Version>
  </DocumentProperties>
  <OfficeDocumentSettings xmlns="urn:schemas-microsoft-com:office:office">
@@ -37,47 +38,118 @@
   </Style>
  </Styles>
  <Worksheet ss:Name="Tabelle1">
-  <Table ss:ExpandedColumnCount="3" ss:ExpandedRowCount="8" x:FullColumns="1"
+  <Table ss:ExpandedColumnCount="4" ss:ExpandedRowCount="18" x:FullColumns="1"
    x:FullRows="1" ss:DefaultColumnWidth="60" ss:DefaultRowHeight="15">
-   <Column ss:AutoFitWidth="0" ss:Width="82.5"/>
-   <Row>
-    <Cell ss:Index="2"><Data ss:Type="String">Aufnahme</Data></Cell>
-    <Cell><Data ss:Type="String">Ablage</Data></Cell>
+   <Column ss:AutoFitWidth="0" ss:Width="132.75"/>
+   <Column ss:AutoFitWidth="0" ss:Width="147"/>
+   <Column ss:AutoFitWidth="0" ss:Width="150.75"/>
+   <Column ss:AutoFitWidth="0" ss:Width="315"/>
+   <Row ss:AutoFitHeight="0">
+    <Cell ss:Index="2"><Data ss:Type="String">Aufnahme 1.Lauf / 2. Lauf</Data></Cell>
+    <Cell><Data ss:Type="String">Ablage 1. Lauf / 2. Lauf</Data></Cell>
+    <Cell><Data ss:Type="String">Label</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_1</Data></Cell>
     <Cell ss:StyleID="s62"><Data ss:Type="String">00:04.04</Data></Cell>
     <Cell><Data ss:Type="String">00:11.33</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_2</Data></Cell>
     <Cell><Data ss:Type="String">00:03.03</Data></Cell>
     <Cell><Data ss:Type="String">00:08.60</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_3</Data></Cell>
     <Cell><Data ss:Type="String">00:02.88</Data></Cell>
     <Cell><Data ss:Type="String">00:09.46</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_4</Data></Cell>
     <Cell><Data ss:Type="String">00:04.47</Data></Cell>
     <Cell><Data ss:Type="String">00:10.77</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_5</Data></Cell>
     <Cell><Data ss:Type="String">00:06.23</Data></Cell>
     <Cell><Data ss:Type="String">00:18.27</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_1_Figure</Data></Cell>
     <Cell><Data ss:Type="String">00:08.31</Data></Cell>
     <Cell><Data ss:Type="String">00:15.55</Data></Cell>
+    <Cell><Data ss:Type="String">action figure, small figurine</Data></Cell>
    </Row>
-   <Row>
+   <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video_6_hard</Data></Cell>
     <Cell><Data ss:Type="String">00:04.35</Data></Cell>
     <Cell><Data ss:Type="String">00:11.74</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_7_Headphones</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.04</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.70</Data></Cell>
+    <Cell><Data ss:Type="String">Headphones</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_8_Keys</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.68</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.80</Data></Cell>
+    <Cell><Data ss:Type="String">Keys, Keychain</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_9_Controller</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.29</Data></Cell>
+    <Cell><Data ss:Type="String">00:09.09</Data></Cell>
+    <Cell><Data ss:Type="String">Controller, Playstation Controller, Gaming Controller</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_10_Controller</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.40</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.67</Data></Cell>
+    <Cell><Data ss:Type="String">Controller, Playstation Controller, Gaming Controller</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_11_Controller</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.47</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.29</Data></Cell>
+    <Cell><Data ss:Type="String">Controller, Playstation Controller, Gaming Controller</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_12_ToyCar</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.91 / 00:10.42</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.20 / 00:12.66</Data></Cell>
+    <Cell><Data ss:Type="String">Toy Car, Small Car</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_13_AF</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.28</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.62</Data></Cell>
+    <Cell><Data ss:Type="String">action figure, small figurine</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_14_Phone_Packaging</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.52 / 00:10.88</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.08 / 00:12.97</Data></Cell>
+    <Cell><Data ss:Type="String">Box, Phone Packaging, iPhone Packaging</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_15_Phone_Unpacking</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.51</Data></Cell>
+    <Cell><Data ss:Type="String">00:10.76</Data></Cell>
+    <Cell><Data ss:Type="String">Box, Phone Packaging, iPhone Packaging</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video_30Grad</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.61</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.46</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
    </Row>
   </Table>
   <WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel">
@@ -87,11 +159,12 @@
     <PageMargins x:Bottom="0.78740157499999996" x:Left="0.7" x:Right="0.7"
      x:Top="0.78740157499999996"/>
    </PageSetup>
+   <Unsynced/>
    <Selected/>
    <Panes>
     <Pane>
      <Number>3</Number>
-     <ActiveRow>8</ActiveRow>
+     <ActiveRow>18</ActiveRow>
      <ActiveCol>2</ActiveCol>
     </Pane>
    </Panes>

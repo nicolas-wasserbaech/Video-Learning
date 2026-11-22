@@ -371,6 +371,16 @@ def test_object_states_reject_place_seen_only_with_hand():
     np.testing.assert_allclose(res.track.boxes[-1], final_box, atol=1e-6)
 
 
+def test_object_states_short_shot():
+    """Einstellung kürzer als das Verdeckungsfenster (±1 s) – darf nicht abstürzen (Video_15: 1,2-s-Einstellung)."""
+    from vidlearn.video.object_states import _slice_dets, _slice_hand, track_object_states
+
+    track, truth = make_synthetic_track(pitch_deg=60, width=640, height=360, seed=2)
+    dets, _, _ = _synthetic_detections(track, truth)
+    res = track_object_states(_slice_dets(dets, 0, 35), _slice_hand(track, 0, 35), (640, 360), 30.0)
+    assert res is None or len(res.track) == 35
+
+
 def test_truncated_hand_depth_is_interpolated():
     """Hand am Bildrand abgeschnitten → kleiner gemessen → falsche Tiefe. Retargeting darf dort nicht 'abstürzen'."""
     from vidlearn.video.interaction import grip_from_object

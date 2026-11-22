@@ -5,9 +5,11 @@ Beispiele:
   python scripts/evaluate_videos.py --only Video_6_hard --only Video_1
   python scripts/evaluate_videos.py --prompt Video_1_Figure="action figure,toy figure,figurine"
 
-Die Annotationstabelle braucht je Video eine Zeile (erste Spalte = Dateiname ohne Endung) mit den Spalten
-"Aufnahme" und "Ablage" (mm:ss.hh), optional "Prompt" (Objektbegriffe, englisch). Videos ohne Prompt nutzen den
+Die Annotationstabelle braucht je Schritt eine Zeile (erste Spalte = Dateiname ohne Endung) mit den Spalten
+"Aufnahme" und "Ablage" (mm:ss.hh), optional "Prompt" (Objektbegriffe, englisch) und "Ziel" (frei | neben <Objekt> |
+auf <Objekt>). Mehrschritt-Videos: mehrere Zeilen mit demselben Namen. Videos ohne Prompt nutzen den
 Standard-Prompt (Würfel). Zwischenergebnisse werden mit scripts/video_to_trajectory.py geteilt (data/from_video/).
+Verglichen werden Zeitpunkte (Greifen/Ablegen), Zielrelation und Schrittanzahl (aus der TaskSpec, <name>_task.json).
 Ergebnis: Tabelle in der Konsole und Bericht in data/eval/ (Markdown, CSV, JSON).
 """
 
@@ -24,10 +26,19 @@ from pathlib import Path
 
 from vidlearn.paths import DATA_DIR, ROOT, VIDEO_OUT_DIR
 from vidlearn.video.detector import DEFAULT_PROMPT
-from vidlearn.video.evaluation import EvalRow, format_markdown, load_annotations, summarize
+from vidlearn.video.evaluation import Annotation, EvalRow, format_markdown, load_annotations, summarize
 from vidlearn.video.pipeline import PipelineOptions, run_video
 
 VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+
+def object_prompt(label: str | None) -> str:
+    """Prompt aus dem Label der Annotation. Würfel-Labels nutzen den bewährten Würfel-Prompt (mehrere Umschreibungen;
+    ein einzelner Begriff wie "cube" wird von oben kaum erkannt)."""
+    terms = [t.strip() for t in (label or "").split(",") if t.strip()]
+    if not terms or any("cube" in t.lower() for t in terms):
+        return DEFAULT_PROMPT
+    return ",".join(terms)
 
 
 def find_video(folder: Path, name: str) -> Path | None:
@@ -59,7 +70,7 @@ def main() -> int:
         if video is None:
             print(f"  {name}: Video nicht gefunden – übersprungen")
             continue
-        prompt = prompts.get(name) or ann.prompt or DEFAULT_PROMPT
+        prompt = prompts.get(name) or object_prompt(ann.prompt)
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect)
         t0 = time.time()
         log = io.StringIO()
@@ -71,11 +82,24 @@ def main() -> int:
                     result = run_video(video, VIDEO_OUT_DIR / f"{name}.npz", opts)
             rep = result.retarget.report
             note = f"{rep['n_grasps']} Greifphasen" if rep["n_grasps"] != 1 else ""
-            row = EvalRow(name, ann, result.t_grasp, result.t_release, result.sim.success,
-                          (result.sim.tracking_err_max or 0) * 1000, note)  # fmt: skip
+            det = result.spec.steps if result.spec is not None else []
+            n_complete = sum(st.t_release is not None for st in det)  # nur Schritte mit erkanntem Ablegen zählen
+            trk = (result.sim.tracking_err_max or 0) * 1000
+            if len(ann.steps) <= 1:  # ein Schritt: erstes Greifen / letztes Ablegen (wie bisher)
+                new = [EvalRow(name, ann, result.t_grasp, result.t_release, result.sim.success, trk, note,
+                               det[-1].goal_type if det else None, n_complete)]  # fmt: skip
+            else:  # Schritt für Schritt
+                new = []
+                for k, st in enumerate(ann.steps):
+                    d = det[k] if k < len(det) else None
+                    a = Annotation(f"{name} #{k + 1}", st.grasp, st.release, ann.prompt, st.goal, ann.steps)
+                    new.append(EvalRow(a.name, a, d.t_grasp if d else None, d.t_release if d else None, result.sim.success,
+                                       trk, note if k == 0 else "", d.goal_type if d else None,
+                                       n_complete if k == 0 else None))  # fmt: skip
         except Exception as e:  # ein fehlerhaftes Video soll die Auswertung nicht abbrechen
-            row = EvalRow(name, ann, None, None, False, None, f"Fehler: {e}")
-        rows.append(row)
+            new = [EvalRow(name, ann, None, None, False, None, f"Fehler: {e}")]
+        rows += new
+        row = new[0]
         eg, er = row.err_grasp, row.err_release
         print(f"  {name:16s} Aufnahme Δ {eg:+5.2f} s | Ablage Δ {er:+5.2f} s | Simulation {'Erfolg' if row.success else 'gescheitert'}"
               f"  ({time.time() - t0:.0f} s)" if eg is not None and er is not None else f"  {name:16s} {row.note}")  # fmt: skip
@@ -91,10 +115,10 @@ def main() -> int:
     with open(out_dir / f"report_{stamp}.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["video", "aufnahme_annotiert", "aufnahme_erkannt", "delta_aufnahme", "ablage_annotiert",
-                    "ablage_erkannt", "delta_ablage", "simulation_erfolg", "hinweis"])  # fmt: skip
+                    "ablage_erkannt", "delta_ablage", "ziel_annotiert", "ziel_erkannt", "simulation_erfolg", "hinweis"])  # fmt: skip
         for r in rows:
             w.writerow([r.name, r.annotation.grasp, r.t_grasp, r.err_grasp, r.annotation.release, r.t_release,
-                        r.err_release, r.success, r.note])  # fmt: skip
+                        r.err_release, r.annotation.goal, r.goal_detected, r.success, r.note])  # fmt: skip
     (out_dir / f"report_{stamp}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     print(f"\nBericht: {out_dir / f'report_{stamp}.md'}")
     return 0

@@ -304,7 +304,8 @@ def track_object_states(
     before = np.zeros((n, K))
     for k, p in enumerate(places):
         f = p.frames.astype(float)
-        seen_near[:, k] = np.convolve(f, kernel, mode="same") > 0
+        # ("full" + Ausschnitt statt "same": auch bei Einstellungen kürzer als das Fenster die richtige Länge)
+        seen_near[:, k] = np.convolve(f, kernel, mode="full")[w_occ : w_occ + n] > 0
         c = np.concatenate([[0.0], np.cumsum(f)])
         idx = np.arange(n)
         after[:, k] = (c[np.minimum(idx + 1 + w_free, n)] - c[idx + 1]) / w_free
