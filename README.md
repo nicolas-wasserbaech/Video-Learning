@@ -73,9 +73,12 @@ Roboter oben im Bild – passt zu Draufsicht-Videos), `wrist` (am Greifer).
 
 Ablauf:
 1. **Schnitte erkennen** (PySceneDetect): Jede Einstellung wird für sich ausgewertet (eigene Kamera, eigene
-   Objektorte). Einstellungen ohne Hand (z. B. schwarzer Vorspann) werden übersprungen.
-2. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
-   Bei zwei Händen wird automatisch die aktivere gewählt (`--hand left|right` erzwingt eine).
+   Objektorte). Einstellungen derselben Kamera (z. B. Hauptkamera → Nahaufnahme → zurück) werden am Bildhintergrund
+   erkannt und teilen sich Kamera und Koordinatensystem. Einstellungen ohne Hand (z. B. schwarzer Vorspann) oder
+   ohne brauchbare Kamerageometrie (z. B. eingeblendete Nahaufnahme ohne Tisch) werden überbrückt.
+2. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D. Beide Hände
+   werden verfolgt; pro Einstellung wird die Hand genommen, **die mit dem Objekt hantiert** (am häufigsten an einer
+   Objekterkennung), nicht einfach die bewegteste. `--hand left|right` erzwingt eine.
 3. **Objekt finden und verfolgen** (`--object auto`, Standard):
    - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
      `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
@@ -86,8 +89,10 @@ Ablauf:
      Farbprofil muss zum Objekt passen. Startobjekt = anfangs da, von der Hand angesteuert, am Ende verschwunden.
      In der Hand (verdeckt) folgt das Objekt der Hand. So wird z. B. eine liegend gegriffene und stehend
      abgestellte Figur richtig verfolgt und nicht mit der danebenliegenden Maus verwechselt.
-   - **Zeitpunkte verfeinern:** Greifen/Ablegen werden lokal mit einem Tracker an der tatsächlichen
-     Objektbewegung ausgerichtet (vorwärts ab dem letzten freien Blick, rückwärts ab dem ersten freien Blick).
+   - **Zeitpunkte wie von Hand annotiert:** *Aufnahme* = Mitte der Ruhephase der Hand am Objekt vor dem Anheben
+     (Hand kommt an, Finger schließen), *Ablage* = Moment, in dem sich die Hand vom abgestellten Objekt löst. Dazu
+     wird lokal die Objektbewegung gemessen (ein kurzer Stups ohne Verschiebung zählt nicht) und die Bewegung des
+     Handtellers relativ zum Objekt ausgewertet.
    - Rückfall ohne Detektor/Treffer: Veränderungserkennung (`--object change`); manuell: `--object mark` oder
      `--object-box x,y,w,h --object-time s`. Ohne Objekt (`--object none`): Daumen-Zeigefinger-Abstand.
 4. **Kamerageometrie automatisch** (MoGe-2, pro Einstellung): Bildwinkel und Tischebene (RANSAC in der
@@ -114,6 +119,25 @@ Stand mit `Trainings_Videos/` – alles automatisch, ohne `--pitch`:
 | Video_30Grad (Hochformat) | 26° / 59° | 4,4–8,0 s | Erfolg |
 | Video_1_Figure (Actionfigur, liegend gegriffen, stehend abgestellt) | 62° / 72° | 6,4–14,7 s | Erfolg |
 
+### Auswertung gegen annotierte Zeitpunkte (Evaluations-Set)
+
+```powershell
+.venv\Scripts\python scripts\evaluate_videos.py --prompt "Video_1_Figure=action figure,toy figure,figurine,small figurine,collectible figure,human figurine"
+```
+
+Liest `Trainings_Videos/Annotations.xml` (Excel „XML-Kalkulationstabelle 2003“ oder CSV; erste Spalte = Videoname,
+Spalten `Aufnahme` und `Ablage` als mm:ss.hh, optional `Prompt`), lässt die Pipeline laufen und schreibt einen
+Bericht nach `data/eval/` (Markdown, CSV, JSON). Stand (7 annotierte Videos):
+
+| | mittlerer Fehler | Verzerrung | innerhalb ±0,5 s |
+|---|---|---|---|
+| Aufnahme | 0,23 s | −0,13 s | 86 % (Ausreißer: Figur −0,74 s – Hand hantiert vor dem Zugreifen) |
+| Ablage | 0,14 s | ±0,00 s | 100 % |
+| Simulation | | | 7 / 7 erfolgreich |
+
+Achtung: Diese 7 Videos dienten zugleich zum Abstimmen der Schwellen – für eine ehrliche Bewertung braucht es
+weitere, vorher nicht gesehene Clips (z. B. von YouTube).
+
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
 
@@ -122,8 +146,9 @@ Objekt sollte etwas Struktur haben (auf einer völlig einfarbigen Fläche fehlen
 vom Objekt wegziehen. Normale Rückkamera verwenden; Selfie-Aufnahmen sind oft gespiegelt (`--mirror`).
 Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungsbedingungen und Urheberrecht beachten).
 
-**Grenzen der aktuellen Version:** ein Objekt pro Clip; Kamera innerhalb einer Einstellung fest; Schnitte werden
-als zeitlich durchgehend angenommen (Handposition vor = nach dem Schnitt); metrischer Maßstab aus der Handgröße
+**Grenzen der aktuellen Version:** ein Objekt pro Clip; eine hantierende Hand pro Einstellung (kein Übergeben
+zwischen den Händen); Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
+durchgehend angenommen (Handposition vor = nach dem Schnitt); metrischer Maßstab aus der Handgröße
 (MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
 um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
 in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
@@ -169,7 +194,9 @@ vidlearn/video/detector.py  Open-Vocabulary-Objekterkennung per Text-Prompt (YOL
 vidlearn/video/objects.py   ObjectTrack, Veränderungserkennung, Markierung, CSRT-Verfolgung
 vidlearn/video/object_states.py  Objektzustände (ruht / in der Hand) per Viterbi mit physikalischen Regeln
 vidlearn/video/camera.py    Kamerageometrie (MoGe-2): Bildwinkel, Tischebene, Neigung, Drehung Kamera → Tisch
-vidlearn/video/shots.py     Schnitterkennung (PySceneDetect)
+vidlearn/video/shots.py     Schnitterkennung (PySceneDetect), Kameragruppen (gleiche Kamera wiedererkennen)
+vidlearn/video/pipeline.py  Gesamtablauf als Bibliotheksfunktion (run_video), genutzt von Skripten und Auswertung
+vidlearn/video/evaluation.py  Annotationen lesen, Abweichungen und Zusammenfassung
 vidlearn/video/interaction.py  Greifen/Loslassen aus Objektbewegung + Handnähe
 vidlearn/video/geometry.py  Kameramodell, 3D-Rekonstruktion der Hand, Kamera → Tisch
 vidlearn/video/retarget.py  Handbahn → ee_abs-Trajektorie + nachgestellte Szene

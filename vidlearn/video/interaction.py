@@ -49,15 +49,41 @@ def object_speed(t: np.ndarray, centers: np.ndarray, size: float, valid: np.ndar
 
 
 def motion_onset(
-    t: np.ndarray, speed: np.ndarray, move_speed: float = 0.6, rest_speed: float = 0.15, min_rest: float = 0.4
+    t: np.ndarray,
+    speed: np.ndarray,
+    move_speed: float = 0.6,
+    rest_speed: float = 0.15,
+    min_rest: float = 0.4,
+    centers: np.ndarray | None = None,
+    size: float | None = None,
+    min_disp: float = 0.5,
 ) -> float | None:
     """Beginn der ersten deutlichen Bewegung: erster Frame über `move_speed`, zurückverfolgt bis zum Anlaufen.
     Das Anlaufen ist erreicht, wenn das Objekt davor mindestens `min_rest` Sekunden unter `rest_speed` lag – kürzere
-    Einbrüche (z. B. langsames, stockendes Absetzen) gehören noch zur Bewegung. None, wenn sich nichts deutlich bewegt."""
+    Einbrüche (z. B. langsames, stockendes Absetzen) gehören noch zur Bewegung. Mit centers/size zählt nur eine
+    Bewegung, die das Objekt um mindestens `min_disp` Objektgrößen verschiebt – ein kurzer Stups mit dem Finger
+    nicht. None, wenn sich nichts deutlich bewegt."""
     above = np.flatnonzero(speed > move_speed)
     if len(above) == 0:
         return None
-    i = above[0]
+    if centers is not None and size:
+        k = 0
+        while k < len(above):
+            i = above[k]
+            onset = _walk_back(t, speed, i, rest_speed, min_rest)
+            end = i
+            while end + 1 < len(speed) and speed[end + 1] > rest_speed:
+                end += 1
+            j0 = int(np.searchsorted(t, onset))
+            later = centers[min(len(centers) - 1, end + max(1, int(0.3 / max(t[1] - t[0], 1e-3)))) ]
+            if np.linalg.norm(later - centers[j0]) / size >= min_disp:
+                return onset
+            k = int(np.searchsorted(above, end + 1))
+        return None
+    return _walk_back(t, speed, above[0], rest_speed, min_rest)
+
+
+def _walk_back(t: np.ndarray, speed: np.ndarray, i: int, rest_speed: float, min_rest: float) -> float:
     start = i
     while i > 0:
         if speed[i - 1] > rest_speed:
@@ -71,6 +97,65 @@ def motion_onset(
             break
         i = j  # kurzer Einbruch → weiter zurück
     return float(t[start])
+
+
+PALM = (0, 5, 9, 13, 17)  # Handgelenk + Fingergrundgelenke: starrer Teil der Hand (Fingerbewegung stört nicht)
+
+
+def palm_speed(hand: HandTrack, size: float) -> np.ndarray:
+    """Geschwindigkeit des Handtellers im Bild [Objektgrößen/s] (Lücken interpoliert, leicht geglättet)."""
+    p = hand.image_lm[:, list(PALM), :2].mean(1) * [hand.width, hand.height]
+    if hand.valid.sum() >= 2:
+        for j in range(2):
+            p[:, j] = np.interp(hand.t, hand.t[hand.valid], p[hand.valid, j])
+    dt = float(np.median(np.diff(hand.t))) if len(hand) > 1 else 1 / 30
+    return _smooth(np.r_[0.0, np.linalg.norm(np.diff(p, axis=0), axis=1) / dt] / size, 0.05 / dt)
+
+
+DWELL_SPEED = 0.5  # darunter ruht der Handteller [Objektgrößen/s]
+LEAVE_SPEED = 0.6  # darüber bewegt er sich vom Objekt weg (Mindestwert)
+HOLD_FACTOR = 2.0  # … bzw. so viel schneller als beim Halten
+HOLD_WINDOW = 0.4  # Zeitfenster [s] für die Unruhe beim Halten
+
+
+def contact_grasp_time(t: np.ndarray, palm_v: np.ndarray, onset: float, lo: float, dwell_speed: float = DWELL_SPEED,
+                       max_back: float = 2.0, lift_window: float = 1.0) -> float:
+    """Aufnahme = Mitte der Ruhephase der Hand am Objekt vor dem Bewegungsbeginn (Hand kommt an, Finger schließen,
+    dann geht es los). Die Hand ruckt oft schon kurz vor dem eigentlichen Anheben – daher wird das Ende der
+    Ruhephase bis `lift_window` s vor dem Bewegungsbeginn gesucht. Ohne erkennbare Ruhephase: Bewegungsbeginn."""
+    i0 = min(int(np.searchsorted(t, onset)), len(t) - 1)
+    j = i0
+    while j > 0 and t[j] > onset - lift_window and palm_v[j] >= dwell_speed:
+        j -= 1
+    if palm_v[j] >= dwell_speed:
+        return onset
+    k = j
+    while k > 0 and t[k - 1] >= max(lo, onset - max_back) and palm_v[k - 1] < dwell_speed:
+        k -= 1
+    return float(0.5 * (t[k] + onset))
+
+
+def contact_release_time(t: np.ndarray, palm_v: np.ndarray, rest: float, hi: float, dwell_speed: float = DWELL_SPEED,
+                         leave_speed: float = LEAVE_SPEED, max_fwd: float = 3.0, min_frames: int = 3) -> float:
+    """Ablage = Moment, in dem sich die Hand vom abgestellten Objekt wegbewegt (Hand lässt los). Beim Abstellen ist
+    die Hand selbst oft noch in Bewegung – erst muss sie am Objekt zur Ruhe kommen, dann zählt das Wegbewegen.
+    "Wegbewegen" ist relativ zur Unruhe der Hand beim Halten: schneller als HOLD_FACTOR × ihr Median beim Halten,
+    mindestens `leave_speed` (manche Hände zucken beim Halten, andere lösen sich sehr langsam).
+    Ohne erkennbares Wegbewegen: Zeitpunkt, an dem das Objekt zur Ruhe kam."""
+    i = int(np.searchsorted(t, rest))
+    stop = min(hi, rest + max_fwd)
+    while i < len(t) and t[i] <= stop and palm_v[i] >= dwell_speed:
+        i += 1
+    if i >= len(t):
+        return rest
+    dt = float(np.median(np.diff(t))) if len(t) > 1 else 1 / 30
+    hold = palm_v[i : i + max(3, int(round(HOLD_WINDOW / dt)))]
+    thr = max(leave_speed, HOLD_FACTOR * float(np.median(hold)))
+    while i + min_frames <= len(t) and t[i] <= stop:
+        if (palm_v[i : i + min_frames] > thr).all():
+            return float(t[i])
+        i += 1
+    return rest
 
 
 def grip_from_object(

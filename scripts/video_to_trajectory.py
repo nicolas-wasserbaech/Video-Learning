@@ -39,166 +39,16 @@ Ausgaben (Standard: data/from_video/<name>...):
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 from vidlearn.paths import VIDEO_OUT_DIR
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import run_trajectory
-from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
-from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available
-from vidlearn.video.hands import HandTrack, extract_hand_track, video_info
-from vidlearn.video.interaction import grip_from_object, grip_from_states
-from vidlearn.video.object_states import FrameDetections, detect_all, refine_events, track_object_states_shots
-from vidlearn.video.shots import detect_shots, shot_ranges
-from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
+from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT
+from vidlearn.video.pipeline import PipelineOptions, process_track, run_video
 from vidlearn.video.preview import write_comparison, write_preview
-from vidlearn.video.retarget import RetargetConfig, retarget
 from vidlearn.video.synthetic import make_synthetic_track
-
-
-def _same_range(meta: dict, args) -> bool:
-    return meta.get("start") == args.start and meta.get("end") == args.end and meta.get("stride") == args.stride
-
-
-def load_or_extract(video: Path, cache: Path, args) -> HandTrack:
-    if cache.exists() and not args.redetect:
-        track = HandTrack.load(cache)
-        m = track.meta
-        same_src = Path(m.get("source", "")).resolve() == video.resolve()
-        if same_src and _same_range(m, args) and args.hand in ("auto", m.get("hand")):
-            print(f"Handerkennung aus Cache: {cache}")
-            return track
-    print(f"Handerkennung in {video} ...")
-    track = extract_hand_track(video, hand=args.hand, start=args.start, end=args.end, stride=args.stride)
-    track.save(cache)
-    return track
-
-
-def _make_detector(args):
-    """YOLOE-Detektor mit den Prompts aus --object-prompt, oder None (nicht installiert / nicht gewünscht)."""
-    if args.object in ("change", "none") or not detector_available():
-        if args.object == "prompt":
-            raise SystemExit("--object prompt braucht Ultralytics: powershell -ExecutionPolicy Bypass -File setup.ps1")
-        return None
-    det = OpenVocabDetector(model=args.detector_model)
-    det.set_prompts(args.object_prompt.split(","))
-    print(f"Objekterkennung: {args.detector_model} auf {det.device}, Prompt {det.prompts}")
-    return det
-
-
-def load_or_detect(video: Path, det, cache: Path, args) -> FrameDetections:
-    """Objekterkennung auf allen Frames (zwischengespeichert; neu bei anderem Prompt/Modell/Ausschnitt)."""
-    if cache.exists() and not args.redetect:
-        dets = FrameDetections.load(cache)
-        m = dets.meta
-        if _same_range(m, args) and m.get("prompts") == det.prompts and m.get("model") == det.model_name:
-            print(f"Objekterkennung aus Cache: {cache}")
-            return dets
-    print("Objekterkennung auf allen Frames ...")
-    dets = detect_all(video, det, start=args.start, end=args.end, stride=args.stride)
-    dets.save(cache)
-    return dets
-
-
-def load_or_track_object(video: Path, track: HandTrack, out: Path, args, ranges=None) -> ObjectTrack | None:
-    """Objekt bestimmen und verfolgen; Ergebnis zwischenspeichern.
-
-    Mit Detektor: Erkennung auf allen Frames → Zustandsfolge (ruht / in der Hand) per Viterbi mit physikalischen
-    Regeln → Zeitpunkte lokal verfeinern. Ohne Detektor bzw. ohne Treffer: Veränderungserkennung + CSRT."""
-    cache = out.with_name(f"{out.stem}_object.npz")
-    # "version" ändern, wenn sich die Verfolgung grundlegend ändert – alte Caches werden dann neu berechnet
-    wanted = {"object": args.object, "prompt": args.object_prompt, "model": args.detector_model, "version": 3,
-              "shots": [list(r) for r in (ranges or [(0, len(track))])]}
-    manual = bool(args.object_box) or args.object == "mark"
-    if not manual and cache.exists() and not args.redetect:
-        obj = ObjectTrack.load(cache)
-        if _same_range(obj.meta, args) and len(obj) == len(track) and all(obj.meta.get(k) == v for k, v in wanted.items()):
-            print(f"Objektverfolgung aus Cache: {cache} ({obj.meta.get('method')})")
-            return obj
-
-    det = _make_detector(args)
-    t_ref = args.object_time if args.object_time is not None else args.start
-    found, method = None, None
-    if args.object_box:
-        found, method = (tuple(float(v) for v in args.object_box.split(",")), t_ref), "vorgegeben"
-    elif args.object == "mark":
-        found, method = select_object_interactive(video, t_ref), "markiert"
-        if found is None:
-            print("Keine Markierung – Objektverfolgung übersprungen.")
-            return None
-
-    if det is not None:
-        dets = load_or_detect(video, det, out.with_name(f"{out.stem}_detections.npz"), args)
-        width, height, fps, _ = video_info(video)
-        res = track_object_states_shots(dets, track, (width, height), fps, ranges or [(0, len(track))],
-                                        start_box=found[0] if found else None)  # fmt: skip
-        if res is not None:
-            refine_events(video, res, dets)
-            obj = res.track
-            obj.meta.update(wanted, method="Zustände" + (f", {method}" if method else ""))
-            p0 = res.places[res.start_place]
-            print(f"Objekt: Startort {[round(v) for v in p0.box]}, {len(res.places)} Orte erkannt")
-            for kind, te, k in res.events:
-                print(f"  {kind:9s} bei {te:5.2f} s  (Ort {[round(v) for v in res.places[k].center]})")
-            obj.save(cache)
-            return obj
-        print("  Kein greifbares Objekt in Handnähe erkannt – Rückfall auf Veränderungserkennung.")
-
-    if found is None and args.object in ("auto", "change"):
-        print("Suche das bewegte Objekt über Veränderungserkennung ...")
-        res = find_moved_object(video, track)
-        if res is not None:
-            found, method = res[:2], "change"
-    if found is None:
-        print("Kein Objekt gefunden – mit --object mark von Hand markieren oder --object-prompt anpassen.")
-        return None
-    box, t_init = found
-    print(f"Objekt ({method}): Box {[round(v) for v in box]} bei t = {t_init:.2f} s")
-    obj = track_object(video, box, t_init, start=args.start, end=args.end, stride=args.stride)
-    obj.meta.update(wanted, method=method)
-    obj.save(cache)
-    return obj
-
-
-def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, args, ranges) -> list[CameraEstimate | None]:
-    """Kamerageometrie (Neigung, Rollen, Bildwinkel) je Einstellung automatisch schätzen; Cache <name>_camera.json."""
-    cache = out.with_name(f"{out.stem}_camera.json")
-    key = {"object_cache": obj_signature(obj), "shots": [list(r) for r in ranges]}
-    if cache.exists() and not args.redetect:
-        data = json.loads(cache.read_text(encoding="utf-8"))
-        if all(data.get(k) == v for k, v in key.items()):
-            print(f"Kamerageometrie aus Cache: {cache}")
-            return [CameraEstimate(**c) if c else None for c in data["cameras"]]
-    if not geometry_available():
-        print("WARNUNG: Kamerageometrie-Schätzung nicht installiert (MoGe) – Neigung 30° angenommen, mit --pitch angeben.")
-        return [None] * len(ranges)
-    print(f"Schätze Kamerageometrie (MoGe-2) für {len(ranges)} Einstellung(en) ...")
-    est = GeometryEstimator()
-    cams = []
-    for i, r in enumerate(ranges):
-        if track.valid[r[0] : r[1]].sum() < 3:  # z. B. schwarzer Vorspann, Zwischenschnitt ohne Hand
-            print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): keine Hand – übersprungen")
-            cams.append(None)
-            continue
-        cam = estimate_camera(video, track, obj, est, frame_range=r)
-        if cam is None:
-            print(f"  Einstellung {i + 1}: keine geeigneten Bilder – Neigung 30° angenommen (mit --pitch angeben).")
-        else:
-            print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): Neigung {cam.pitch_deg:.1f}°, "
-                  f"Rollen {cam.roll_deg:.1f}°, Bildwinkel {cam.fov_deg:.1f}° ({cam.inlier_ratio * 100:.0f} % Ebenenpunkte)")  # fmt: skip
-        cams.append(cam)
-    cache.write_text(json.dumps({**key, "cameras": [c.to_dict() if c else None for c in cams]}, indent=1), encoding="utf-8")
-    return cams
-
-
-def obj_signature(obj) -> list | None:
-    """Kennung der Objektverfolgung, von der die Kameraschätzung abhängt (Ruhezeiten/Boxen)."""
-    if obj is None:
-        return None
-    return [len(obj), round(float(obj.t[0]), 3), round(float(obj.t[-1]), 3), str(obj.meta.get("method")),
-            [round(float(v), 1) for v in obj.boxes[0]]]  # fmt: skip
 
 
 def main() -> int:
@@ -241,76 +91,43 @@ def main() -> int:
 
     if args.synthetic == (args.video is not None):
         ap.error("Entweder eine Videodatei oder --synthetic angeben.")
-    pitch = None if str(args.pitch).lower() == "auto" else float(args.pitch)
-    fov = None if str(args.fov).lower() == "auto" else float(args.fov)
-    camera = None
-
-    obj = None
-    ranges = None
-    if args.synthetic:
-        name = "synthetic"
-        video = None
-        track, truth = make_synthetic_track(pitch_deg=pitch or 30.0, fov_deg=fov or 66.0, noise_px=2.0, noise_m=0.003, drop_rate=0.1)
-        if args.object != "none":
-            obj = truth["object_track"]
-        print("Synthetische Handbewegung erzeugt (Greifen bei A, Ablegen bei B, mit Rauschen und Aussetzern).")
-    else:
-        if not args.video.exists():
-            ap.error(f"Video nicht gefunden: {args.video}")
-        name = args.video.stem
-        video = args.video
-    out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
-    if video is not None:
-        track = load_or_extract(video, out.with_name(f"{out.stem}_hands.npz"), args)
-        shots = detect_shots(video, args.start, args.end)
-        ranges = shot_ranges(shots, track.t)
-        if len(ranges) > 1:
-            print(f"{len(ranges)} Einstellungen (Schnitte bei " + ", ".join(f"{track.t[a]:.1f} s" for a, _ in ranges[1:]) + ")")
-        if args.object != "none" or args.object_box:
-            obj = load_or_track_object(video, track, out, args, ranges)
-
-    cameras = None
-    if video is not None and pitch is None:
-        cameras = load_or_estimate_cameras(video, track, obj, out, args, ranges)
-        camera = next((c for c in cameras if c is not None), None)
-
-    closed, source = None, "Daumen-Zeigefinger-Abstand"
-    if obj is not None:
-        grip = grip_from_states(obj) if obj.state is not None else grip_from_object(track, obj)
-        if grip.segments:
-            closed, source = grip.closed, f"Objektbewegung ({obj.meta.get('method', '?')})"
-            phases = ", ".join(f"{a:.1f}-{b:.1f} s" for a, b, _ in grip.segments)
-            print(f"Objekt getragen: {phases}")
-        else:
-            print("Objekt verfolgt, aber keine Tragebewegung erkannt – Greifen über Daumen-Zeigefinger-Abstand.")
-
-    cfg = RetargetConfig(
-        task=args.task, fov_deg=fov or (camera.fov_deg if camera else 66.0),
-        pitch_deg=pitch if pitch is not None else (camera.pitch_deg if camera else 30.0),
-        mirror=args.mirror, orientation=args.orientation,
-        scale=args.scale, fit_workspace=not args.no_fit, time_scale=args.time_scale,
-        grip_threshold=args.grip_threshold / 100 if args.grip_threshold else None, grip_pause=args.grip_pause,
+    opts = PipelineOptions(
+        hand=args.hand, start=args.start, end=args.end, stride=args.stride, redetect=args.redetect,
+        object=args.object, object_prompt=args.object_prompt, detector_model=args.detector_model,
+        object_box=args.object_box, object_time=args.object_time, task=args.task,
+        pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
+        fov=None if str(args.fov).lower() == "auto" else float(args.fov),
+        mirror=args.mirror, orientation=args.orientation, scale=args.scale, fit_workspace=not args.no_fit,
+        time_scale=args.time_scale, grip_threshold_cm=args.grip_threshold, grip_pause=args.grip_pause,
         contact_fix=not args.no_contact_fix,
     )  # fmt: skip
+    record = (args.camera if args.camera != "auto" else "auto") if args.compare else None
     try:
-        res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera,
-                       shots=ranges if video is not None else None, cameras=cameras)  # fmt: skip
+        if args.synthetic:
+            name, video = "synthetic", None
+            track, truth = make_synthetic_track(pitch_deg=opts.pitch or 30.0, fov_deg=opts.fov or 66.0, noise_px=2.0,
+                                                noise_m=0.003, drop_rate=0.1)  # fmt: skip
+            print("Synthetische Handbewegung erzeugt (Greifen bei A, Ablegen bei B, mit Rauschen und Aussetzern).")
+            obj = truth["object_track"] if args.object != "none" else None
+            if record == "auto":
+                record = "overhead" if (opts.pitch or 30.0) >= 60 else "front"
+            out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
+            result = process_track(track, obj, opts, record_camera=record)
+        else:
+            if not args.video.exists():
+                ap.error(f"Video nicht gefunden: {args.video}")
+            name, video = args.video.stem, args.video
+            out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
+            result = run_video(video, out, opts, record_camera=record)
     except ValueError as e:
         print(f"FEHLER: {e}")
         return 1
+    track, obj, res, cfg, frames = result.track, result.obj, result.retarget, result.cfg, result.frames
     print("\nRetargeting:")
     print(res.format_report())
     traj = res.trajectory
     print(f"\nTrajektorie gespeichert: {traj.save(out)}")
-
-    # --- Bewertung in der Simulation (headless)
-    env = TabletopEnv(task=cfg.task, render_mode=None, max_steps=None)
-    env.reset(seed=0, options=traj.meta.get("scene"))
-    frames: list | None = [] if args.compare else None
-    sim_cam = args.camera if args.camera != "auto" else ("overhead" if cfg.pitch_deg >= 60 else "front")
-    result = run_trajectory(env, traj, hold_s=1.0, record=frames, record_camera=sim_cam)
-    print(f"Simulation: {result.summary()}")
-    env.close()
+    print(f"Simulation: {result.sim.summary()}")
 
     if args.preview:
         print(f"Vorschau: {write_preview(track, res, out.with_name(f'{out.stem}_preview.mp4'), video, obj)}")

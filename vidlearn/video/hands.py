@@ -43,6 +43,11 @@ class HandTrack:
     height: int
     fps: float
     meta: dict = field(default_factory=dict)
+    # die jeweils andere Hand (falls zwei im Bild) – für die Wahl der Hand, die mit dem Objekt hantiert
+    alt_valid: np.ndarray | None = None
+    alt_image_lm: np.ndarray | None = None
+    alt_world_lm: np.ndarray | None = None
+    alt_score: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.t)
@@ -51,13 +56,29 @@ class HandTrack:
     def detection_rate(self) -> float:
         return float(self.valid.mean()) if len(self) else 0.0
 
+    def swapped(self, a: int, b: int) -> "HandTrack":
+        """Kopie, in der für die Frames [a, b) Haupthand und andere Hand vertauscht sind."""
+        if self.alt_valid is None:
+            return self
+        out = HandTrack(self.t, self.frame_idx, self.valid.copy(), self.image_lm.copy(), self.world_lm.copy(),
+                        self.score.copy(), self.width, self.height, self.fps, dict(self.meta), self.alt_valid.copy(),
+                        self.alt_image_lm.copy(), self.alt_world_lm.copy(), self.alt_score.copy())  # fmt: skip
+        for x, y in (("valid", "alt_valid"), ("image_lm", "alt_image_lm"), ("world_lm", "alt_world_lm"), ("score", "alt_score")):
+            u, v = getattr(out, x), getattr(out, y)
+            u[a:b], v[a:b] = v[a:b].copy(), u[a:b].copy()
+        return out
+
     def save(self, path: str | Path) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        alt = {}
+        if self.alt_valid is not None:
+            alt = dict(alt_valid=self.alt_valid, alt_image_lm=self.alt_image_lm, alt_world_lm=self.alt_world_lm,
+                       alt_score=self.alt_score)  # fmt: skip
         np.savez_compressed(
             path, t=self.t, frame_idx=self.frame_idx, valid=self.valid, image_lm=self.image_lm,
             world_lm=self.world_lm, score=self.score, width=self.width, height=self.height, fps=self.fps,
-            meta=np.array(json.dumps(self.meta)),
+            meta=np.array(json.dumps(self.meta)), **alt,
         )  # fmt: skip
         return path
 
@@ -68,6 +89,7 @@ class HandTrack:
                 t=f["t"], frame_idx=f["frame_idx"], valid=f["valid"], image_lm=f["image_lm"],
                 world_lm=f["world_lm"], score=f["score"], width=int(f["width"]), height=int(f["height"]),
                 fps=float(f["fps"]), meta=json.loads(str(f["meta"])),
+                **({k: f[k] for k in ("alt_valid", "alt_image_lm", "alt_world_lm", "alt_score")} if "alt_valid" in f.files else {}),
             )  # fmt: skip
 
 
@@ -144,28 +166,36 @@ def iter_frames(path: str | Path, start: float = 0.0, end: float | None = None, 
         cap.release()
 
 
-def _select_track(candidates: list[list[tuple]], label: str, jump: float = 0.12):
-    """Wählt pro Frame eine Hand: bevorzugt nahe der Position im Vorframe (robust gegen Label-Wechsel),
-    sonst die Kandidatin mit passendem Label und höchster Konfidenz."""
-    chosen: list[tuple | None] = []
-    prev = None
-    for cands in candidates:
-        pick = None
-        if prev is not None and cands:
-            d = [np.linalg.norm(c[1][WRIST, :2] - prev[WRIST, :2]) for c in cands]
-            if min(d) < jump:
-                pick = cands[int(np.argmin(d))]
-        if pick is None:
+HAND_TRACK_VERSION = 4  # Cache-Version (4: beide Hände getrennt nach Nähe verfolgt, Neuanfang an Schnitten)
+
+
+def _follow(candidates: list[list[tuple]], times: np.ndarray, a: int, b: int, label: str,
+            radius: float = 0.15, grow: float = 0.5) -> list:
+    """Eine Hand innerhalb [a, b) verfolgen: Start bei der ersten Erkennung mit `label`, danach immer die Erkennung,
+    die der letzten Position am nächsten liegt – aber nur innerhalb eines Umkreises, der mit der Dauer einer Lücke
+    wächst (radius + grow · Lückendauer, normierte Bildkoordinaten). Liegt keine Erkennung im Umkreis, gilt die Hand
+    als verloren, statt zur anderen Hand zu springen."""
+    out: list = [None] * (b - a)
+    prev, t_prev = None, None
+    for i in range(a, b):
+        cands = candidates[i]
+        if not cands:
+            continue
+        if prev is None:
             same = [c for c in cands if c[0] == label]
-            if same:
-                pick = max(same, key=lambda c: c[3])
-        chosen.append(pick)
-        prev = pick[1] if pick is not None else prev
-    return chosen
+            pick = max(same, key=lambda c: c[3]) if same else None
+        else:
+            d = [float(np.linalg.norm(c[1][WRIST, :2] - prev[WRIST, :2])) for c in cands]
+            k = int(np.argmin(d))
+            pick = cands[k] if d[k] <= radius + grow * (times[i] - t_prev) else None
+        if pick is not None:
+            out[i - a] = pick
+            prev, t_prev = pick[1], times[i]
+    return out
 
 
-def _motion(chosen: list[tuple | None]) -> float:
-    pts = [c[1][[THUMB_TIP, INDEX_TIP], :2].mean(0) for c in chosen if c is not None]
+def _motion(chosen: list[tuple | None], a: int = 0, b: int | None = None) -> float:
+    pts = [c[1][[THUMB_TIP, INDEX_TIP], :2].mean(0) for c in chosen[a:b] if c is not None]
     return float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1))) if len(pts) > 1 else 0.0
 
 
@@ -176,10 +206,12 @@ def extract_hand_track(
     end: float | None = None,
     stride: int = 1,
     progress: bool = True,
+    cuts: list[float] = (),
 ) -> HandTrack:
-    """Erkennt Hände in jedem `stride`-ten Frame und wählt eine Hand aus.
+    """Erkennt Hände in jedem `stride`-ten Frame; beide Hände werden verfolgt (Haupthand + andere Hand).
 
-    hand: "auto" (die Hand, die sich am meisten bewegt), "left" oder "right".
+    hand: "auto" (pro Einstellung die Hand, die sich am meisten bewegt), "left" oder "right".
+    cuts: Schnittzeitpunkte [s] – dort beginnt die Zuordnung der Hände neu.
     """
     import mediapipe as mp
 
@@ -209,20 +241,30 @@ def extract_hand_track(
     if progress:
         print(f"\r  Handerkennung: {len(times)} Frames analysiert{' ' * 20}")
 
-    if hand == "auto":
-        tracks = {lab: _select_track(candidates, lab) for lab in ("left", "right")}
-        hand = max(tracks, key=lambda lab: _motion(tracks[lab]))
-        chosen = tracks[hand]
-    else:
-        chosen = _select_track(candidates, hand)
-
+    t_arr = np.array(times)
+    cut_frames = {int(np.searchsorted(t_arr, c - 1e-6)) for c in cuts if t_arr[0] < c <= t_arr[-1]}
+    bounds = [0, *sorted(cut_frames), len(times)]
     n = len(times)
-    image_lm = np.zeros((n, 21, 3), np.float32)
-    world_lm = np.zeros((n, 21, 3), np.float32)
-    score = np.zeros(n, np.float32)
-    valid = np.zeros(n, bool)
-    for i, c in enumerate(chosen):
-        if c is not None:
-            image_lm[i], world_lm[i], score[i], valid[i] = c[1], c[2], c[3], True
-    meta = {"source": str(video), "hand": hand, "start": start, "end": end, "stride": stride}
-    return HandTrack(np.array(times), np.array(idxs), valid, image_lm, world_lm, score, width, height, fps, meta)
+    arrays = {k: (np.zeros((n, 21, 3), np.float32), np.zeros((n, 21, 3), np.float32), np.zeros(n, np.float32),
+                  np.zeros(n, bool)) for k in ("main", "alt")}  # fmt: skip
+    per_shot = []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        # je Einstellung beide Hände getrennt verfolgen; Haupthand = gewünschte bzw. die mit der meisten Bewegung
+        follow = {lab: _follow(candidates, t_arr, a, b, lab) for lab in ("left", "right")}
+        main = hand if hand != "auto" else max(("left", "right"), key=lambda lab: _motion(follow[lab]))
+        per_shot.append(main)
+        for i in range(a, b):
+            c = follow[main][i - a]
+            # andere Hand: die beste Erkennung, die nicht die Haupthand ist
+            others = [o for o in candidates[i] if c is None or o is not c]
+            o = max(others, key=lambda x: x[3]) if (c is not None and others) else None
+            for key, cc in (("main", c), ("alt", o)):
+                if cc is not None:
+                    il, wl, sc, va = arrays[key]
+                    il[i], wl[i], sc[i], va[i] = cc[1], cc[2], cc[3], True
+    image_lm, world_lm, score, valid = arrays["main"]
+    meta = {"source": str(video), "hand": hand, "hands_per_shot": per_shot, "cuts": [float(c) for c in cuts],
+            "start": start, "end": end, "stride": stride, "version": HAND_TRACK_VERSION}  # fmt: skip
+    a_il, a_wl, a_sc, a_va = arrays["alt"]
+    return HandTrack(t_arr, np.array(idxs), valid, image_lm, world_lm, score, width, height, fps, meta,
+                     a_va, a_il, a_wl, a_sc)  # fmt: skip
