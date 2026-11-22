@@ -46,7 +46,7 @@ from vidlearn.paths import VIDEO_OUT_DIR
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import run_trajectory
 from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT
-from vidlearn.video.pipeline import PipelineOptions, process_track, run_video
+from vidlearn.video.pipeline import PipelineOptions, make_spec, process_track, run_video
 from vidlearn.video.preview import write_comparison, write_preview
 from vidlearn.video.synthetic import make_synthetic_track
 
@@ -113,6 +113,7 @@ def main() -> int:
                 record = "overhead" if (opts.pitch or 30.0) >= 60 else "front"
             out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
             result = process_track(track, obj, opts, record_camera=record)
+            result.spec = make_spec(result, None, out, opts)
         else:
             if not args.video.exists():
                 ap.error(f"Video nicht gefunden: {args.video}")
@@ -128,6 +129,9 @@ def main() -> int:
     traj = res.trajectory
     print(f"\nTrajektorie gespeichert: {traj.save(out)}")
     print(f"Simulation: {result.sim.summary()}")
+    if result.spec is not None:
+        print(f"\nAufgabe ({out.with_name(out.stem + '_task.json')}):")
+        print(result.spec.describe())
 
     if args.preview:
         print(f"Vorschau: {write_preview(track, res, out.with_name(f'{out.stem}_preview.mp4'), video, obj)}")

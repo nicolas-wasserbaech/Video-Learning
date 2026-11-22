@@ -3,6 +3,7 @@ scripts/evaluate_videos.py).
 
 Zwischenergebnisse werden neben der Ausgabedatei zwischengespeichert:
 <name>_hands.npz, <name>_detections.npz, <name>_object.npz, <name>_camera.json
+Ergebnis: die Roboterbahn <name>.npz und die Aufgabenbeschreibung <name>_task.json (vidlearn.task.spec.TaskSpec).
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import RolloutResult, run_trajectory
+from vidlearn.task.spec import TaskSpec, spec_from_result
 from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
 from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available
 from vidlearn.video.hands import HAND_TRACK_VERSION, HandTrack, extract_hand_track, video_info
@@ -78,6 +80,7 @@ class PipelineResult:
     retarget: RetargetResult = None
     sim: RolloutResult = None
     frames: list | None = field(default=None, repr=False)  # Simulationsbilder (falls record_camera gesetzt)
+    spec: TaskSpec | None = None  # Aufgabenbeschreibung (was im Video passiert)
 
     @property
     def t_grasp(self) -> float | None:
@@ -315,4 +318,22 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
         cam = next((c for c in cameras if c is not None), None) if cameras else None
         pitch = opts.pitch if opts.pitch is not None else (cam.pitch_deg if cam else 30.0)
         record_camera = "overhead" if pitch >= 60 else "front"
-    return process_track(track, obj, opts, ranges, cameras, record_camera, groups)
+    result = process_track(track, obj, opts, ranges, cameras, record_camera, groups)
+    result.retarget.trajectory.save(out)  # Roboterbahn (Quelle für die Datenmaschine in Phase 3)
+    result.spec = make_spec(result, video, out, opts)
+    return result
+
+
+def make_spec(result: PipelineResult, video: Path | None, out: Path | None, opts: PipelineOptions) -> TaskSpec:
+    """Aufgabenbeschreibung erzeugen (mit Bezugsobjekten, falls Video + Detektor vorhanden) und als
+    <name>_task.json speichern."""
+    det = None
+    if video is not None and result.obj is not None and opts.object not in ("change", "none") and detector_available():
+        try:
+            det = OpenVocabDetector(model=opts.detector_model)
+        except Exception as e:  # Bezugsobjekte sind optional
+            print(f"Kontext-Erkennung nicht verfügbar: {e}")
+    spec = spec_from_result(result, video, det, opts.object_prompt)
+    if out is not None:
+        spec.save(Path(out).with_name(f"{Path(out).stem}_task.json"))
+    return spec

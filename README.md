@@ -122,21 +122,28 @@ Stand mit `Trainings_Videos/` – alles automatisch, ohne `--pitch`:
 ### Auswertung gegen annotierte Zeitpunkte (Evaluations-Set)
 
 ```powershell
-.venv\Scripts\python scripts\evaluate_videos.py --prompt "Video_1_Figure=action figure,toy figure,figurine,small figurine,collectible figure,human figurine"
+.venv\Scripts\python scripts\evaluate_videos.py                       # alle annotierten Videos
+.venv\Scripts\python scripts\evaluate_videos.py --only Video_9_Controller --verbose
 ```
 
 Liest `Trainings_Videos/Annotations.xml` (Excel „XML-Kalkulationstabelle 2003“ oder CSV; erste Spalte = Videoname,
-Spalten `Aufnahme` und `Ablage` als mm:ss.hh, optional `Prompt`), lässt die Pipeline laufen und schreibt einen
-Bericht nach `data/eval/` (Markdown, CSV, JSON). Stand (7 annotierte Videos):
+Spalten `Aufnahme` und `Ablage` als mm:ss.hh – mehrere Durchgänge in einer Zelle mit `/` getrennt –, optional
+`Label` bzw. `Prompt` (Objektbegriffe, dienen als Prompt) und `Ziel` (frei / neben X / auf X)), lässt die Pipeline
+laufen und schreibt einen Bericht nach `data/eval/` (Markdown, CSV, JSON). Verglichen werden Zeitpunkte,
+Schrittanzahl und Zielrelation (aus der TaskSpec). Stand (17 annotierte Videos):
 
-| | mittlerer Fehler | Verzerrung | innerhalb ±0,5 s |
-|---|---|---|---|
-| Aufnahme | 0,23 s | −0,13 s | 86 % (Ausreißer: Figur −0,74 s – Hand hantiert vor dem Zugreifen) |
-| Ablage | 0,14 s | ±0,00 s | 100 % |
-| Simulation | | | 7 / 7 erfolgreich |
+| | Abstimmungsset (Video_1–6, 1_Figure, 30Grad) | neue Clips (Video_7–15, vorher nicht gesehen) |
+|---|---|---|
+| Aufnahme: mittlerer Fehler | 0,24 s (88 % innerhalb ±0,5 s) | 0,62 s (62 %), 3 × nicht erkannt |
+| Ablage: mittlerer Fehler | 0,13 s (100 %) | 0,83 s, bei 8 von 11 Schritten nicht erkannt |
+| Simulation | 8 / 8 erfolgreich | 3 / 9 erfolgreich (Kopfhörer, Schlüssel, Actionfigur) |
 
-Achtung: Diese 7 Videos dienten zugleich zum Abstimmen der Schwellen – für eine ehrliche Bewertung braucht es
-weitere, vorher nicht gesehene Clips (z. B. von YouTube).
+Die Schwellen wurden am Abstimmungsset eingestellt – erst die neuen Clips zeigen die tatsächliche Verallgemeinerung.
+Hauptursachen dort: In den Mehrperspektiven-Clips (Schrägsicht ↔ Draufsicht, z. B. Controller, Handyverpackung)
+wird die Draufsicht als „Kamerageometrie unbrauchbar“ verworfen (Rollen ±160–173°, Ebenenanteil < 0,6 – für steile
+Draufsichten ist das Rollen aber kein sinnvolles Kriterium), genau dort wird abgelegt; außerdem wird das Ablegen
+systematisch 0,5–1 s zu spät erkannt. Wird die Pipeline daraufhin angepasst, werden diese Clips zum Abstimmungsset
+und es braucht neue Testclips.
 
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
@@ -152,6 +159,89 @@ durchgehend angenommen (Handposition vor = nach dem Schnitt); metrischer Maßsta
 (MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
 um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
 in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
+
+## Phase 3: Vom Video zum Handeln
+
+Ziel: aus wenigen unbeschrifteten Videos eine Policy gewinnen, die die Aufgabe in **neuen, zufälligen Szenen** löst –
+ohne programmierten Experten. Die Kette hat drei Glieder, jedes mit eigener Messgröße:
+
+| Glied | Umsetzung | Messgröße |
+|---|---|---|
+| **Verstehen** – was passiert im Video? | `TaskSpec`: Objekte, Schrittfolge, Zielrelation (frei / neben X / auf X) | Zeiten, Schrittanzahl, Relation gegen die Annotationen (`evaluate_videos.py`) |
+| **Übertragen** – auf die Szene in der Simulation | Grounding (Video-Objekt → Sim-Objekt, Ziel) + objektbezogene Umrechnung der Videobahn auf zufällige Szenen, von der Simulation geprüft | Übertragungsrate je Video |
+| **Handeln** – wissen, was zu tun ist | zielkonditionierte Policy („bringe Objekt X zu Ziel G“), Aktions-Chunks, geschlossener Regelkreis | Erfolgsrate auf ungesehenen Szenen, mit Störungen |
+
+```powershell
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_1.mp4      # erzeugt auch <name>_task.json
+.venv\Scripts\python scripts\build_dataset.py --source video --episodes 1200          # alle Videobahnen, vermehrt + geprüft
+.venv\Scripts\python scripts\train_policy.py --data data\datasets\pick_place_video     # ≈ 1 min (GPU)
+.venv\Scripts\python scripts\eval_policy.py --policy data\policies\pick_place_video.pt --perturb none --perturb push
+.venv\Scripts\python scripts\eval_policy.py --policy data\policies\pick_place_video.pt --render human --n 3   # zuschauen
+.venv\Scripts\python scripts\run_phase3.py             # kompletter Vergleich → data/experiments/<zeit>/report.md
+```
+
+**So funktioniert es:**
+
+1. **TaskSpec** (`vidlearn/task/spec.py`, gespeichert als `data/from_video/<name>_task.json`): Je Greifphase ein
+   Schritt mit Zeiten und Verweis auf die Roboterbahn. Nach dem Ablegen sucht YOLOE mit einem breiten Tisch-Vokabular
+   (Maus, Tasse, Buch, Box, …) nach einem **Bezugsobjekt** neben bzw. unter dem abgelegten Objekt – z. B. ergibt
+   Video_1_Figure: *„'action figure' greifen (7,55 s) → ablegen neben 'computer mouse' (15,50 s)“*.
+2. **Grounding** (`vidlearn/task/grounding.py`): `pick_place` – bewegtes Objekt → roter Würfel, Ablage → Zielzone;
+   `stack` – Ablage *auf* → Oberseite des blauen Würfels. Passt die Relation nicht (Pick-and-Place-Video für `stack`),
+   wird nur die Bewegung übertragen und das so vermerkt.
+3. **Objektbezogene Umrechnung** (`vidlearn/learn/segments.py`, MimicGen-artig): Anfahrt + Greifen relativ zum
+   Objekt (auf den Gierwinkel des neuen Würfels gedreht), Tragen **entlang der Linie Greifpunkt → Ablagepunkt**
+   (Fortschritt mitskaliert, seitliche Abweichung und Höhe in Metern), Rückzug relativ zum Ziel. Dann **Retiming**:
+   menschliches Zögern (langsamer als 5 cm/s) wird gekürzt, die Zeit nach jedem Greifwechsel bleibt erhalten.
+4. **Datenmaschine** (`vidlearn/learn/datagen.py`): jede Videobahn in vielen zufälligen Szenen ausführen, **nur
+   Erfolge behalten** – die Simulation filtert falsche Pseudo-Labels. Parallel in 8 Prozessen, ≈ 1 min für 1200 Szenen.
+5. **Policy** (`vidlearn/learn/policy.py`): 20 objektzentrierte Merkmale (Objekt/Ziel/anderes Objekt relativ zum
+   TCP, Greiferöffnung, …), MLP sagt 16 Schritte relativ zum TCP voraus, 8 werden ausgeführt. Reines PyTorch.
+6. **Auswertung** (`vidlearn/learn/evaluate.py`): Test-Seeds ab 10000 (getrennt von der Datenerzeugung),
+   Störungen `push` (Objekt vor dem Greifen 3–5 cm versetzt), `obs_noise` (±5 mm), `start_noise`.
+
+**Erkenntnisse beim Aufbau** (pick_place, 8 Videos, 100 ungesehene Szenen):
+
+- Ohne Retiming erreicht die Policy **0 %**: Beim Verweilen der Hand am Objekt sehen die Zustände gleich aus, die
+  Labels sagen mal „warten“, mal „greifen“ – die Policy bleibt am Würfel stehen. Mit Retiming: 78 %.
+- Ein bloßes Überblenden von Objekt- zu Zielkoordinaten lässt das Tragen anfangs in die Richtung des *Videos* laufen;
+  mit mehreren Videos lernt die Policy widersprüchliche Richtungen. Die Abbildung entlang der Tragelinie behebt das.
+- Mehr umgerechnete Episoden helfen deutlich (400 → 1200: 77 % → 94 %); Bahnrauschen im DART-Stil (σ = 1 cm)
+  schadet hier (79 %).
+- Typischer Fehlermodus der Policy: Sie bringt das Objekt bis knapp ans Ziel, senkt die letzten Millimeter nicht ab
+  und **lässt nie los** (in den Daten wird erst losgelassen, wenn das Objekt aufsteht). Das tritt auf, wenn viele
+  verschiedene Videostile auf wenige Daten treffen, und beim präzisionskritischen Stapeln (Toleranz 2 cm) – dort
+  schwankt das Ergebnis zwischen Trainingsläufen von 0 % bis 99 %. Deshalb trainiert `run_phase3.py` jede Policy mit
+  mehreren Seeds. Naheliegende Abhilfen: ein multimodaler Policy-Kopf (Flow Matching statt L1-Regression, damit
+  verschiedene Stile nicht gemittelt werden) und gezielte Korrekturdaten am Ablageort.
+
+**Ergebnis** (`run_phase3.py`, 11 Videos, 1200 Szenen je Datensatz, 100 ungesehene Test-Szenen, Policies mit
+3 Trainings-Seeds: Mittel und Spanne; Bericht in `data/experiments/20261122_150203/report.md`):
+
+| Variante | ohne Störung | Objekt versetzt (push) | Posen verrauscht |
+|---|---|---|---|
+| R0 Videobahn unverändert abspielen | 0 % | – | – |
+| R1 objektbezogen umgerechnet, offen abgespielt | 99 % | 10 % | 93 % |
+| Policy aus programmiertem Experten | 96 % (95–97) | 27 % (15–33) | 53 % (35–66) |
+| Policy nur aus den Original-Videobahnen | 0 % | – | – |
+| **Policy aus vermehrten Videodaten** | **94 % (92–97)** | **88 % (84–91)** | **80 % (77–85)** |
+
+- **Übertragen:** 1194 von 1200 umgerechneten Video-Demos gelingen in neuen Szenen (97–100 % je Video).
+- **H1 bestätigt:** Ohne programmierten Experten erreicht die Policy aus 11 Videos fast Expertenniveau; ohne
+  objektbezogene Vermehrung (Original-Bahnen) 0 %.
+- **H2 bestätigt:** Wird das Objekt vor dem Greifen versetzt, scheitert das Abspielen (10 %), die Policy regelt
+  nach (88 %) – und ist dabei deutlich robuster als die Experten-Policy (27 %): Die verschiedenen menschlichen
+  Bewegungsstile decken mehr Zustände ab als der eine programmierte Ablauf.
+- **H3 nur teilweise:** Mehr Episoden helfen klar (109 → 218 → 436 → 1194: 30 → 42 → 61 → 93 %). Mehr *verschiedene*
+  Videos bei gleich wenigen Episoden (≈ 109) schaden dagegen (1–2 Videos 76–87 %, 8–11 Videos 19–26 %): Die
+  L1-Regression mittelt verschiedene Stile – ein multimodaler Policy-Kopf ist der nächste Schritt.
+- **Bewegungsübertragung auf `stack`** (Pick-and-Place-Videos, abgelegt auf dem blauen Würfel): offen abgespielt
+  82 %, Policy 51 % mit großer Spanne (0–99 % je Seed), Experte 96 %.
+
+**Grenzen (Meilenstein 3.1):** ein bewegtes Objekt; in der Simulation steht ein Würfel stellvertretend für jedes
+Objekt; Zustand (Objektposen) statt Bilder; Greifer senkrecht. Nächste Meilensteine: 3.2 mehrstufige Aufgaben aus
+Video ohne Aufgabencode (mehrere Objekte, generische Erfolgsprüfung aus der TaskSpec), 3.3 bildbasierte Policy,
+3.4 RL – Basislinie von Null vs. Feintuning mit Video-Vorwissen, 3.5 Latent-Action-Modell (Ausblick).
 
 ## Schnittstelle für das Video-Modell: Trajektorienformat
 
@@ -202,6 +292,14 @@ vidlearn/video/geometry.py  Kameramodell, 3D-Rekonstruktion der Hand, Kamera →
 vidlearn/video/retarget.py  Handbahn → ee_abs-Trajektorie + nachgestellte Szene
 vidlearn/video/preview.py   Kontrollvideos (eingezeichnete Hand, Video ↔ Simulation)
 vidlearn/video/synthetic.py Synthetische Handbewegungen mit bekannter Wahrheit (Tests, Vorführung)
+vidlearn/task/spec.py       TaskSpec: was im Video passiert (Objekte, Schritte, Zielrelation, Bezugsobjekte)
+vidlearn/task/grounding.py  TaskSpec → Sim-Aufgabe (Zielobjekt, Ziel pro Schritt)
+vidlearn/learn/segments.py  Objektbezogene Umrechnung einer Demo auf eine neue Szene + Retiming
+vidlearn/learn/datagen.py   Datenmaschine (viele Szenen, nur Erfolge), Übertragungsrate je Video
+vidlearn/learn/dataset.py   Demo-Datensätze (Speichern/Laden, Teilmengen)
+vidlearn/learn/features.py  Zustandsmerkmale und Aktionsdarstellung der Policy
+vidlearn/learn/policy.py    Policy mit Aktions-Chunks (Training, Agent)
+vidlearn/learn/evaluate.py  Auswertung im geschlossenen Regelkreis, Störungen, Vergleichs-Agenten
 scripts/                    Kommandozeilen-Werkzeuge (siehe oben)
 tests/                      pytest
 ```
@@ -215,11 +313,10 @@ tests/                      pytest
 
 ## Nächste Phasen
 
-1. **Evaluations-Set:** 20–30 Clips (eigene + YouTube) mit von Hand annotierten Greif-/Ablegezeiten und
-   Objektorten, um Fortschritte messbar zu machen; dazu ein echter Mehrperspektiven-Clip (zwei Kameras gleichzeitig,
-   abwechselnd geschnitten). Danach: Objekt-Stellvertreter mit gemessenen Maßen in der Simulation, metrischer
-   Maßstab über bekannte Objektgröße, mehrere Objekte, bewegte Kamera / Egoperspektive.
-2. **Gelerntes Modell (Phase 3):** Pipeline als Pseudo-Labeler, Simulation als Prüfer (nur gelingende
-   Bahnen werden Trainingsdaten); Latent Action Model / Inverse-Dynamics-Modell auf Videos; Decoder mit
-   Sim-Demos (`--with-images`) trainieren (PyTorch mit CUDA 12.8 für die RTX 5060).
-3. **RL-Feintuning** in `vidlearn/Tabletop-v0` mit Video-Prior.
+1. **Phase 3.2 – mehrstufige Aufgaben aus Video:** mehrere Objekte im Video verfolgen, Schrittfolge in der TaskSpec,
+   Sim-Aufgabe direkt aus der TaskSpec (Würfel als Stellvertreter, generische Erfolgsprüfung), Sequenzer für die
+   Policy. Dafür hilfreich: Clips mit zwei Objekten nacheinander, 2er-Stapel, 3er-Turm.
+2. **Phase 3.3 – bildbasierte Policy** (Front- + Handgelenkkamera), **3.4 – RL** (Basislinie von Null mit spärlicher
+   Belohnung vs. Feintuning mit Video-Vorwissen und Belohnung aus der TaskSpec), **3.5 – Latent-Action-Modell**.
+3. Evaluations-Set weiter ausbauen (YouTube, echter Mehrperspektiven-Clip); Objekt-Stellvertreter mit gemessenen
+   Maßen, metrischer Maßstab über bekannte Objektgröße, bewegte Kamera / Egoperspektive.
