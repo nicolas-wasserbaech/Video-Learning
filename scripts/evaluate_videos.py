@@ -4,6 +4,7 @@ Beispiele:
   python scripts/evaluate_videos.py                                   # Trainings_Videos/Annotations.xml
   python scripts/evaluate_videos.py --only Video_6_hard --only Video_1
   python scripts/evaluate_videos.py --prompt Video_1_Figure="action figure,toy figure,figurine"
+  python scripts/evaluate_videos.py --annotations Test_Videos/Test_Annotations.xml --out data/from_video_test   # Testset
 
 Die Annotationstabelle braucht je Schritt eine Zeile (erste Spalte = Dateiname ohne Endung) mit den Spalten
 "Aufnahme" und "Ablage" (mm:ss.hh), optional "Prompt" (Objektbegriffe, englisch) und "Ziel" (frei | neben <Objekt> |
@@ -67,10 +68,15 @@ def main() -> int:
     ap.add_argument("--prompt", action="append", default=[], metavar="VIDEO=BEGRIFFE", help="Prompt für ein Video")
     ap.add_argument("--only", action="append", default=[], metavar="VIDEO", help="nur diese Videos auswerten")
     ap.add_argument("--tolerance", type=float, default=0.5, help="Toleranz für die Trefferquote [s]")
+    ap.add_argument("--out", type=Path, default=VIDEO_OUT_DIR,
+                    help="Ordner für Zwischenergebnisse, Bahnen und TaskSpecs (Standard: data/from_video – die "
+                         "Phase-3-Datenmaschine liest dort ihre Quellen; ein Testset daher getrennt ablegen, z. B. "
+                         "data/from_video_test)")
     ap.add_argument("--redetect", action="store_true", help="Zwischenergebnisse neu berechnen")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 
+    args.out.mkdir(parents=True, exist_ok=True)
     anns = load_annotations(args.annotations)
     folder = args.videos or args.annotations.parent
     prompts = dict(p.split("=", 1) for p in args.prompt)
@@ -90,10 +96,10 @@ def main() -> int:
         log = io.StringIO()
         try:
             if args.verbose:
-                result = run_video(video, VIDEO_OUT_DIR / f"{name}.npz", opts)
+                result = run_video(video, args.out / f"{name}.npz", opts)
             else:
                 with redirect_stdout(log):
-                    result = run_video(video, VIDEO_OUT_DIR / f"{name}.npz", opts)
+                    result = run_video(video, args.out / f"{name}.npz", opts)
             rep = result.retarget.report
             note = f"{rep['n_grasps']} Greifphasen" if rep["n_grasps"] != 1 else ""
             det = result.spec.steps if result.spec is not None else []
@@ -130,16 +136,17 @@ def main() -> int:
     out_dir = DATA_DIR / "eval"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    (out_dir / f"report_{stamp}.md").write_text(f"# Auswertung {stamp}\n\nAnnotationen: {args.annotations}\n\n{md}\n", encoding="utf-8")
-    with open(out_dir / f"report_{stamp}.csv", "w", newline="", encoding="utf-8") as f:
+    prefix = "report" if Path(args.out).resolve() == VIDEO_OUT_DIR.resolve() else f"{Path(args.out).name}_report"
+    (out_dir / f"{prefix}_{stamp}.md").write_text(f"# Auswertung {stamp}\n\nAnnotationen: {args.annotations} · Ergebnisse in {args.out}\n\n{md}\n", encoding="utf-8")
+    with open(out_dir / f"{prefix}_{stamp}.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["video", "aufnahme_annotiert", "aufnahme_erkannt", "delta_aufnahme", "ablage_annotiert",
                     "ablage_erkannt", "delta_ablage", "ziel_annotiert", "ziel_erkannt", "simulation_erfolg", "hinweis"])  # fmt: skip
         for r in rows:
             w.writerow([r.name, r.annotation.grasp, r.t_grasp, r.err_grasp, r.annotation.release, r.t_release,
                         r.err_release, r.annotation.goal, r.goal_detected, r.success, r.note])  # fmt: skip
-    (out_dir / f"report_{stamp}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
-    print(f"\nBericht: {out_dir / f'report_{stamp}.md'}")
+    (out_dir / f"{prefix}_{stamp}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    print(f"\nBericht: {out_dir / f'{prefix}_{stamp}.md'}")
     return 0
 
 

@@ -231,13 +231,120 @@ def _spec_two_objects(ref_moved: bool = True):
 
 def test_ground_steps_maps_objects_to_cubes_and_relations():
     from vidlearn.learn.sequencer import ground_steps
+    from vidlearn.sim.tasks import NEAR_MIN
 
     desc, notes = ground_steps(_spec_two_objects())
     assert desc["cubes"] == 2
-    assert desc["steps"] == [{"obj": 0, "goal": "zone", "ref": 0}, {"obj": 1, "goal": "on", "ref": 0}]
-    assert any("neben" in n for n in notes)
+    # "neben" ohne gemessenen Versatz: Stelle im Standardabstand neben dem Bezugswürfel
+    assert desc["steps"] == [{"obj": 0, "goal": "near", "ref": 1, "offset": [NEAR_MIN, 0.0]},
+                             {"obj": 1, "goal": "on", "ref": 0}]  # fmt: skip
+    assert any("Standardabstand" in n for n in notes)
     desc, notes = ground_steps(_spec_two_objects(ref_moved=False))  # Unterlage wird nie bewegt: eigener Würfel
     assert desc["cubes"] == 3 and desc["steps"][1] == {"obj": 1, "goal": "on", "ref": 2}
+
+
+def test_ground_steps_next_to_resting_reference_with_measured_offset():
+    """"neben Maus" mit gemessenem Versatz: Die nie bewegte Maus wird ein ruhender Würfel, das Ziel liegt im Versatz
+    aus dem Video neben ihr; in der Simulation folgt das Ziel dem Bezugswürfel."""
+    from vidlearn.learn.sequencer import ground_steps, make_seq_agent, run_spec_episode
+    from vidlearn.task.spec import SpecObject, SpecStep, TaskSpec
+
+    spec = TaskSpec([SpecObject("figure"), SpecObject("computer mouse", role="reference", xy=[0.46, -0.11])],
+                    [SpecStep(0, 1.0, 2.0, {"type": "next_to", "ref": 1, "ref_xy": [0.46, -0.11],
+                                            "offset_xy": [0.0, 0.09]})])  # fmt: skip
+    desc, notes = ground_steps(spec)
+    assert desc == {"name": "spec", "cubes": 2, "steps": [{"obj": 0, "goal": "near", "ref": 1, "offset": [0.0, 0.09]}]}
+    assert any("ruhender Würfel" in n for n in notes)
+    env = TabletopEnv(task=desc, max_steps=None)
+    r = run_spec_episode(env, make_seq_agent({"kind": "seq_scripted"}), 10003, 300)
+    env.close()
+    assert r["success"]
+
+
+def test_near_goal_follows_reference_and_ignores_moved_reference_at_end():
+    env = TabletopEnv(task=spec_task_desc(2, [{"obj": 0, "goal": "near", "ref": 1, "offset": [0.0, 0.02]}]), max_steps=None)
+    env.reset(seed=2)
+    t = env.task
+    assert t.near[0][0] == (0.0, 0.065)  # zu nah: auf den Mindestabstand gesetzt (Würfel überlappen nicht)
+    tgt = t.step_target(env.data, 0)
+    np.testing.assert_allclose(tgt[:2], t.cube_xyz(env.data, 1)[:2] + [0.0, 0.065])
+    np.testing.assert_allclose(t.zones[0, :2], tgt[:2])  # Markierungsscheibe am Ziel
+    _place(env, "red", tgt[:2], 0)
+    assert t.step_done(env.data, 0) and t.success(env.data)
+    env.close()
+    # Bezugswürfel wird danach noch bewegt: "neben" musste nur zu seinem Zeitpunkt gelten
+    env = TabletopEnv(task=spec_task_desc(2, [{"obj": 0, "goal": "near", "ref": 1, "offset": [0.08, 0.0]},
+                                              {"obj": 1, "goal": "zone"}]), max_steps=None)  # fmt: skip
+    assert env.task.final_steps == [1]
+    env.close()
+
+
+def test_image_to_robot_matches_hand_positions():
+    """Bildpunkt → Roboterframe mit derselben Transformation wie die Handbahn: Die projizierte Objektbox am Anfang
+    und am Ende liegt dort, wo die Hand greift bzw. ablegt (synthetisch, bekannte Kamera)."""
+    from vidlearn.video.retarget import RetargetConfig, image_to_robot, retarget
+    from vidlearn.video.synthetic import make_synthetic_track
+
+    for pitch in (30, 60):
+        track, truth = make_synthetic_track(pitch_deg=pitch, seed=1)
+        obj = truth["object_track"]
+        closed = obj.state == -1 if obj.state is not None else None
+        res = retarget(track, RetargetConfig(pitch_deg=pitch), closed_override=closed)
+        scene = res.trajectory.meta["scene"]
+        for f, want in ((0, scene["cubes"]["red"][:2]), (len(obj) - 1, scene["goal"][:2])):
+            b = obj.boxes[f]
+            xy = image_to_robot(res.frame, f, b[:2] + b[2:] / 2)
+            assert np.linalg.norm(np.asarray(xy) - want) < 0.02, (pitch, f, xy, want)
+
+
+def test_clear_obstacles_lifts_path_over_reference_but_not_release_beside_it():
+    from vidlearn.sim.ik import topdown_quat
+    from vidlearn.video.retarget import GRASP_Z, clear_obstacles
+
+    q = topdown_quat(0.0)
+    xs = np.linspace(0.35, 0.60, 60)
+    carry = np.array([[x, 0.0, 0.04, *q, 1.0] for x in xs])  # getragen, tief, mitten über das Hindernis
+    lifted, lift = clear_obstacles(carry, [(0.48, 0.0)])
+    assert lift > 0.04 and lifted[np.argmin(abs(xs - 0.48)), 2] >= 0.089  # Oberkante + Fingerspitzen + Würfel
+    place = np.array([[0.48, 0.065, GRASP_Z, *q, 1.0]] * 10)  # Ablegen 6,5 cm daneben: nicht anheben
+    assert clear_obstacles(place, [(0.48, 0.0)])[1] < 1e-6
+
+
+def _reference_case(ref_xy):
+    """Ein Objekt von (0.40, -0.10) nach (0.47, 0.05) "neben" einem nie bewegten Bezugsobjekt bei ref_xy."""
+    from types import SimpleNamespace as NS
+
+    from vidlearn.sim.ik import topdown_quat
+    from vidlearn.sim.trajectory import Trajectory
+
+    q = topdown_quat(0.0)
+    path = np.linspace([0.40, -0.10], [0.47, 0.05], 40)
+    acts = np.array([[x, y, 0.15, *q, 1.0] for x, y in path])
+    traj = Trajectory(control_mode="ee_abs", dt=0.05, actions=acts,
+                      meta={"task": "pick_place", "scene": {"cubes": {"red": [0.40, -0.10, 0.0]},
+                                                            "goal": [0.47, 0.05, CUBE_HALF]}})  # fmt: skip
+    step = NS(t_release=2.0, traj_idx=(0, 39), goal_type="next_to", goal={"ref": 1, "ref_xy": list(ref_xy)})
+    spec = NS(steps=[step], objects=[NS(role="moved", name="cup"), NS(role="reference", name="computer mouse")])
+    return NS(retarget=NS(trajectory=traj)), spec, traj
+
+
+def test_reference_object_closer_than_near_min_is_placed_beside_release():
+    from vidlearn.sim.tasks import NEAR_MIN
+    from vidlearn.video.pipeline import add_reference_objects
+
+    result, spec, traj = _reference_case((0.43, 0.08))  # 5 cm vom Ablagepunkt: auf NEAR_MIN geschoben, nicht verworfen
+    notes = add_reference_objects(result, spec)
+    assert any("als ruhender Würfel" in n for n in notes), notes
+    step = traj.meta["task_desc"]["steps"][0]
+    assert step["goal"] == "near" and step["ref"] == 1
+    assert abs(np.linalg.norm(step["offset"]) - NEAR_MIN) < 1e-6
+    ref = np.asarray(traj.meta["scene"]["cubes"]["blue"][:2])
+    assert np.allclose(ref + step["offset"], [0.47, 0.05]) and traj.meta["scene"]["zones"] == []
+
+    result, spec, traj = _reference_case((0.41, -0.08))  # auf dem Startplatz des bewegten Objekts: Schein-Bezug
+    notes = add_reference_objects(result, spec)
+    assert any("nicht aufgestellt" in n for n in notes), notes
+    assert traj.meta["task_desc"]["steps"][0]["goal"] == "zone"
 
 
 def test_step_predicate_from_obs_matches_sim_task():

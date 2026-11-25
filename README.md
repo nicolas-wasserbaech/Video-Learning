@@ -40,6 +40,29 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 
 ## Benutzung
 
+### Schnellstart: ein Video testen
+
+```powershell
+.venv\Scripts\python scripts\video_to_trajectory.py Test_Videos\T18.mp4 --preview --compare `
+    --object-prompt "mobile phone packaging,cell phone packaging / rubik's cube,toy cube,puzzle cube"
+```
+
+- **Ablage:** Videos außerhalb von `Trainings_Videos\` landen automatisch in `data\from_video_test\` (Bahn `<name>.npz`,
+  Aufgabe `<name>_task.json`, `<name>_preview.mp4` mit eingezeichneter Hand/Objekt, `<name>_compare.mp4` Video ↔
+  Simulation). Nur Videos aus `Trainings_Videos\` gehen nach `data\from_video\` – dort liest die Phase-3-
+  Datenmaschine ihre Trainingsquellen; ein Testvideo darf dort nicht landen. Mit `--out <datei.npz>` frei wählbar.
+- **Muss ich `--object-prompt` angeben?** *Ja, sobald es nicht um würfelartige Objekte geht.* Ohne Prompt sucht
+  YOLOE nur nach `toy cube, rubik's cube, puzzle cube, cube` – andere Objekte (Tasse, Verpackung, Locher …) werden
+  dann gar nicht gesehen und nicht verfolgt. Regeln: englische Begriffe, mehrere Umschreibungen eines Objekts mit `,`
+  (`mug,cup,coffee cup`), **verschiedene Objekte mit `/` trennen**, ein Eintrag je Objekt, das bewegt wird oder als
+  Bezug dient; allgemeine Begriffe wie „case“ oder „box“ allein vermeiden. Gleichartige Objekte (z. B. zwei Würfel)
+  findet auch *ein* Eintrag (`--objects auto`, Standard).
+- **Ganzes annotiertes Testset** (Prompt kommt aus der Label-Spalte, kein `--object-prompt` nötig):
+  `.venv\Scripts\python scripts\evaluate_videos.py --annotations Test_Videos\Test_Annotations.xml --out data\from_video_test`
+  → Bericht in `data\eval\from_video_test_report_<zeit>.md`.
+
+### Weitere Befehle
+
 | Befehl | Zweck |
 |---|---|
 | `python scripts/view_scene.py --task pick_place` | Szene interaktiv ansehen, Objekte anstoßen |
@@ -93,9 +116,10 @@ Ablauf:
      (z. B. das Seifenblasen-Röhrchen mit „cylinder“ allein) – dann den Begriff ergänzen. Ablauf und Ergebnisse
      siehe Meilenstein 3.2.
    - **Zwischenergebnisse werden überschrieben:** Ein Lauf mit anderem Prompt ersetzt `<name>_object.npz`, die
-     Roboterbahn `<name>.npz` und die TaskSpec `<name>_task.json` in `data/from_video/` (die Phase-3-Datenmaschine
-     liest diese). `scripts/evaluate_videos.py --only <Video>` stellt die Fassung mit dem Label der Annotation
-     wieder her.
+     Roboterbahn `<name>.npz` und die TaskSpec `<name>_task.json` im Ausgabeordner (Trainingsvideos:
+     `data/from_video/`, aus dem die Phase-3-Datenmaschine liest; andere Videos: `data/from_video_test/`).
+     `scripts/evaluate_videos.py --only <Video>` (bzw. mit `--annotations … --out …`) stellt die Fassung mit dem
+     Label der Annotation wieder her.
    - **Zustandsfolge mit physikalischen Regeln** (Viterbi über den ganzen Clip): Pro Frame ruht das Objekt an
      einem Ort oder ist in der Hand. Es bewegt sich nur mit der Hand, springt nie zwischen Ruheorten, ein Ort ist
      nach dem Greifen leer und vor dem Ablegen frei, ein Ruheort muss einmal *ohne* Hand sichtbar sein, und das
@@ -120,6 +144,14 @@ Ablauf:
    - **Sicherheitstrichter:** außerhalb der Tragephasen bleibt der Greifer über der Objektoberkante, solange er
      nicht über dem Objekt zentriert ist (eine Hand darf sich seitlich nähern, ein Parallelgreifer würde schieben)
    - vor jedem Greifereignis kurz beruhigen, danach Greifer schalten und halten; Anfahrt aus der Home-Pose
+   - **Objekte an ihrer Lage aus dem Video:** Bewegte Objekte stehen dort, wo die Hand sie greift (dort greift auch
+     die Bahn). Nie bewegte **Bezugsobjekte** („neben der Maus“) werden über ihre Bildbox auf den Tisch projiziert –
+     mit derselben Kamera, Verankerung und demselben Maßstab wie die Handbahn (`retarget.image_to_robot`) – und als
+     ruhender Würfel aufgestellt; „neben X“ wird zu einem eigenen Ziel neben dem Würfel von X (Versatz aus dem
+     Video, Mittenabstand 6,5–15 cm, damit sich die Würfel-Stellvertreter nicht überlappen), und die Bahn wird über
+     X angehoben, wo sie es sonst streifen würde. Ein Bezug, der auf einem anderen Objekt läge (meist ein
+     Schein-Bezug), wird nicht aufgestellt. Objekte, die die Erkennung gar nicht findet (falscher oder fehlender
+     Prompt), fehlen auch in der Simulation.
 7. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
    `--preview` (Hand, Objektbox – gelb ruht, rot in der Hand – und Greifzustand), `--compare` (Video und
    Simulation nebeneinander; bei Neigung ≥ 60° mit der passenden Sim-Kamera `overhead`).
@@ -154,13 +186,97 @@ Zielrelation und – bei mehreren Objekten – das Objekt je Schritt. Stand (22 
 | Ablage: mittlerer Fehler | 0,13 s (100 %) | 0,52 s (50 %), 5 von 11 nicht erkannt | 1,06 s (45 %) – Video_20 verfolgt das falsche Objekt (+5 s) |
 | Simulation (Videobahn) | 8 / 8 | 6 / 9 (vorher 3 / 9) | 4 / 5 (Mehrschritt-Aufgabe, s. u.) |
 
-Video_7–15 waren zunächst zurückgehalten (vorher: 3 / 9) und sind inzwischen **Abstimmungsdaten** – es gibt derzeit
-kein ungesehenes Testset; neue Clips sind nötig, bevor man von Verallgemeinerung sprechen kann. Die Mehrperspektiven-
+Video_7–15 waren zunächst zurückgehalten (vorher: 3 / 9) und sind inzwischen **Abstimmungsdaten**; das ungesehene
+Testset ist jetzt T1–T19 (nächster Abschnitt). Die Mehrperspektiven-
 Clips mit Controller (Schrägsicht ↔ Draufsicht) scheiterten nicht an der Kamerasperre, sondern daran, dass nach dem
 Schnitt das Farbprofil aus der Schrägsicht mit der Draufsicht verglichen wurde – der Ablageort wurde dadurch
 ausgeschlossen. Seit Einstellungen, die mit dem Objekt in der Hand beginnen, Ablageorte nicht mehr nach Farbe sperren,
 gelingen Video_9/10/11. Offen: Video_12 (zweimal bewegtes Spielzeugauto, Ablegen nicht erkannt), Video_14 (vier
 Einstellungen, falscher Startort), Video_15.
+
+### Ungesehenes Testset T1–T19
+
+```powershell
+.venv\Scripts\python scripts\evaluate_videos.py --annotations Test_Videos\Test_Annotations.xml --out data\from_video_test
+.venv\Scripts\python scripts\run_multistep.py --tasks-dir data\from_video_test `
+    --policies data\experiments\20261125_195751\policies --no-standard
+```
+
+19 neue Clips (`Test_Videos/`): Einzelschritt mit neuen Objekten (Kopfhörer, Tasse, Stift, Messer, weiße Box, Schere,
+Locher, Würfel auf Verpackung), neuen Tischen und Neigungen (≈ 24–62°), dazu Mehrschritt-Clips mit neuen Objekten
+und Kombinationen (Tasse zweimal versetzen, drei Objekte ablegen, „neben X“ mit liegen bleibendem Bezug, stapeln und
+dann ein drittes Objekt daneben). **Nichts wurde an diesen Clips eingestellt** – die Ergebnisse liegen getrennt in
+`data/from_video_test/` (die Phase-3-Datenmaschine liest nur `data/from_video/`), Bericht
+`data/eval/from_video_test_report_20261125_202358.md` (mit Bezugsobjekten in der Szene; erster Lauf ohne:
+`…_184959.md`). Schnitt-Clips enthält das Testset nicht; alle bisherigen
+Schnitt-Clips (Video_6_hard, 8–11, 14, 15) sind Abstimmungsdaten – ein ungesehener Schnitt-Test fehlt noch.
+
+| | Einzelschritt (12 Clips) | Mehrschritt (7 Clips, 16 Schritte) | zum Vergleich: Abstimmungsclips |
+|---|---|---|---|
+| Aufnahme: Median / innerhalb ±0,5 s | 0,41 s / 67 % (12 von 12 erkannt) | 0,83 s / 46 % (13 von 16) | 0,24 s / 88 % (Video_1–6) |
+| Ablage: Median / innerhalb ±0,5 s | 0,92 s / 25 % (**8 von 12** erkannt) | 0,55 s / 42 % (12 von 16) | 0,13 s / 100 % |
+| Schrittanzahl richtig | 9 / 12 (T7 zählt, ist aber ein falscher Schritt) | 3 / 7 | |
+| Zielrelation richtig | 12 von 25 Schritten | | |
+| Videobahn gelingt in ihrer Szene | 7 / 12 (ohne Bezugsobjekte 8 / 12, s. T1 unten) | 5 / 7 (Szene aus den *erkannten* Schritten) | 8 / 8 |
+
+**Was auf neuen Videos nicht verallgemeinert** (je Clip diagnostiziert, nicht korrigiert):
+- **Ablegen**: in T9, T12, T13 nie erkannt (Objekt bleibt bis zum Ende „in der Hand“), in T5/T8 3 s zu spät – die
+  Ablage-Erkennung ist die schwächste Stelle; auf den Abstimmungsclips lag sie bei 0,13 s.
+- **Mehrere Objekte**: Objekte fehlen ganz (T15 Tasse, T17 Locher und erster Schritt, T19 Smartwatch), zwei Schritte
+  werden dann zu einem zusammengezogen; T14 verwechselt die Verpackung mit dem Würfel (Benennung über die
+  YOLOE-Klassen); T16 hält „neben Locher“ für „auf“ (in Schrägsicht sieht *dahinter* wie *darauf* aus).
+- **Relation „neben“**: Die Kontext-Erkennung findet auf den neuen Tischen Schein-Bezugsobjekte („coaster“, „book“,
+  „can“) – mehrfach „neben“ statt „frei“ (T3, T4, T11, T14; T6 „neben Maus“, annotiert „frei“). Echte „neben X“
+  mit richtigem Bezug: T1 (Tasse) und T19 (Maus – der Schritt stimmt, zählt aber nicht, weil die Uhr davor fehlt und
+  er dem ersten annotierten Schritt zugeordnet wird); falscher Bezug in T8 („coaster“ statt Kopfhörer) und T18
+  („cube“ statt Maus); in T2 („neben Rubik's Cube“) nicht erkannt.
+
+**Bezugsobjekte in der Szene** (Lage aus dem Video, siehe Phase 2; nach dem ersten Testlauf eingebaut): als ruhender
+Würfel aufgestellt in T1 (Tasse), T6 und T19 (Maus) und als Schein-Bezug in T4/T11 („can“), T8 („coaster“), T14
+(„book“), T18 („cube“); verworfen, weil der Stellvertreter auf einem anderen Objekt läge: T14 („coaster“), T15 und
+T17 (Maus; in beiden ist schon das bewegte Objekt falsch). Die Videobahnen gelingen weiter – bis auf **T1, jetzt
+gescheitert**: Nach dem Ablegen 6,5 cm neben der Tasse fährt der Greifer offen und tief seitlich weg, ein Finger
+(±4 cm neben dem TCP) schiebt den Tassen-Würfel 5 cm weg. Der Freiraum um Bezugsobjekte (`clear_obstacles`) rechnet
+nur mit dem TCP, nicht mit den geöffneten Fingern, und Einzelobjekt-Bahnen heben nach dem Ablegen nicht senkrecht ab
+(Mehrschritt-Bahnen schon). Auf einem Testclip gefunden, daher **nicht behoben**. Ein anderer Fehler wurde beim Prüfen
+der Testausgaben gefunden und behoben, weil er nicht von Daten abhängt: Die Zielscheibe des Schritts selbst zählte
+als Hindernis, dadurch wurde jeder Bezug unter 7 cm Abstand verworfen (Regressionstest
+`test_reference_object_closer_than_near_min_is_placed_beside_release`).
+
+**Handeln (H4) auf den Testclips** (`data/experiments/20261125_203154/multistep.md`, Fähigkeit v2 aus Meilenstein
+3.2 ohne neues Training, 3 Seeds × 100 Szenen; Schein-Bezüge werden hier wie echte als ruhende Würfel aufgestellt;
+erster Lauf mit v1 ohne Bezugsobjekte: `…/20261125_185018/multistep.md`):
+
+| Aufgabe, wie *erkannt* | entspricht der Annotation? | Fähigkeit v2 | (v1) | Experte je Schritt | Videobahn |
+|---|---|---|---|---|---|
+| T3: Tasse neben „can“, dann frei | fast (Schein-Bezug im 1. Schritt) | **95 %** (91–98) | (97 %) | 100 % | 0 % |
+| T16: frei, dann „auf“ ruhendem Objekt | nein („neben“) | 86 % (83–89) | (78 %) | 100 % | 0 % |
+| T17: frei, dann Tasse neben Maus | nein (Stapeln fehlt) | 55 % (48–61) | (72 %, zwei frei) | 100 % | 0 % |
+| T14: 3 Schritte, 2 Objekte, je „neben“ Schein-Bezug | nein (3 Objekte, alle frei) | 36 % (27–45) | (70 %, alle frei) | 95 % | 0 % |
+
+Getrennt vom Verstehen: die Fähigkeit auf den **annotierten** Schrittfolgen (Verstehen als korrekt angenommen;
+Zieltexte von Hand zugeordnet, „neben X“ = eigenes Ziel 8 cm neben dem Würfel von X, nie bewegte Bezüge wie die Maus
+als ruhende Würfel). Fähigkeit v2 (mit „neben“-Episoden, `data/experiments/20261125_195751/annotiert_test.json`);
+in Klammern v1 ohne „neben“, bei dem „neben X“ noch eine freie Zielscheibe war (`…/20261125_185018/annotiert.json`):
+
+| Annotierte Aufgabe | neu? | Fähigkeit v2 | (v1) | Experte je Schritt |
+|---|---|---|---|---|
+| T3: Tasse zweimal frei | | 98 % (97–99) | (97 %) | 100 % |
+| T13: Würfel auf ruhende Verpackung | | 95 % (94–96) | (93 %) | 100 % |
+| T1/T2/T8: Objekt neben ruhendem Bezug | | 81 % (73–87) | – | 100 % |
+| T18: Verpackung neben Maus, Würfel darauf | | 75 % (69–81) | (71 %, nur Stapel) | 100 % |
+| T15: Tasse neben Kopfhörer, Kopfhörer danach frei | | 73 % (66–80) | (72 %) | 100 % |
+| T14: **drei** Objekte ablegen | **neu** | 66 % (62–71), 2,7 von 3 Schritten | (53 %) | 100 % |
+| T19: Uhr frei, Figur neben Maus | | 65 % (58–73) | (72 %) | 100 % |
+| T17: stapeln, **dann Tasse neben die Maus** | **neu** | 52 % (50–56), 2,7 von 3 Schritten | (48 %) | 99 % |
+| T16: Locher frei, **Tasse neben den Locher** | | 47 % (37–53) | (72 %) | 100 % |
+
+Neue Kombinationen laufen ohne neuen Code und ohne neues Training, mit der gleichen Schwäche wie beim Turm: Je mehr
+Schritte, desto öfter wird ein schon abgelegtes Objekt angestoßen. „Neben X“ ist jetzt ein echtes Ziel und damit
+strenger als die freie Zielscheibe von v1 – am schwersten ist das Ablegen dicht neben einem *gerade bewegten* Objekt
+(T16 47 %, Standardaufgabe „stapeln, dann daneben“ 21 %), neben einem ruhenden Bezug gelingt es zu 65–81 %. **Fazit des Testsets:** Das Handeln
+verallgemeinert, das *Verstehen* auf neuen Videos (Ablegen, mehrere Objekte, „neben“) ist der Engpass – bei
+3 von 4 erkannten Mehrschritt-Aufgaben passte die verstandene Aufgabe nicht zur Annotation.
 
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
@@ -328,16 +444,26 @@ seitlich weg), Sicherheitsabstand zu allen ruhenden Objekten, nach dem letzten A
 **Handeln – Hypothese H4** (`vidlearn/learn/sequencer.py`, `skills.py`): Die Policy ist eine *Fähigkeit* „bringe
 Objekt X zu Ziel G“, gelernt nur aus **Einzelschritt**-Episoden; die Schrittfolge kommt aus der TaskSpec des Videos,
 ein Sequenzer schaltet weiter, sobald das Schritt-Prädikat erfüllt und losgelassen ist (dazwischen ein festes,
-aufgabenunabhängiges senkrechtes Abheben). Die Fähigkeitsdaten stammen aus den 12 Einzelschritt-Videos
+aufgabenunabhängiges senkrechtes Abheben). Die Fähigkeitsdaten stammen aus den Einzelschritt-Videos
 (objektbezogen umgerechnet) in Szenen, wie Schrittfolgen sie erzeugen: 2–3 Würfel, vorgestapelte Türme (Ablegen auf
-Ebene 2), zufällige Startpose. Behalten werden nur Episoden, die gelingen *und* keinen anderen Würfel verschieben.
-Ergebnis (`data/experiments/20261123_214722/multistep.md`, 3 Trainings-Seeds, je 100 ungesehene Szenen):
+Ebene 2), Zielscheibe 6,5–12 cm **neben** einem anderen Würfel („neben X“), zufällige Startpose. Behalten werden nur
+Episoden, die gelingen *und* keinen anderen Würfel verschieben (Datensatz-Version 2, `phase3_skill2_<n>`).
+Ergebnis (`data/experiments/20261125_195751/multistep.md`, 1776 Episoden aus 15 Einzelschritt-Videos, 3
+Trainings-Seeds, je 100 ungesehene Szenen):
 
 | Aufgabe (Herkunft) | Fähigkeit aus Videos + Sequenzer | Experte je Schritt + Sequenzer | Videobahn abspielen |
 |---|---|---|---|
-| 2er-Stapel (Video_16, Video_20) | **71 %** (67–76) | 100 % | 0 % |
-| 3er-Turm (Video_18, Video_19) | **47 %** (42–52), im Mittel 2,7 von 3 Schritten | 99 % | 0 % |
-| zwei Objekte ablegen | **72 %** (68–76) | 100 % | – |
+| 2er-Stapel (Video_16) | **77 %** (73–83) | 100 % | 0 % |
+| 3er-Turm (Video_18, Video_19) | **56 %** (46–65), im Mittel 2,8 von 3 Schritten | 99 % | 0 % |
+| zwei Objekte ablegen | **73 %** (69–76) | 100 % | – |
+| neben X ablegen | **81 %** (73–87) | 100 % | – |
+| Video_17 (Röhrchen neben Bezug, Würfel darauf) | **81 %** (79–82) | 100 % | 0 % |
+| stapeln, dann drittes Objekt neben den Stapel | **21 %** (18–23), 2,6 von 3 Schritten | 96 % | – |
+
+Vorher (Datensatz-Version 1 ohne „neben“-Episoden, `data/experiments/20261123_214722/`): 2er-Stapel 71 %, Turm 47 %,
+zwei ablegen 72 %. „Stapeln, dann daneben“ bleibt schwach: Der dritte Würfel muss dicht an einem Turm abgelegt
+werden, die Fähigkeit stößt ihn dabei meist um (von 709 „neben“-Versuchen der Datenmaschine verschoben 278 einen
+anderen Würfel und wurden verworfen).
 
 - **H4 bestätigt (mit Abstand zur Obergrenze):** Aus den Videos entstehen neue Mehrschritt-Aufgaben – ohne
   Aufgabencode, ohne Mehrschritt-Demos und ohne neues Training; die Videobahn selbst passt nur zur Szene des Videos.
@@ -351,7 +477,9 @@ Ergebnis (`data/experiments/20261123_214722/multistep.md`, 3 Trainings-Seeds, je
 
 **Grenzen (3.2):** Objekte brauchen einen eigenen Prompt; die Benennung zweier ähnlicher Würfel („bunt“ vs. „blau“)
 über die YOLOE-Klassen ist unzuverlässig (die Identität kommt aus Ort + Farbprofil, nicht aus dem Namen);
-Video_14/15/12 offen; Stellvertreter immer gleich große Würfel. Nächste Meilensteine: 3.3 bildbasierte Policy, 3.4 RL –
+Video_14/15/12 offen; Stellvertreter immer gleich große Würfel (eine flache Verpackung, auf die gestapelt wird, ist
+kein Würfel – die Stapelerkennung erwartet ähnlich große Objekte); Schein-Bezugsobjekte der Kontext-Erkennung
+(„book“, „can“, „coaster“) werden ebenfalls als ruhende Würfel aufgestellt. Nächste Meilensteine: 3.3 bildbasierte Policy, 3.4 RL –
 Basislinie von Null vs. Feintuning mit Video-Vorwissen, 3.5 Latent-Action-Modell (Ausblick).
 
 ## Schnittstelle für das Video-Modell: Trajektorienformat

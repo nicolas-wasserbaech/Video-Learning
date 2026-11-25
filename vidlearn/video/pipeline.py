@@ -12,6 +12,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import RolloutResult, run_trajectory
 from vidlearn.task.spec import TaskSpec, spec_from_result
@@ -42,6 +44,7 @@ MAX_ROLL_DEG = 45.0
 
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
 OBJECT_CACHE_VERSION = 13
+REF_CLEARANCE = 0.07  # Bezugsobjekt (Würfel) nur aufstellen, wenn es so weit von anderen Würfeln/Zielscheiben entfernt ist
 
 
 @dataclass
@@ -336,12 +339,100 @@ def process_track(
     steps_info = obj.meta.get("steps") if obj is not None and obj.obj_state is not None else None
     res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera, shots=ranges, cameras=cameras,
                    groups=groups, skip=skip, steps_info=steps_info)  # fmt: skip
-    env = TabletopEnv(task=res.trajectory.meta.get("task_desc") or cfg.task, render_mode=None, max_steps=None)
-    env.reset(seed=0, options=res.trajectory.meta.get("scene"))
-    frames: list | None = [] if record_camera else None
-    sim = run_trajectory(env, res.trajectory, hold_s=1.0, record=frames, record_camera=record_camera or "front")
-    env.close()
+    sim, frames = simulate(res.trajectory, cfg.task, record_camera)
     return PipelineResult(track, obj, ranges, cameras, cfg, groups, skip, res, sim, frames)
+
+
+def simulate(traj, task: str = "pick_place", record_camera: str | None = None):
+    """Bahn in der nachgestellten Szene abspielen (meta["scene"], ggf. Mehrschritt-Aufgabe meta["task_desc"])."""
+    env = TabletopEnv(task=traj.meta.get("task_desc") or task, render_mode=None, max_steps=None)
+    env.reset(seed=0, options=traj.meta.get("scene"))
+    frames: list | None = [] if record_camera else None
+    sim = run_trajectory(env, traj, hold_s=1.0, record=frames, record_camera=record_camera or "front")
+    env.close()
+    return sim, frames
+
+
+def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
+    """Bezugsobjekte der TaskSpec ("neben X", nie bewegt – z. B. die Maus) an ihrer Lage aus dem Video als ruhende
+    Würfel in die nachgestellte Szene stellen; der Schritt wird zu "near" (Ziel relativ zu X). Ändert meta["scene"]
+    und meta["task_desc"] der Bahn. Liegt X näher bzw. ferner als tasks.NEAR_MIN/NEAR_MAX am Ablagepunkt, wird X
+    entlang der Verbindungslinie verschoben (Ablagepunkt bleibt, Würfel überlappen nicht). Gibt Hinweise zurück."""
+    from vidlearn.sim.tasks import NEAR_MAX, NEAR_MIN, SPEC_COLORS, spec_task_desc
+
+    traj = result.retarget.trajectory
+    acts = traj.actions
+    placed = [st for st in spec.steps if st.t_release is not None and st.traj_idx and st.traj_idx[1] is not None]
+    wanted = [st for st in placed if st.goal_type == "next_to" and st.goal.get("ref_xy") is not None
+              and spec.objects[st.goal["ref"]].role == "reference"]  # fmt: skip
+    if not wanted:
+        return []
+    meta, scene = traj.meta, dict(traj.meta.get("scene") or {})
+    if meta.get("task_desc"):  # Mehrschritt: Schritte der Beschreibung = Schritte mit Ablegen, in Reihenfolge
+        desc = meta["task_desc"]
+        steps = [dict(x) for x in desc["steps"]]
+        cubes = [list(v) for v in scene["cubes"].values()]
+        zones = [list(z) for z in scene.get("zones", [])]
+        if len(steps) != len(placed):
+            return ["Bezugsobjekte nicht eingesetzt (Schritte passen nicht zur Szene)."]
+    elif scene.get("goal") is not None and len(placed) >= 1:  # ein Objekt: Pick-and-Place-Szene umwandeln
+        cubes = [list(scene["cubes"]["red"])]
+        zones = [list(scene["goal"][:2])]
+        steps = [{"obj": 0, "goal": "zone", "ref": 0}]
+        placed = placed[-1:]  # (Pick-and-Place-Szene: Ziel = letzter Ablegepunkt)
+        wanted = [st for st in wanted if st is placed[0]]
+        if not wanted:
+            return []
+    else:
+        return []
+    notes, cube_of_ref = [], {}
+    for k, st in enumerate(placed):
+        if st not in wanted:
+            continue
+        ref = st.goal["ref"]
+        release = acts[st.traj_idx[1], :2]
+        off = release - np.asarray(st.goal["ref_xy"], float)
+        d = float(np.linalg.norm(off))
+        off = off / max(d, 1e-6) * float(np.clip(d, NEAR_MIN, NEAR_MAX))
+        if abs(d - float(np.linalg.norm(off))) > 0.01:
+            notes.append(f"'{spec.objects[ref].name}': Abstand {d * 100:.0f} cm auf {np.linalg.norm(off) * 100:.0f} cm "
+                         "gesetzt (Würfel-Stellvertreter).")  # fmt: skip
+        if ref not in cube_of_ref:
+            if len(cubes) >= len(SPEC_COLORS):
+                notes.append("Zu viele Objekte für die Szene – Bezugsobjekt ausgelassen.")
+                continue
+            xy = release - off
+            # nur mit *anderen* Objekten vergleichen: Zielscheiben von Schritten, die selbst zu "neben X" werden,
+            # liegen per Definition neben X
+            other_zones = [zones[st2["ref"]] for j, st2 in enumerate(steps)
+                           if st2["goal"] == "zone" and placed[j] not in wanted]  # fmt: skip
+            clash = [c for c in cubes if np.linalg.norm(np.asarray(c[:2]) - xy) < REF_CLEARANCE]
+            clash += [z for z in other_zones if np.linalg.norm(np.asarray(z[:2]) - xy) < REF_CLEARANCE]
+            if clash:  # Stellvertreter würden sich überlappen (oft ein Schein-Bezug): Schritt bleibt freie Ablage
+                notes.append(f"Bezugsobjekt '{spec.objects[ref].name}' läge auf einem anderen Objekt – nicht aufgestellt, "
+                             "Ablage frei.")  # fmt: skip
+                continue
+            cube_of_ref[ref] = len(cubes)
+            cubes.append([float(xy[0]), float(xy[1]), 0.0])
+            notes.append(f"Bezugsobjekt '{spec.objects[ref].name}' als ruhender Würfel bei "
+                         f"({xy[0]:.2f}, {xy[1]:.2f}) m.")  # fmt: skip
+        steps[k] = {"obj": steps[k]["obj"], "goal": "near", "ref": cube_of_ref[ref], "offset": [float(v) for v in off]}
+    # Zielscheiben neu nummerieren (nur noch für "zone"-Schritte)
+    new_zones = []
+    for st in steps:
+        if st["goal"] == "zone":
+            new_zones.append(zones[st["ref"]])
+            st["ref"] = len(new_zones) - 1
+    meta["task_desc"] = spec_task_desc(len(cubes), steps)
+    meta["task"] = "spec"
+    from vidlearn.video.retarget import clear_obstacles
+
+    obstacles = [cubes[i][:2] for i in cube_of_ref.values()]
+    traj.actions, lift = clear_obstacles(traj.actions, obstacles, traj.dt)
+    if lift > 0.005:
+        notes.append(f"Bahn über Bezugsobjekten angehoben (max. {lift * 100:.0f} cm).")
+    meta["scene"] = {"cubes": {SPEC_COLORS[i]: c for i, c in enumerate(cubes)}, "zones": new_zones}
+    return notes
 
 
 def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str | None = None) -> PipelineResult:
@@ -364,8 +455,17 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
         pitch = opts.pitch if opts.pitch is not None else (cam.pitch_deg if cam else 30.0)
         record_camera = "overhead" if pitch >= 60 else "front"
     result = process_track(track, obj, opts, ranges, cameras, record_camera, groups)
-    result.retarget.trajectory.save(out)  # Roboterbahn (Quelle für die Datenmaschine in Phase 3)
     result.spec = make_spec(result, video, out, opts)
+    notes = add_reference_objects(result, result.spec)  # Bezugsobjekte ("neben X") an ihrer Lage aus dem Video
+    if notes:
+        for n in notes:
+            print("  " + n)
+        result.sim, result.frames = simulate(result.retarget.trajectory, result.cfg.task, record_camera)
+        result.spec.meta["sim_success"] = bool(result.sim.success)
+        result.spec.meta.setdefault("notes", []).extend(notes)
+        result.spec.save(out.with_name(f"{out.stem}_task.json"))
+        print(f"Szene mit Bezugsobjekten: Simulation {'Erfolg' if result.sim.success else 'gescheitert'}")
+    result.retarget.trajectory.save(out)  # Roboterbahn (Quelle für die Datenmaschine in Phase 3)
     return result
 
 

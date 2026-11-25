@@ -32,8 +32,9 @@ LIFT_CLEAR = 0.08  # Policy: beim Schrittwechsel so weit über die Ablagepositio
 # ---------------------------------------------------------------------------------------------- Grounding
 def ground_steps(spec) -> tuple[dict, list[str]]:
     """TaskSpec → Beschreibung einer Mehrschritt-Aufgabe (tasks.spec_task_desc). Jedes bewegte Objekt wird ein Würfel
-    (in der Reihenfolge seines ersten Greifens); Bezugsobjekte, auf die etwas gestellt wird, werden zusätzliche
-    Würfel; Ablage 'frei'/'neben' → eigene Zielscheibe, 'auf' → Oberseite des Bezugswürfels."""
+    (in der Reihenfolge seines ersten Greifens); Bezugsobjekte, auf oder neben die etwas gestellt wird, werden
+    zusätzliche (ruhende) Würfel; Ablage 'frei' → eigene Zielscheibe, 'auf' → Oberseite des Bezugswürfels, 'neben' →
+    Stelle neben dem Bezugswürfel mit dem Versatz aus dem Video (goal["offset_xy"], sonst ein Standardabstand)."""
     if not spec.steps:
         raise ValueError("TaskSpec ohne Schritte – im Video wurde kein Greifen + Ablegen erkannt.")
     notes: list[str] = []
@@ -48,14 +49,18 @@ def ground_steps(spec) -> tuple[dict, list[str]]:
         if st.t_release is None:
             continue
         ref = st.goal.get("ref")
-        if st.goal_type == "on" and ref is not None:
-            if ref not in cube_of:  # Unterlage wird nie bewegt: eigener (ruhender) Würfel
+        if st.goal_type in ("on", "next_to") and ref is not None:
+            if ref not in cube_of:  # Bezugsobjekt wird nie bewegt: eigener (ruhender) Würfel
                 cube_of[ref] = len(cube_of)
-                notes.append(f"Unterlage '{spec.objects[ref].name}' als ruhender Würfel.")
-            steps.append({"obj": cube_of[st.obj], "goal": "on", "ref": cube_of[ref]})
+                notes.append(f"Bezugsobjekt '{spec.objects[ref].name}' als ruhender Würfel.")
+            if st.goal_type == "on":
+                steps.append({"obj": cube_of[st.obj], "goal": "on", "ref": cube_of[ref]})
+            else:
+                off = st.goal.get("offset_xy")
+                if off is None:
+                    notes.append(f"'neben {spec.objects[ref].name}' ohne gemessenen Versatz – Standardabstand.")
+                steps.append({"obj": cube_of[st.obj], "goal": "near", "ref": cube_of[ref], "offset": off})
         else:
-            if st.goal_type == "next_to":
-                notes.append(f"'neben {spec.objects[ref].name}' als freie Ablage (Zielscheibe) übertragen.")
             steps.append({"obj": cube_of[st.obj], "goal": "zone"})
     if not steps:
         raise ValueError("Kein Schritt mit Ablegen.")
@@ -66,7 +71,7 @@ class StepGoal:
     """Objekt und Ziel eines Schritts in der Schnittstelle von Grounding (für features.state_features)."""
 
     def __init__(self, step: dict, zones: np.ndarray):
-        self.step, self.zones = step, np.asarray(zones, float)
+        self.step, self.zones = step, np.asarray(zones, float)  # step: {obj, goal, ref[, offset]}
 
     def target_index(self, cubes) -> int:
         return int(self.step["obj"])
@@ -77,7 +82,11 @@ class StepGoal:
             z = self.zones[self.step["ref"]]
             return np.broadcast_to(np.array([z[0], z[1], CUBE_HALF]), poses[..., 0, :3].shape).copy()
         g = poses[..., self.step["ref"], :3].copy()
-        g[..., 2] += 2 * CUBE_HALF
+        if self.step["goal"] == "near":
+            g[..., :2] += np.asarray(self.step["offset"], float)
+            g[..., 2] = CUBE_HALF
+        else:
+            g[..., 2] += 2 * CUBE_HALF
         return g
 
 
@@ -85,8 +94,8 @@ def step_done_obs(obs: dict, step: dict, zones: np.ndarray) -> bool:
     """Schritt-Prädikat aus der Beobachtung (wie SpecTask.step_done)."""
     poses = np.asarray(obs["object_poses"], float)
     p = poses[step["obj"], :3]
-    if step["goal"] == "zone":
-        z = np.asarray(zones, float)[step["ref"]]
+    if step["goal"] in ("zone", "near"):
+        z = StepGoal(step, zones).goal_from_obs(obs, None)
         return bool(np.linalg.norm(p[:2] - z[:2]) < ZONE_TOL and p[2] < CUBE_HALF + Z_TOL)
     r = poses[step["ref"], :3]
     return bool(np.linalg.norm(p[:2] - r[:2]) < ON_TOL and abs(p[2] - r[2] - 2 * CUBE_HALF) < Z_TOL)
@@ -109,7 +118,8 @@ class SequenceAgent:
             self.generator = torch.Generator()
 
     def reset(self, env, obs) -> None:
-        self.steps = [{"obj": o, "goal": g, "ref": r} for o, g, r in env.task.steps]
+        self.steps = [{"obj": o, "goal": g, "ref": r, "offset": env.task.near.get(k, (None,))[0]}
+                      for k, (o, g, r) in enumerate(env.task.steps)]  # fmt: skip
         self.zones = env.task.zones.copy()
         self.cubes = env.task.scene.cubes
         self.env = env

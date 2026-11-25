@@ -40,6 +40,7 @@ class SpecObject:
     size_m: float | None = None  # grob geschätzt über die Handgröße
     color_rgb: list | None = None  # mittlere Farbe (0–255), z. B. für Stellvertreter in der Simulation
     box: list | None = None  # Bildbox beim Ablegen [px] (Nachvollziehbarkeit)
+    xy: list | None = None  # Lage auf dem Tisch im Roboterframe [m] (aus der Bildbox projiziert; bewegte: Startlage)
 
 
 @dataclass
@@ -47,6 +48,8 @@ class SpecStep:
     obj: int  # Index in TaskSpec.objects
     t_grasp: float | None
     t_release: float | None
+    # goal: type free | next_to | on; ref = Index des Bezugsobjekts; ref_xy = dessen Lage, offset_xy = Ablagepunkt
+    # minus Bezugsobjekt (Roboterframe [m]) – damit lässt sich "neben X" in einer neuen Szene relativ zu X setzen
     goal: dict = field(default_factory=lambda: {"type": "free", "ref": None, "offset_xy": None})
     traj_idx: list | None = None  # [Greifen, Loslassen] als Schrittindex in der Roboterbahn (Loslassen ggf. None)
     displacement_xy: list | None = None  # Ablage- minus Greifpunkt im Roboterframe [m]
@@ -217,42 +220,17 @@ def _sizes(track, obj_px: float) -> float | None:
     return float(obj_px / np.median(px) * np.median(m))
 
 
-def _table_offset(res, t_rel: float, obj_box, ref_box) -> list | None:
-    """Versatz Bezugsobjekt − Objekt in der Tischebene im Roboterframe [m]. Die Ebene geht durch den Greifpunkt der
-    Hand beim Ablegen (metrische Tiefe aus der Handgröße, wie die Roboterbahn), Orientierung aus der Kamerageometrie."""
-    from vidlearn.video.geometry import Intrinsics, cam_to_table_rotation, lift_track
+def _project(res, t: float, box) -> list | None:
+    """Mitte einer Bildbox zum Zeitpunkt t → Lage auf dem Tisch im Roboterframe (wie die Roboterbahn, siehe
+    retarget.image_to_robot)."""
+    from vidlearn.video.retarget import image_to_robot
 
-    track, cfg = res.track, res.cfg
-    i = min(int(np.searchsorted(track.t, t_rel)), len(track) - 1)
-    si = 0
-    if res.ranges:
-        si = next((k for k, (a, b) in enumerate(res.ranges) if a <= i < b), 0)
-    cam = res.cameras[si] if res.cameras else None
-    if cam is not None:
-        K = cam.K
-        R = cam.rotation @ (np.diag([-1.0, 1.0, 1.0]) if cfg.mirror else np.eye(3))
-    else:
-        K = Intrinsics.from_fov(track.width, track.height, cfg.fov_deg)
-        R = cam_to_table_rotation(cfg.pitch_deg, cfg.mirror)
-    a, b = res.ranges[si] if res.ranges else (0, len(track))
-    valid = np.flatnonzero(track.valid[a:b]) + a
-    if len(valid) == 0:
+    frame = getattr(res.retarget, "frame", None)
+    if frame is None or box is None:
         return None
-    j = int(valid[np.argmin(np.abs(valid - i))])
-    lifted = lift_track(track, K)
-    xh = lifted.grasp_cam[j]
-    if not np.all(np.isfinite(xh)):
-        return None
-    n = R.T @ np.array([0.0, 0.0, 1.0])  # Tisch-"oben" im Kameraframe
-
-    def hit(box):
-        u, v = box[0] + box[2] / 2, box[1] + box[3] / 2
-        d = np.array([(u - K.cx) / K.fx, (v - K.cy) / K.fy, 1.0])
-        return d * float(n @ xh) / float(n @ d)
-
-    scale = float(res.retarget.trajectory.meta.get("retarget", {}).get("scale_used", 1.0))
-    off = (R @ (hit(ref_box) - hit(obj_box)))[:2] * scale
-    return [round(float(v), 3) for v in off]
+    i = min(int(np.searchsorted(res.track.t, t)), len(res.track) - 1)
+    xy = image_to_robot(frame, i, (box[0] + box[2] / 2, box[1] + box[3] / 2))
+    return None if xy is None else [round(float(v), 3) for v in xy]
 
 
 def _mean_color(video, t: float, box) -> list | None:
@@ -298,6 +276,7 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                 continue
             t_g0 = float(st[first])
             b0 = tri.boxes[min(int(np.searchsorted(tri.t, t_g0)), len(tri) - 1)]
+            objects[i].xy = _project(res, t_g0, b0)
             objects[i].size_m = (round(s, 3) if (s := _sizes(res.track, float(np.sqrt(b0[2] * b0[3])))) else None)
             if video is not None:
                 try:
@@ -352,12 +331,16 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                         objects.append(SpecObject(name=ref["label"], role="reference", box=[round(v, 1) for v in ref["box"]]))
                         ref_idx = len(objects) - 1
                 if ref is not None:
-                    goal = {"type": ref["relation"], "ref": ref_idx, "offset_xy": None,
+                    goal = {"type": ref["relation"], "ref": ref_idx, "offset_xy": None, "ref_xy": None,
                             "gap_sizes": round(ref["gap"], 2)}  # fmt: skip
-                    try:
-                        goal["offset_xy"] = _table_offset(res, tr, box, ref["box"])
-                    except Exception as ex:  # Versatz ist nur Zusatzinformation
-                        notes.append(f"Versatz zum Bezugsobjekt nicht bestimmbar: {ex}")
+                    ref_xy = _project(res, times[0], ref["box"])
+                    if ref_xy is not None and e < len(acts):
+                        goal["ref_xy"] = ref_xy
+                        goal["offset_xy"] = [round(float(v), 3) for v in acts[e, :2] - np.asarray(ref_xy)]
+                        if objects[ref_idx].xy is None:
+                            objects[ref_idx].xy = ref_xy
+                    else:
+                        notes.append(f"Lage des Bezugsobjekts '{objects[ref_idx].name}' nicht bestimmbar.")
             else:
                 notes.append(f"Nach dem Ablegen bei {tr:.1f} s keine freie Sicht – Bezugsobjekt nicht gesucht.")
         steps.append(SpecStep(oi, tg, tr, goal, [int(s), int(e) if e < len(acts) else None], disp))
