@@ -33,16 +33,30 @@ VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 
 
 def object_prompt(label: str | None) -> str:
-    """Prompt aus dem Label der Annotation. Würfel-Labels nutzen den bewährten Würfel-Prompt (mehrere Umschreibungen;
-    ein einzelner Begriff wie "cube" wird von oben kaum erkannt)."""
-    terms = [t.strip() for t in (label or "").split(",") if t.strip()]
-    if not terms or any("cube" in t.lower() for t in terms):
-        return DEFAULT_PROMPT
-    return ",".join(terms)
+    """Prompt aus dem Label der Annotation (Objekte mit "/" getrennt, Umschreibungen mit ","). Das erste Würfel-Objekt
+    nutzt den bewährten Würfel-Prompt (mehrere Umschreibungen; ein einzelner Begriff wie "cube" wird von oben kaum
+    erkannt), weitere Würfel ihre eigene Beschreibung (z. B. "blue rubik's cube") – unterschieden werden die Objekte
+    ohnehin über ihr Farbprofil."""
+    groups = []
+    have_cube = False
+    for part in (label or "").split("/"):
+        terms = [" ".join(t.split()).replace("rubics", "rubik's") for t in part.split(",") if t.strip()]
+        if not terms:
+            continue
+        if any("cube" in t.lower() for t in terms):
+            terms = DEFAULT_PROMPT.split(",") if not have_cube else terms
+            have_cube = True
+        groups.append(",".join(terms))
+    return " / ".join(groups) if groups else DEFAULT_PROMPT
 
 
 def find_video(folder: Path, name: str) -> Path | None:
-    return next((folder / f"{name}{s}" for s in VIDEO_SUFFIXES if (folder / f"{name}{s}").exists()), None)
+    """Videodatei zum annotierten Namen; auch mit Namenszusatz ("Video_12_ToyCar" → Video_12_ToyCar_mehrstufig.mp4)."""
+    exact = next((folder / f"{name}{s}" for s in VIDEO_SUFFIXES if (folder / f"{name}{s}").exists()), None)
+    if exact is not None:
+        return exact
+    more = sorted(p for p in folder.glob(f"{name}_*") if p.suffix.lower() in VIDEO_SUFFIXES)
+    return more[0] if len(more) == 1 else None
 
 
 def main() -> int:
@@ -90,12 +104,17 @@ def main() -> int:
                                det[-1].goal_type if det else None, n_complete)]  # fmt: skip
             else:  # Schritt für Schritt
                 new = []
+                labels = [o.lower() for o in ann.objects]  # Reihenfolge = Objektgruppen im Prompt
+                groups = (result.spec.meta.get("object_groups") or []) if result.spec is not None else []
                 for k, st in enumerate(ann.steps):
                     d = det[k] if k < len(det) else None
                     a = Annotation(f"{name} #{k + 1}", st.grasp, st.release, ann.prompt, st.goal, ann.steps)
+                    ok = None
+                    if len(labels) > 1 and d is not None and d.obj < len(groups) and st.label:
+                        ok = groups[d.obj] == labels.index(st.label.strip().lower())
                     new.append(EvalRow(a.name, a, d.t_grasp if d else None, d.t_release if d else None, result.sim.success,
                                        trk, note if k == 0 else "", d.goal_type if d else None,
-                                       n_complete if k == 0 else None))  # fmt: skip
+                                       n_complete if k == 0 else None, ok))  # fmt: skip
         except Exception as e:  # ein fehlerhaftes Video soll die Auswertung nicht abbrechen
             new = [EvalRow(name, ann, None, None, False, None, f"Fehler: {e}")]
         rows += new

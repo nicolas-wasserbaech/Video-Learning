@@ -198,4 +198,134 @@ class StackTask(Task):
         return -m["dist_tcp_cube"] - 2.0 * m["dist_red_blue_xy"] + 5.0 * float(self.success(data))
 
 
+class SpecTask(Task):
+    """Mehrschritt-Aufgabe ohne eigenen Aufgabencode – beschrieben durch eine Schrittfolge (z. B. aus einer TaskSpec):
+    je Schritt ein Würfel und ein Ziel, entweder eine Zielscheibe auf dem Tisch ("zone") oder die Oberseite eines
+    anderen Würfels ("on"). Konkrete Aufgaben entstehen mit make_task_class({"name": "spec", "cubes": n, "steps": …}).
+
+    Schritt-Prädikat "zone": Würfelmitte < 4 cm von der Scheibe, Würfel auf dem Tisch; "on": < 2 cm waagrecht über dem
+    Bezugswürfel, Höhenunterschied ≈ Würfelkante. Der Fortschritt läuft der Reihe nach (Schritt k zählt erst, wenn
+    k − 1 erreicht war). Erfolg: alle Schritte erreicht, am Ende gilt für jeden Würfel das Prädikat seines letzten
+    Schritts, und kein Würfel berührt die Finger. `goal` = Ziel (Würfelmitte) des aktuellen Schritts.
+    """
+
+    name = "spec"
+    horizon = 300
+    scene = SceneConfig(cubes=("red", "blue"), zones=1)
+    steps: tuple = ((0, "zone", 0),)  # (Würfelindex, "zone" | "on", Zielscheiben- bzw. Bezugswürfelindex)
+    zone_tol = 0.04
+    on_tol = 0.02
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.zone_ids = [model.body(f"zone_{i}").mocapid[0] for i in range(self.scene.zones)]
+        self.zones = np.zeros((self.scene.zones, 3))
+        self.progress = 0  # Anzahl der der Reihe nach erreichten Schritte
+        last = {}
+        for k, (obj, _, _) in enumerate(self.steps):
+            last[obj] = k
+        self.final_steps = sorted(last.values())  # je Würfel sein letzter Schritt (muss am Ende gelten)
+
+    def reset(self, data, rng, options=None):
+        """options: {"cubes": {farbe: [x, y, yaw] oder [x, y, yaw, z]}, "zones": [[x, y], …]} – fehlende Angaben
+        zufällig; z (Würfelmitte) z. B. für vorgestapelte Würfel."""
+        options = options or {}
+        cubes, zones = options.get("cubes", {}), options.get("zones") or []
+        taken: list[np.ndarray] = [np.asarray(c[:2], float) for c in cubes.values()]
+        for i in range(self.scene.zones):
+            xy = np.asarray(zones[i][:2], float) if i < len(zones) else self._sample_xy(rng, taken, 0.12)
+            taken.append(xy)
+            self.zones[i] = [*xy, 0.0]
+            data.mocap_pos[self.zone_ids[i]] = self.zones[i]
+        for color in self.scene.cubes:
+            z = CUBE_HALF
+            if color in cubes:
+                x, y, yaw, *rest = cubes[color]
+                z = float(rest[0]) if rest else CUBE_HALF
+            else:
+                x, y = self._sample_xy(rng, taken, 0.12)
+                yaw = rng.uniform(-np.pi / 4, np.pi / 4)
+                taken.append(np.array([x, y]))
+            self.set_cube(data, color, x, y, yaw, z)
+        self.progress = 0
+        self.goal = self.step_target(data, 0)
+
+    def cube_xyz(self, data, i: int) -> np.ndarray:
+        adr = self.cube_qadr[self.scene.cubes[i]]
+        return data.qpos[adr : adr + 3].copy()
+
+    def step_target(self, data, k: int) -> np.ndarray:
+        """Zielposition der Würfelmitte in Schritt k."""
+        _, kind, ref = self.steps[k]
+        if kind == "zone":
+            return np.array([*self.zones[ref][:2], CUBE_HALF])
+        return self.cube_xyz(data, ref) + np.array([0.0, 0.0, 2 * CUBE_HALF])
+
+    def step_done(self, data, k: int) -> bool:
+        obj, kind, ref = self.steps[k]
+        p = self.cube_xyz(data, obj)
+        if kind == "zone":
+            return bool(np.linalg.norm(p[:2] - self.zones[ref][:2]) < self.zone_tol and p[2] < CUBE_HALF + 0.01)
+        r = self.cube_xyz(data, ref)
+        return bool(np.linalg.norm(p[:2] - r[:2]) < self.on_tol and abs(p[2] - r[2] - 2 * CUBE_HALF) < 0.01)
+
+    def update_progress(self, data) -> int:
+        while self.progress < len(self.steps) and self.step_done(data, self.progress):
+            self.progress += 1
+        return self.progress
+
+    def current_step(self, data) -> int:
+        """Aktueller Schritt (der erste der Reihe nach noch nicht erreichte; nach dem letzten: der letzte)."""
+        return min(self.update_progress(data), len(self.steps) - 1)
+
+    def metrics(self, data):
+        k = self.current_step(data)
+        self.goal = self.step_target(data, k)
+        obj = self.scene.cubes[self.steps[k][0]]
+        return {"steps_done": int(self.progress), "current_step": int(k),
+                "dist_cube_goal": float(np.linalg.norm(self.cube_pos(data, obj) - self.goal))}  # fmt: skip
+
+    def success(self, data):
+        if self.update_progress(data) < len(self.steps) or not all(self.step_done(data, k) for k in self.final_steps):
+            return False
+        return not any(self.fingers_touch(data, c) for c in self.scene.cubes)
+
+    def reward(self, data):
+        return float(self.update_progress(data)) + 5.0 * float(self.success(data))
+
+
 TASKS: dict[str, type[Task]] = {t.name: t for t in (ReachTask, PickPlaceTask, StackTask)}
+SPEC_COLORS = ("red", "blue", "yellow", "orange", "purple")
+
+
+def spec_task_desc(n_cubes: int, steps: list) -> dict:
+    """Beschreibung einer Mehrschritt-Aufgabe (JSON-tauglich, z. B. für Arbeitsprozesse). steps: je Schritt
+    {"obj": i, "goal": "zone" | "on", "ref": j}; bei "zone" ist ref optional (Scheiben der Reihe nach)."""
+    out, z = [], 0
+    for s in steps:
+        if s["goal"] == "zone":
+            ref = s.get("ref")
+            out.append({"obj": int(s["obj"]), "goal": "zone", "ref": int(ref) if ref is not None else z})
+            z += 1
+        elif s["goal"] == "on":
+            out.append({"obj": int(s["obj"]), "goal": "on", "ref": int(s["ref"])})
+        else:
+            raise ValueError(f"Unbekanntes Schrittziel {s['goal']!r} (zone | on)")
+    if not 1 <= n_cubes <= len(SPEC_COLORS):
+        raise ValueError(f"1 bis {len(SPEC_COLORS)} Würfel möglich, nicht {n_cubes}")
+    return {"name": "spec", "cubes": int(n_cubes), "steps": out}
+
+
+def make_task_class(task) -> type[Task]:
+    """Aufgabenklasse aus einem Namen (TASKS) oder einer Beschreibung {"name": "spec", "cubes": n, "steps": […]}."""
+    if isinstance(task, str):
+        if task not in TASKS:
+            raise ValueError(f"Unbekannte Aufgabe '{task}', verfügbar: {list(TASKS)} oder eine Mehrschritt-Beschreibung")
+        return TASKS[task]
+    if isinstance(task, dict) and task.get("name") == "spec":
+        desc = spec_task_desc(task["cubes"], task["steps"])
+        steps = tuple((s["obj"], s["goal"], s["ref"]) for s in desc["steps"])
+        zones = max([s[2] + 1 for s in steps if s[1] == "zone"], default=0)
+        scene = SceneConfig(cubes=SPEC_COLORS[: desc["cubes"]], zones=zones)
+        return type("SpecTaskInstance", (SpecTask,), {"scene": scene, "steps": steps, "horizon": 200 * len(steps)})
+    raise ValueError(f"Aufgabe nicht erkannt: {task!r}")

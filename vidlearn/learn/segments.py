@@ -105,7 +105,18 @@ def source_from_trajectory(traj: Trajectory, name: str | None = None) -> SourceD
         raise ValueError("Videobahn ohne meta['scene'] (kein vollständiges Greifen + Ablegen erkannt)")
     rx, ry = scene["cubes"]["red"][:2]
     obj = [rx, ry, CUBE_HALF]
-    if "goal" in scene:
+    desc = traj.meta.get("task_desc")
+    if desc is not None:  # Mehrschritt-Szene (tasks.SpecTask): nur Videos mit genau einem Schritt sind Quellen
+        if len(desc["steps"]) != 1 or desc["steps"][0]["obj"] != 0:
+            raise ValueError(f"Mehrschritt-Videobahn ({len(desc['steps'])} Schritte) – keine Einzelschritt-Quelle")
+        st = desc["steps"][0]
+        if st["goal"] == "zone":
+            zx, zy = scene["zones"][st["ref"]][:2]
+            place = [zx, zy, CUBE_HALF]
+        else:
+            cx, cy = list(scene["cubes"].values())[st["ref"]][:2]
+            place = [cx, cy, 3 * CUBE_HALF]
+    elif "goal" in scene:
         place = [scene["goal"][0], scene["goal"][1], CUBE_HALF]
     else:  # stack: Ablage auf dem blauen Würfel
         bx, by = scene["cubes"]["blue"][:2]

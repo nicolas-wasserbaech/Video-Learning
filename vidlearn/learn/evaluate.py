@@ -111,12 +111,16 @@ class ScriptedAgent(OpenLoopAgent):
 
 
 def make_agent(spec: dict, grounding: Grounding | None = None, cubes=None):
-    """spec: {"kind": "bc", "path": …} | {"kind": "transfer"/"replay", "source": [name, path]} | {"kind": "scripted"}"""
+    """spec: {"kind": "bc", "path": …, ["flow_temp": …]} | {"kind": "transfer"/"replay", "source": [name, path]}
+    | {"kind": "scripted"}"""
     kind = spec["kind"]
     if kind == "bc":
         from vidlearn.learn.policy import BCAgent, Policy
 
-        return BCAgent(Policy.load(spec["path"]))
+        pol = Policy.load(spec["path"])
+        if spec.get("flow_temp") is not None:
+            pol.cfg.flow_temp = float(spec["flow_temp"])
+        return BCAgent(pol)
     if kind in ("transfer", "replay"):
         from vidlearn.learn.datagen import load_sources
 

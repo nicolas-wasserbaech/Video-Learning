@@ -9,6 +9,7 @@ Beispiele:
   python scripts/video_to_trajectory.py meinvideo.mp4 --preview --compare         # Kamera wird automatisch geschätzt
   python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 90                     # Neigung von Hand vorgeben
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "rubik's cube"  # Objekt per Text-Prompt
+  python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "rubik's cube / cylinder,soap bubbles"  # mehrere Objekte
   python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                 # Objekt per Maus markieren
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-box 640,570,190,225 --object-time 0
 
@@ -65,7 +66,12 @@ def main() -> int:
     g.add_argument("--redetect", action="store_true", help="Cache ignorieren")
     g = ap.add_argument_group("Objekt & Greiferkennung")
     g.add_argument("--object", default="auto", choices=["auto", "prompt", "change", "mark", "none"], help="siehe oben")
-    g.add_argument("--object-prompt", default=DEFAULT_PROMPT, help=f"Objektbegriff(e), englisch, kommagetrennt (Standard: {DEFAULT_PROMPT})")
+    g.add_argument("--object-prompt", default=DEFAULT_PROMPT,
+                   help=f"Objektbegriff(e), englisch, kommagetrennt; mehrere Objekte mit '/' trennen, z. B. "
+                        f"\"toy cube,rubik's cube / blue rubik's cube\" (Standard: {DEFAULT_PROMPT})")
+    g.add_argument("--objects", default="auto",
+                   help="Anzahl bewegter Objekte: auto (Standard; mehrere auch bei einem Prompt, z. B. zwei gleichartige "
+                        "Würfel – nur übernommen, wenn mindestens zwei bewegt werden), 1 (genau ein Objekt) oder eine Zahl")
     g.add_argument("--detector-model", default=DEFAULT_MODEL, help=f"YOLOE-Modell (Standard: {DEFAULT_MODEL})")
     g.add_argument("--object-box", help="Startbox des Objekts 'x,y,w,h' in Pixeln des Videos")
     g.add_argument("--object-time", type=float, help="Zeitpunkt [s], zu dem --object-box / die Markierung gilt")
@@ -93,7 +99,7 @@ def main() -> int:
         ap.error("Entweder eine Videodatei oder --synthetic angeben.")
     opts = PipelineOptions(
         hand=args.hand, start=args.start, end=args.end, stride=args.stride, redetect=args.redetect,
-        object=args.object, object_prompt=args.object_prompt, detector_model=args.detector_model,
+        object=args.object, object_prompt=args.object_prompt, max_objects=args.objects, detector_model=args.detector_model,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

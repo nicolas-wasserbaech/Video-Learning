@@ -1,0 +1,170 @@
+"""Meilenstein 3.2: Mehrschritt-Aufgaben aus Videos – ohne Aufgabencode und ohne Mehrschritt-Demos (Hypothese H4).
+
+Ablauf (Bericht in data/experiments/<zeitstempel>/multistep.md):
+  1. Aufgaben: aus den TaskSpecs der Videos mit mehreren Schritten (data/from_video/*_task.json, z. B. Stapeln,
+     Turm) über task.grounding → Mehrschritt-Aufgabe (tasks.SpecTask); dazu Standardaufgaben (2er-Stapel, 3er-Turm,
+     zwei Objekte ablegen)
+  2. Fähigkeit "bringe Objekt X zu Ziel G": Datensatz nur aus *Einzelschritt*-Episoden in vielfältigen Szenen
+     (learn/skills.py, Bewegung aus den Einzelschritt-Videos objektbezogen umgerechnet), Policy (Flow Matching) mit
+     mehreren Trainings-Seeds
+  3. Auswertung auf ungesehenen, zufälligen Szenen je Aufgabe:
+       Sequenzer + Fähigkeits-Policy (aus Videos)   Sequenzer + programmierter Experte (Obergrenze)
+       Videobahn unverändert abgespielt (Gegenprobe, nur Aufgaben aus Videos)
+
+Beispiele:
+  python scripts/run_multistep.py                 # vollständig (≈ 30 min)
+  python scripts/run_multistep.py --quick         # Funktionsprüfung (≈ 5 min, Zahlen nicht aussagekräftig)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from vidlearn.learn.datagen import find_video_sources, ground_sources
+from vidlearn.learn.dataset import load_dataset
+from vidlearn.learn.evaluate import TEST_SEED0, save_results
+from vidlearn.learn.policy import PolicyConfig, train_policy
+from vidlearn.learn.sequencer import evaluate_spec, ground_steps, mean_steps_done
+from vidlearn.learn.skills import build_skill_dataset
+from vidlearn.paths import DATA_DIR, VIDEO_OUT_DIR
+from vidlearn.sim.tasks import spec_task_desc
+from vidlearn.task.spec import TaskSpec
+
+STANDARD_TASKS = {
+    "2er-Stapel": [{"obj": 0, "goal": "zone"}, {"obj": 1, "goal": "on", "ref": 0}],
+    "3er-Turm": [{"obj": 0, "goal": "zone"}, {"obj": 1, "goal": "on", "ref": 0}, {"obj": 2, "goal": "on", "ref": 1}],
+    "zwei ablegen": [{"obj": 0, "goal": "zone"}, {"obj": 1, "goal": "zone"}],
+}
+
+
+def video_tasks() -> list[tuple[str, dict, list, Path]]:
+    """(Name, Aufgabenbeschreibung, Hinweise, Videobahn) für alle Videos mit mehreren Schritten."""
+    out = []
+    for p in sorted(VIDEO_OUT_DIR.glob("*_task.json")):
+        spec = TaskSpec.load(p)
+        if len([s for s in spec.steps if s.t_release is not None]) < 2:
+            continue
+        try:
+            desc, notes = ground_steps(spec)
+        except ValueError as e:
+            print(f"  {p.stem}: übersprungen – {e}")
+            continue
+        out.append((p.stem.removesuffix("_task"), desc, notes, p.with_name(p.stem.removesuffix("_task") + ".npz")))
+    return out
+
+
+def describe(desc: dict) -> str:
+    parts = []
+    for s in desc["steps"]:
+        o = f"Würfel {s['obj'] + 1}"
+        parts.append(f"{o} -> Zielscheibe" if s["goal"] == "zone" else f"{o} -> auf Würfel {s['ref'] + 1}")
+    return ", ".join(parts)
+
+
+def main() -> int:
+    sys.stdout.reconfigure(errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--episodes", type=int, default=2400, help="Einzelschritt-Episoden für die Fähigkeit")
+    ap.add_argument("--steps", type=int, default=20000, help="Gradientenschritte je Policy")
+    ap.add_argument("--seeds", type=int, default=3, help="Trainings-Seeds")
+    ap.add_argument("--n", type=int, default=100, help="Test-Szenen je Aufgabe und Agent")
+    ap.add_argument("--quick", action="store_true", help="Kurzlauf: 600 Episoden, 4000 Schritte, 20 Szenen, 1 Seed")
+    ap.add_argument("--fresh", action="store_true", help="Fähigkeitsdatensatz neu erzeugen")
+    ap.add_argument("--workers", type=int, default=None)
+    args = ap.parse_args()
+    if args.quick:
+        args.episodes, args.steps, args.n, args.seeds = 600, 4000, 20, 1
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_dir = DATA_DIR / "experiments" / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    print("1) Aufgaben aus Videos")
+    vt = video_tasks()
+    for name, desc, notes, _ in vt:
+        print(f"  {name}: {describe(desc)}" + (f" ({'; '.join(notes)})" if notes else ""))
+    # gleiche Struktur = gleiche Sim-Aufgabe (Szenen sind zufällig): einmal auswerten, Videos dazu nennen
+    tasks: dict[str, dict] = {}
+    for name, steps in STANDARD_TASKS.items():
+        desc = spec_task_desc(1 + max(s["obj"] for s in steps), steps)
+        tasks[json.dumps(desc, sort_keys=True)] = {"name": name, "desc": desc, "videos": []}
+    for name, desc, _, traj in vt:
+        key = json.dumps(desc, sort_keys=True)
+        tasks.setdefault(key, {"name": f"aus {name}", "desc": desc, "videos": []})["videos"].append((name, traj))
+
+    print("\n2) Fähigkeit aus Einzelschritt-Videos")
+    paths = ground_sources(find_video_sources(VIDEO_OUT_DIR), "pick_place")[2]
+    ds = DATA_DIR / "datasets" / f"phase3_skill_{args.episodes}"
+    if not (ds / "meta.json").exists() or args.fresh or \
+            sorted(json.loads((ds / "meta.json").read_text(encoding="utf-8")).get("videos", [])) != sorted(n for n, _ in paths):  # fmt: skip
+        print(f"  Erzeuge {ds.name} aus {len(paths)} Videos ...")
+        build_skill_dataset(ds, paths, args.episodes, workers=args.workers, progress=False)
+    data = load_dataset(ds)
+    print(f"  {ds.name}: {len(data.episodes)} Episoden – {data.meta['stats']}")
+    policies = []
+    for s in range(args.seeds):
+        print(f"  Trainiere Fähigkeit (Seed {s}) ...", flush=True)
+        pol, _ = train_policy(data, PolicyConfig(steps=args.steps, seed=s), progress=False)
+        policies.append(pol.save(out_dir / "policies" / f"skill_flow_s{s}.pt"))
+
+    print("\n3) Auswertung")
+    rows, results = [], []
+    for t in tasks.values():
+        name, desc = t["name"], t["desc"]
+        row = {"task": name, "desc": describe(desc), "steps": len(desc["steps"]), "videos": [v for v, _ in t["videos"]]}
+        agents = [("Fähigkeit (Videos)", [{"kind": "seq_bc", "path": str(p)} for p in policies]),
+                  ("Experte je Schritt", [{"kind": "seq_scripted"}])]  # fmt: skip
+        trajs = [{"kind": "replay", "path": str(tr)} for _, tr in t["videos"] if tr.exists()]
+        if trajs:
+            agents.append(("Videobahn abspielen", trajs))
+        for label, specs in agents:
+            rs = [evaluate_spec(f"{name}: {label}", sp, desc, args.n, TEST_SEED0, args.workers) for sp in specs]
+            for r in rs:
+                print(f"  {r.line()} | Schritte im Mittel {mean_steps_done(r):.2f}", flush=True)
+            results += rs
+            row[label] = {"rates": [r.rate for r in rs], "ci": [list(r.ci) for r in rs],
+                          "steps_done": [mean_steps_done(r) for r in rs]}  # fmt: skip
+        rows.append(row)
+
+    def cell(v):
+        if v is None:
+            return "–"
+        rates = [x * 100 for x in v["rates"]]
+        st = np.mean(v["steps_done"])
+        if len(rates) > 1:
+            return f"{np.mean(rates):.0f} % ({min(rates):.0f}–{max(rates):.0f}) · {st:.1f} Schr."
+        lo, hi = v["ci"][0]
+        return f"{rates[0]:.0f} % [{lo * 100:.0f}–{hi * 100:.0f}] · {st:.1f} Schr."
+
+    labels = ["Fähigkeit (Videos)", "Experte je Schritt", "Videobahn abspielen"]
+    lines = [f"# Meilenstein 3.2 – Mehrschritt-Aufgaben {stamp}", "",
+             f"Fähigkeit aus {len(data.episodes)} Einzelschritt-Episoden ({len(paths)} Einzelschritt-Videos: "
+             f"{', '.join(n for n, _ in paths)}) · {args.steps} Trainingsschritte · {args.seeds} Trainings-Seeds · "
+             f"{args.n} ungesehene Szenen je Aufgabe (Seeds ab {TEST_SEED0}) · Laufzeit {(time.time() - t0) / 60:.0f} min", "",
+             f"Datensatz (Erfolg / Versuche je Art; verworfen auch, wenn ein anderer Würfel verschoben wurde): "
+             f"{json.dumps(data.meta['stats'], ensure_ascii=False)}", "",
+             "| Aufgabe | Schritte | " + " | ".join(labels) + " |", "|---|---|" + "---|" * len(labels)]  # fmt: skip
+    for r in rows:
+        src = f" – aus {', '.join(r['videos'])}" if r["videos"] else ""
+        lines.append(f"| {r['task']} ({r['desc']}){src} | {r['steps']} | " + " | ".join(cell(r.get(lab)) for lab in labels) + " |")
+    lines += ["", "Erfolg = alle Schritte der Reihe nach erreicht und am Ende gleichzeitig erfüllt (20 Schritte lang), "
+              "Greifer offen. Runde Klammern: Spanne über die Trainings-Seeds; eckige: 95-%-Konfidenzintervall. "
+              "„Schr.“ = im Mittel der Reihe nach erreichte Schritte. Die Fähigkeit sah nur Einzelschritt-Episoden; die "
+              "Schrittfolge kommt aus der TaskSpec des Videos (Sequenzer, learn/sequencer.py). Videos mit gleicher "
+              "Schrittstruktur ergeben dieselbe Sim-Aufgabe (ein Würfel je Objekt, zufällige Szenen); die Videobahn wird "
+              "je Video abgespielt (Spanne über die Videos).", ""]  # fmt: skip
+    (out_dir / "multistep.md").write_text("\n".join(lines), encoding="utf-8")
+    (out_dir / "multistep.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+    save_results(results, out_dir / "results.json")
+    print(f"\nBericht: {out_dir / 'multistep.md'}  ({(time.time() - t0) / 60:.0f} min)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

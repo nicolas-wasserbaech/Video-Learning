@@ -1,10 +1,12 @@
 """Auswertung gegen von Hand annotierte Zeitpunkte (Evaluations-Set).
 
 Annotationen: Tabelle mit einer Zeile pro Video (erste Spalte = Videoname ohne Endung) und Spalten
-"Aufnahme" (Greifen) und "Ablage" (Loslassen), optional "Label"/"Prompt" (Objektbegriffe, englisch, kommagetrennt)
-und "Ziel" (Zielrelation: "frei", "neben <Objekt>", "auf <Objekt>"). Spaltennamen werden am Anfang erkannt
-("Aufnahme 1. Lauf / 2. Lauf" = Aufnahme). Mehrere Durchgänge (Schritte) eines Videos: Zeiten in einer Zelle mit
-"/" getrennt ("00:02.91 / 00:10.42") oder mehrere Zeilen mit demselben Videonamen.
+"Aufnahme" (Greifen) und "Ablage" (Loslassen), optional "Label"/"Prompt" (Objektbegriffe, englisch, kommagetrennt),
+"Ziel" (Zielrelation: "frei", "neben <Objekt>", "auf <Objekt>") und "Schnitt" (Anzahl Schnitte/Perspektivwechsel).
+Spaltennamen werden am Anfang erkannt ("Aufnahme 1. Lauf / 2. Lauf" = Aufnahme). Mehrere Durchgänge (Schritte)
+eines Videos: Zeiten in einer Zelle mit "/" getrennt ("00:02.91 / 00:10.42") oder mehrere Zeilen mit demselben
+Videonamen. Label und Ziel ebenso je Schritt mit "/" getrennt ("rubics cube / blue rubics cube"); ein einzelner
+Eintrag gilt für alle Schritte (dasselbe Objekt mehrmals bewegt).
 Unterstützt Excel-XML-Tabellen ("XML-Kalkulationstabelle 2003", .xml) und CSV (Trennzeichen ; oder ,).
 Zeiten als mm:ss.hh (z. B. 00:04.04 = 4,04 s), hh:mm:ss.hh oder Sekunden.
 """
@@ -23,6 +25,7 @@ GRASP_NAMES = ("aufnahme", "greifen", "grasp", "pick", "pickup")
 RELEASE_NAMES = ("ablage", "ablegen", "loslassen", "release", "place")
 PROMPT_NAMES = ("prompt", "label", "objekt", "object")
 GOAL_NAMES = ("ziel", "relation", "goal")
+CUT_NAMES = ("schnitt", "schnitte", "cuts", "perspektivwechsel")
 
 
 def parse_goal(text) -> str | None:
@@ -45,6 +48,7 @@ class AnnStep:
     grasp: float | None
     release: float | None
     goal: str | None = None  # Freitext, z. B. "neben Maus"
+    label: str | None = None  # Objektbegriffe dieses Schritts (englisch, kommagetrennt)
 
     @property
     def goal_type(self) -> str | None:
@@ -59,10 +63,21 @@ class Annotation:
     prompt: str | None = None
     goal: str | None = None
     steps: list[AnnStep] = field(default_factory=list)  # alle Schritte (mindestens der erste)
+    cuts: int | None = None  # annotierte Anzahl Schnitte / Perspektivwechsel
 
     @property
     def goal_type(self) -> str | None:
         return parse_goal(self.goal)
+
+    @property
+    def objects(self) -> list[str]:
+        """Verschiedene Objekt-Labels in der Reihenfolge ihres ersten Auftretens (ein Eintrag je Objekt)."""
+        out: list[str] = []
+        for st in self.steps:
+            lab = (st.label or self.prompt or "").strip()
+            if lab and lab.lower() not in [o.lower() for o in out]:
+                out.append(lab)
+        return out
 
 
 def parse_time(text) -> float | None:
@@ -122,7 +137,14 @@ def load_annotations(path: str | Path) -> dict[str, Annotation]:
     def times(text) -> list[float | None]:
         return [parse_time(t) for t in str(text or "").split("/")] if text and str(text).strip() else [None]
 
-    cg, cr, cp, cz = col(GRASP_NAMES), col(RELEASE_NAMES), col(PROMPT_NAMES), col(GOAL_NAMES)
+    def per_step(text, n: int) -> list[str | None]:
+        """'a / b / c' → je Schritt ein Eintrag; ein einzelner Eintrag gilt für alle Schritte."""
+        parts = [x.strip() or None for x in str(text or "").split("/")]
+        if len(parts) == 1:
+            return parts * n
+        return [parts[k] if k < len(parts) else None for k in range(n)]
+
+    cg, cr, cp, cz, cc = col(GRASP_NAMES), col(RELEASE_NAMES), col(PROMPT_NAMES), col(GOAL_NAMES), col(CUT_NAMES)
     if cg is None or cr is None:
         raise ValueError(f"Spalten 'Aufnahme' und 'Ablage' nicht gefunden (Kopfzeile: {rows[0]})")
     out: dict[str, Annotation] = {}
@@ -131,19 +153,21 @@ def load_annotations(path: str | Path) -> dict[str, Annotation]:
             continue
         get = lambda i: r[i] if i is not None and i < len(r) else None  # noqa: E731
         name = Path(r[0].strip()).stem
-        prompt = (get(cp) or "").strip() or None
-        goals = [g.strip() or None for g in (get(cz) or "").split("/")]
-        for g in goals:
-            parse_goal(g)  # früh melden, wenn unlesbar
+        prompt = " ".join((get(cp) or "").split()) or None
         tg, tr = times(get(cg)), times(get(cr))
         if len(tg) != len(tr):
             raise ValueError(f"{name}: {len(tg)} Aufnahme- aber {len(tr)} Ablagezeiten")
-        steps = [AnnStep(a, b, goals[k] if k < len(goals) else None) for k, (a, b) in enumerate(zip(tg, tr))]
+        goals, labels = per_step(get(cz), len(tg)), per_step(prompt, len(tg))
+        for g in goals:
+            parse_goal(g)  # früh melden, wenn unlesbar
+        cut_text = (get(cc) or "").strip()
+        cuts = int(float(cut_text)) if re.fullmatch(r"\d+(\.0*)?", cut_text) else None
+        steps = [AnnStep(a, b, goals[k], labels[k]) for k, (a, b) in enumerate(zip(tg, tr))]
         if name in out:  # weitere Zeile desselben Videos = weitere Schritte
             out[name].steps += steps
             out[name].prompt = out[name].prompt or prompt
         else:
-            out[name] = Annotation(name, steps[0].grasp, steps[0].release, prompt, steps[0].goal, steps)
+            out[name] = Annotation(name, steps[0].grasp, steps[0].release, prompt, steps[0].goal, steps, cuts)
     return out
 
 
@@ -158,6 +182,7 @@ class EvalRow:
     note: str = ""
     goal_detected: str | None = None  # "free" | "next_to" | "on" (TaskSpec)
     steps_detected: int | None = None
+    obj_correct: bool | None = None  # Mehrere Objekte: richtiges Objekt in diesem Schritt (Label-Gruppe)
 
     @property
     def goal_correct(self) -> bool | None:
@@ -194,6 +219,8 @@ def summarize(rows: list[EvalRow], tolerance: float = 0.5) -> dict:
     out["goal"] = {"n": len(g), "correct": int(sum(g)), "accuracy": float(np.mean(g)) if g else None}
     st = [r.steps_detected == len(r.annotation.steps) for r in rows if r.steps_detected is not None and r.annotation.steps]
     out["steps"] = {"n": len(st), "correct": int(sum(st)), "accuracy": float(np.mean(st)) if st else None}
+    ob = [r.obj_correct for r in rows if r.obj_correct is not None]
+    out["objects"] = {"n": len(ob), "correct": int(sum(ob)), "accuracy": float(np.mean(ob)) if ob else None}
     return out
 
 
@@ -217,7 +244,8 @@ def format_markdown(rows: list[EvalRow], summary: dict) -> str:
         lines.append(
             f"| {r.name} | {_fmt(r.annotation.grasp)} | {_fmt(r.t_grasp)} | {_fmt(r.err_grasp, signed=True)} "
             f"| {_fmt(r.annotation.release)} | {_fmt(r.t_release)} | {_fmt(r.err_release, signed=True)} "
-            f"| {r.annotation.goal or '–'} | {GOAL_DE.get(r.goal_detected, r.goal_detected)} | {sim} | {r.note} |"
+            f"| {r.annotation.goal or '–'} | {GOAL_DE.get(r.goal_detected, r.goal_detected)} | {sim} | "
+            f"{(('Objekt richtig' if r.obj_correct else '**falsches Objekt**') + ('; ' if r.note else '')) if r.obj_correct is not None else ''}{r.note} |"
         )
     g, rl = summary["grasp"], summary["release"]
     tol = summary["tolerance_s"]
@@ -234,5 +262,8 @@ def format_markdown(rows: list[EvalRow], summary: dict) -> str:
         lines.append(f"- **Zielrelation (Verstehen):** {gs['correct']}/{gs['n']} richtig erkannt")
     if ss.get("n"):
         lines.append(f"- **Schrittanzahl (Verstehen):** {ss['correct']}/{ss['n']} Videos richtig")
+    os_ = summary.get("objects", {})
+    if os_.get("n"):
+        lines.append(f"- **Objekt je Schritt (Verstehen, mehrere Objekte):** {os_['correct']}/{os_['n']} richtig")
     lines += ["", "Δ = erkannt − annotiert (positiv = zu spät). Mehrschritt-Videos: eine Zeile je Schritt (#1, #2, …)."]
     return "\n".join(lines)

@@ -40,6 +40,19 @@ class ObjectTrack:
     meta: dict = field(default_factory=dict)
     detected: np.ndarray | None = None  # (N,) Box stammt aus einer Erkennung (sonst überbrückt/angenommen)
     state: np.ndarray | None = None  # (N,) -1 = in der Hand, k >= 0 = ruht an Ort k (nur object_states)
+    obj_boxes: np.ndarray | None = None  # (N, M, 4) mehrere Objekte: Box je Objekt (object_states.combine_objects)
+    obj_state: np.ndarray | None = None  # (N, M) mehrere Objekte: Zustand je Objekt
+
+    @property
+    def n_objects(self) -> int:
+        return 1 if self.obj_state is None else int(self.obj_state.shape[1])
+
+    def single(self, i: int) -> "ObjectTrack":
+        """Spur des i-ten Objekts (mehrere Objekte) als eigene ObjectTrack; bei einem Objekt die Spur selbst."""
+        if self.obj_state is None:
+            return self
+        return ObjectTrack(self.t, self.frame_idx, self.valid, self.obj_boxes[:, i], self.width, self.height, self.fps,
+                           dict(self.meta), None, self.obj_state[:, i])  # fmt: skip
 
     def __len__(self) -> int:
         return len(self.t)
@@ -56,7 +69,8 @@ class ObjectTrack:
     def save(self, path: str | Path) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        extra = {k: v for k, v in (("detected", self.detected), ("state", self.state)) if v is not None}
+        extra = {k: v for k, v in (("detected", self.detected), ("state", self.state), ("obj_boxes", self.obj_boxes),
+                                   ("obj_state", self.obj_state)) if v is not None}  # fmt: skip
         np.savez_compressed(
             path, t=self.t, frame_idx=self.frame_idx, valid=self.valid, boxes=self.boxes,
             width=self.width, height=self.height, fps=self.fps, meta=np.array(json.dumps(self.meta)), **extra,
@@ -71,6 +85,8 @@ class ObjectTrack:
                 height=int(f["height"]), fps=float(f["fps"]), meta=json.loads(str(f["meta"])),
                 detected=f["detected"] if "detected" in f.files else None,
                 state=f["state"] if "state" in f.files else None,
+                obj_boxes=f["obj_boxes"] if "obj_boxes" in f.files else None,
+                obj_state=f["obj_state"] if "obj_state" in f.files else None,
             )  # fmt: skip
 
 
