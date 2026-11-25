@@ -1,12 +1,26 @@
 """Zielkonditionierte Policy mit Aktions-Chunks (Behavior Cloning, reines PyTorch).
 
-Ein MLP sagt aus den Zustandsmerkmalen (features.py) die nächsten H Aktionen voraus (relativ zum aktuellen TCP);
-ausgeführt werden die ersten `exec_steps`, dann wird neu geplant (receding horizon). L1-Verlust auf normierten
-Größen, leichtes Rauschen auf den Merkmalen beim Training.
+Aus den Zustandsmerkmalen (features.py) werden die nächsten H Aktionen vorhergesagt (relativ zum aktuellen TCP);
+ausgeführt werden die ersten `exec_steps`, dann wird neu geplant (receding horizon). Zwei Köpfe:
+
+    l1    MLP-Regression mit L1-Verlust – lernt für jeden Zustand *eine* Antwort (den Median über alle Demos).
+          Zeigen verschiedene Videos verschiedene Bewegungsstile, wird zwischen ihnen gemittelt; typische Folge:
+          Die Policy bleibt knapp über dem Ziel stehen und lässt nie los.
+    flow  Flow Matching (Rectified Flow): Das Netz lernt ein Geschwindigkeitsfeld, das Rauschen in einen Aktions-Chunk
+          überführt. Bei der Ausführung wird von zufälligem Rauschen aus integriert (Euler, `flow_steps` Schritte) –
+          das ergibt *einen* der gezeigten Stile statt ihres Mittels (multimodal).
+          `flow_temp` skaliert das Startrauschen: Bei 1 streuen die Stichproben so stark wie die Demos, und weil alle
+          `exec_steps` neu gezogen wird, flackert der Greifer um die Schaltschwelle (der Würfel fällt unterwegs
+          herunter). Bei 0 ist das Ergebnis deterministisch; bei unsymmetrischen Daten läuft der Fluss trotzdem in
+          *einen* Stil, bei exakt gleich häufigen, symmetrischen Stilen bleibt er aber in der Mitte (wie l1).
+          0,5 ist auf den gemessenen Aufgaben so präzise wie 0 und trennt auch symmetrische Stile.
+
+Leichtes Rauschen auf den Merkmalen beim Training; Normierung aus dem Datensatz.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -18,11 +32,14 @@ from torch import nn
 from vidlearn.learn.features import ACTION_DIM, chunk_to_actions, quat_yaw, state_features
 from vidlearn.task.grounding import Grounding
 
+HEADS = ("l1", "flow")
+
 
 @dataclass
 class PolicyConfig:
     horizon: int = 16  # vorhergesagte Schritte (0,8 s)
     exec_steps: int = 8  # davon ausgeführt, dann neu geplant
+    head: str = "flow"  # "flow" (Flow Matching, multimodal) | "l1" (Regression; ältere Dateien ohne Angabe)
     hidden: int = 512
     layers: int = 3
     steps: int = 20000  # Gradientenschritte
@@ -31,43 +48,94 @@ class PolicyConfig:
     weight_decay: float = 1e-4
     obs_noise: float = 0.02  # Rauschen auf den normierten Merkmalen beim Training
     val_frac: float = 0.05  # Anteil der Episoden für die Validierung
+    flow_steps: int = 10  # Euler-Schritte beim Erzeugen eines Chunks (nur flow)
+    flow_temp: float = 0.5  # Skalierung des Startrauschens beim Erzeugen (nur flow): 1 = volle Streuung, 0 = deterministisch
     seed: int = 0
 
 
+def _mlp(d_in: int, d_out: int, hidden: int, layers: int) -> nn.Sequential:
+    mods: list[nn.Module] = []
+    d = d_in
+    for _ in range(layers):
+        mods += [nn.Linear(d, hidden), nn.LayerNorm(hidden), nn.GELU()]
+        d = hidden
+    mods.append(nn.Linear(d, d_out))
+    return nn.Sequential(*mods)
+
+
 class ChunkMLP(nn.Module):
+    """Regression: Merkmale → Chunk."""
+
     def __init__(self, in_dim: int, out_dim: int, hidden: int = 512, layers: int = 3):
         super().__init__()
-        mods: list[nn.Module] = []
-        d = in_dim
-        for _ in range(layers):
-            mods += [nn.Linear(d, hidden), nn.LayerNorm(hidden), nn.GELU()]
-            d = hidden
-        mods.append(nn.Linear(d, out_dim))
-        self.net = nn.Sequential(*mods)
+        self.net = _mlp(in_dim, out_dim, hidden, layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
+class FlowNet(nn.Module):
+    """Geschwindigkeitsfeld v(a_t, t | Merkmale) für Flow Matching (Konkatenation, sinusförmige Zeitkodierung)."""
+
+    def __init__(self, in_dim: int, act_dim: int, hidden: int = 512, layers: int = 3, t_dim: int = 64):
+        super().__init__()
+        self.act_dim, self.t_dim = act_dim, t_dim
+        self.obs_enc = nn.Sequential(nn.Linear(in_dim, hidden), nn.LayerNorm(hidden), nn.GELU())
+        self.net = _mlp(hidden + act_dim + t_dim, act_dim, hidden, layers)
+        freqs = torch.exp(torch.linspace(0.0, math.log(1000.0), t_dim // 2))
+        self.register_buffer("freqs", freqs, persistent=False)
+
+    def forward(self, a_t: torch.Tensor, t: torch.Tensor, obs: torch.Tensor) -> torch.Tensor:
+        ang = t[:, None] * self.freqs[None]
+        temb = torch.cat([torch.sin(ang), torch.cos(ang)], dim=1)
+        return self.net(torch.cat([self.obs_enc(obs), a_t, temb], dim=1))
+
+    @torch.no_grad()
+    def sample(self, obs: torch.Tensor, steps: int = 10, generator: torch.Generator | None = None,
+               temp: float = 1.0) -> torch.Tensor:  # fmt: skip
+        """Chunk erzeugen: von Rauschen (t = 0, Streuung `temp`) entlang des Felds bis t = 1 integrieren (Euler)."""
+        a = temp * torch.randn(len(obs), self.act_dim, generator=generator, device="cpu").to(obs.device)
+        for k in range(steps):
+            t = torch.full((len(obs),), k / steps, device=obs.device)
+            a = a + self(a, t, obs) / steps
+        return a
+
+
+def build_model(cfg: PolicyConfig, in_dim: int) -> nn.Module:
+    if cfg.head not in HEADS:
+        raise ValueError(f"Unbekannter Policy-Kopf '{cfg.head}' (verfügbar: {HEADS})")
+    out = cfg.horizon * ACTION_DIM
+    if cfg.head == "flow":
+        return FlowNet(in_dim, out, cfg.hidden, cfg.layers)
+    return ChunkMLP(in_dim, out, cfg.hidden, cfg.layers)
+
+
+def _forward_norm(model: nn.Module, cfg: PolicyConfig, xn: torch.Tensor, generator=None) -> torch.Tensor:
+    """Normierte Merkmale → normierte Chunks (flach)."""
+    if cfg.head == "flow":
+        return model.sample(xn, cfg.flow_steps, generator, cfg.flow_temp)
+    return model(xn)
+
+
 @dataclass
 class Policy:
-    model: ChunkMLP
+    model: nn.Module
     cfg: PolicyConfig
     x_mean: np.ndarray
     x_std: np.ndarray
     y_mean: np.ndarray
     y_std: np.ndarray
-    grounding: Grounding
+    grounding: Grounding | None
     cubes: tuple
     meta: dict = field(default_factory=dict)
 
     @torch.no_grad()
-    def predict(self, feats: np.ndarray) -> np.ndarray:
-        """(N, F) Merkmale → (N, H, 5) Aktions-Chunks (relativ zum TCP)."""
+    def predict(self, feats: np.ndarray, generator: torch.Generator | None = None) -> np.ndarray:
+        """(N, F) Merkmale → (N, H, 5) Aktions-Chunks (relativ zum TCP). flow: eine Stichprobe je Zeile."""
         self.model.eval()
         dev = next(self.model.parameters()).device
         x = torch.as_tensor((np.asarray(feats, np.float32) - self.x_mean) / self.x_std, device=dev)
-        y = self.model(x).cpu().numpy().reshape(len(x), self.cfg.horizon, ACTION_DIM)
+        y = _forward_norm(self.model, self.cfg, x, generator).cpu().numpy().reshape(len(x), self.cfg.horizon, ACTION_DIM)
         return y * self.y_std + self.y_mean
 
     def save(self, path: str | Path) -> Path:
@@ -75,17 +143,19 @@ class Policy:
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({"state_dict": self.model.state_dict(), "cfg": asdict(self.cfg), "x_mean": self.x_mean,
                     "x_std": self.x_std, "y_mean": self.y_mean, "y_std": self.y_std,
-                    "grounding": self.grounding.to_dict(), "cubes": list(self.cubes), "meta": self.meta}, path)  # fmt: skip
+                    "grounding": self.grounding.to_dict() if self.grounding else None, "cubes": list(self.cubes),
+                    "meta": self.meta}, path)  # fmt: skip
         return path
 
     @classmethod
     def load(cls, path: str | Path, device: str = "cpu") -> "Policy":
         d = torch.load(path, map_location=device, weights_only=False)
-        cfg = PolicyConfig(**d["cfg"])
-        model = ChunkMLP(len(d["x_mean"]), cfg.horizon * ACTION_DIM, cfg.hidden, cfg.layers).to(device)
+        cfg = PolicyConfig(**{"head": "l1", **d["cfg"]})  # ältere Dateien ohne "head" wurden mit l1 trainiert
+        # (flow-Dateien ohne "flow_temp" stammen von vor der Temperatur, liefen mit 1,0 und erhalten jetzt den Standard)
+        model = build_model(cfg, len(d["x_mean"])).to(device)
         model.load_state_dict(d["state_dict"])
-        return cls(model, cfg, d["x_mean"], d["x_std"], d["y_mean"], d["y_std"], Grounding.from_dict(d["grounding"]),
-                   tuple(d["cubes"]), d.get("meta", {}))  # fmt: skip
+        g = Grounding.from_dict(d["grounding"]) if d.get("grounding") else None
+        return cls(model, cfg, d["x_mean"], d["x_std"], d["y_mean"], d["y_std"], g, tuple(d["cubes"]), d.get("meta", {}))
 
 
 def _device(device: str) -> str:
@@ -94,18 +164,27 @@ def _device(device: str) -> str:
     return device
 
 
-def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", log_every: int = 2000,
-                 progress: bool = True) -> tuple[Policy, list[dict]]:  # fmt: skip
-    """BC-Training auf einem DemoData-Datensatz. Gibt (Policy, Verlauf) zurück."""
-    cfg = cfg or PolicyConfig()
+def _loss(model: nn.Module, cfg: PolicyConfig, xb: torch.Tensor, yb: torch.Tensor, generator=None) -> torch.Tensor:
+    """Verlust je Beispiel. l1: |Vorhersage − Chunk|; flow: ‖v(a_t, t) − (a − ε)‖² mit a_t = (1 − t)·ε + t·a."""
+    if cfg.head == "flow":
+        eps = torch.randn(yb.shape, generator=generator, device="cpu").to(yb.device)
+        t = torch.rand(len(yb), generator=generator, device="cpu").to(yb.device)
+        a_t = (1 - t[:, None]) * eps + t[:, None] * yb
+        return ((model(a_t, t, xb) - (yb - eps)) ** 2).mean(1)
+    return (model(xb) - yb).abs().mean(1)
+
+
+def fit_arrays(x: np.ndarray, y: np.ndarray, episode: np.ndarray, cfg: PolicyConfig, device: str = "auto",
+               log_every: int = 2000, progress: bool = True, grounding: Grounding | None = None, cubes: tuple = (),
+               meta: dict | None = None) -> tuple[Policy, list[dict]]:  # fmt: skip
+    """Training auf Arrays: Merkmale x (N, F), Chunks y (N, H, 5), Episodennummer je Beispiel (für die Validierung)."""
     dev = _device(device)
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
-    x, y = data.training_arrays(cfg.horizon)
-    n_ep = len(data.episodes)
-    n_val = int(round(cfg.val_frac * n_ep)) if n_ep >= 20 else 0
-    val_eps = set(rng.choice(n_ep, n_val, replace=False).tolist()) if n_val else set()
-    is_val = np.isin(data.episode, list(val_eps))
+    eps_ids = np.unique(episode)
+    n_val = int(round(cfg.val_frac * len(eps_ids))) if len(eps_ids) >= 20 else 0
+    val_eps = rng.choice(eps_ids, n_val, replace=False) if n_val else np.zeros(0, int)
+    is_val = np.isin(episode, val_eps)
     x_mean, x_std = x[~is_val].mean(0), np.maximum(x[~is_val].std(0), 1e-3)
     yf = y[~is_val].reshape(-1, ACTION_DIM)
     y_mean, y_std = yf.mean(0), np.maximum(yf.std(0), 1e-3)
@@ -114,7 +193,7 @@ def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", lo
     tr_idx = torch.as_tensor(np.flatnonzero(~is_val), device=dev)
     va_idx = torch.as_tensor(np.flatnonzero(is_val), device=dev)
 
-    model = ChunkMLP(x.shape[1], cfg.horizon * ACTION_DIM, cfg.hidden, cfg.layers).to(dev)
+    model = build_model(cfg, x.shape[1]).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg.lr, total_steps=cfg.steps, pct_start=0.05)
     history = []
@@ -124,7 +203,7 @@ def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", lo
         model.train()
         b = tr_idx[torch.randint(len(tr_idx), (cfg.batch,), device=dev)]
         xb = xn[b] + cfg.obs_noise * torch.randn_like(xn[b])
-        loss = (model(xb) - yn[b]).abs().mean()
+        loss = _loss(model, cfg, xb, yn[b]).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -135,17 +214,31 @@ def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", lo
             val = None
             if len(va_idx):
                 model.eval()
+                g = torch.Generator().manual_seed(0)  # gleiche Stichproben bei jeder Validierung
                 with torch.no_grad():
-                    val = float(torch.cat([(model(xn[c]) - yn[c]).abs().mean(1) for c in va_idx.split(8192)]).mean())
+                    val = float(torch.cat([_loss(model, cfg, xn[c], yn[c], g) for c in va_idx.split(8192)]).mean())
             history.append({"step": step, "train": run, "val": val, "time_s": time.time() - t0})
             if progress:
                 vs = f", Validierung {val:.4f}" if val is not None else ""
                 print(f"  Schritt {step}/{cfg.steps}: Verlust {run:.4f}{vs} ({time.time() - t0:.0f} s)", flush=True)
-    meta = {"dataset": data.meta.get("name"), "sources": data.sources, "episodes": n_ep, "samples": int(len(x)),
-            "history": history, "device": dev}  # fmt: skip
+    meta = {**(meta or {}), "samples": int(len(x)), "history": history, "device": dev}
     pol = Policy(model.cpu(), cfg, x_mean.astype(np.float32), x_std.astype(np.float32), y_mean.astype(np.float32),
-                 y_std.astype(np.float32), data.grounding, data.cubes, meta)  # fmt: skip
+                 y_std.astype(np.float32), grounding, tuple(cubes), meta)  # fmt: skip
     return pol, history
+
+
+def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", log_every: int = 2000,
+                 progress: bool = True) -> tuple[Policy, list[dict]]:  # fmt: skip
+    """BC-Training auf einem DemoData-Datensatz. Gibt (Policy, Verlauf) zurück."""
+    cfg = cfg or PolicyConfig()
+    x, y = data.training_arrays(cfg.horizon)
+    meta = {"dataset": data.meta.get("name"), "sources": data.sources, "episodes": len(data.episodes)}
+    return fit_arrays(x, y, data.episode, cfg, device, log_every, progress, data.grounding, data.cubes, meta)
+
+
+def _scene_seed(obs) -> int:
+    """Reproduzierbarer Startwert je Szene (für die Stichproben des flow-Kopfs, unabhängig von der Prozessaufteilung)."""
+    return int(abs(float(np.asarray(obs["object_poses"])[..., :3].sum())) * 1e6) % (2**31)
 
 
 class BCAgent:
@@ -157,14 +250,16 @@ class BCAgent:
         self.policy = policy
         self.exec_steps = exec_steps or policy.cfg.exec_steps
         self.queue: list[np.ndarray] = []
+        self.generator = torch.Generator()
 
     def reset(self, env, obs) -> None:
         self.queue = []
+        self.generator.manual_seed(_scene_seed(obs))
 
     def act(self, obs) -> np.ndarray:
         if not self.queue:
             f = state_features(obs, self.policy.grounding, self.policy.cubes)
-            chunk = self.policy.predict(f[None])[0][: self.exec_steps]
+            chunk = self.policy.predict(f[None], self.generator)[0][: self.exec_steps]
             acts = chunk_to_actions(chunk, obs["tcp_pos"], float(quat_yaw(obs["tcp_quat"])))
             acts[:, 7] = (acts[:, 7] > 0.5).astype(float)  # Greifer eindeutig auf/zu
             self.queue = list(acts)

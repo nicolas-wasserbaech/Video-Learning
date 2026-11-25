@@ -28,6 +28,21 @@ DEFAULT_MODEL = "yoloe-26s-seg.pt"
 DEFAULT_PROMPT = "toy cube,rubik's cube,puzzle cube,cube"
 
 
+def prompt_groups(prompt: str) -> list[list[str]]:
+    """Objektgruppen aus einem Prompt: Objekte mit "/" getrennt, Umschreibungen eines Objekts mit ",".
+    "toy cube,rubik's cube / cylinder" → [["toy cube", "rubik's cube"], ["cylinder"]]."""
+    groups = [[t.strip() for t in g.split(",") if t.strip()] for g in str(prompt).split("/")]
+    return [g for g in groups if g]
+
+
+def flat_terms(groups: list[list[str]]) -> list[str]:
+    """Alle Begriffe der Gruppen ohne Wiederholung (= Klassen des Detektors)."""
+    out: list[str] = []
+    for g in groups:
+        out += [t for t in g if t not in out]
+    return out
+
+
 @dataclass
 class Detection:
     box: tuple[float, float, float, float]  # x, y, w, h [px]
@@ -92,6 +107,7 @@ class OpenVocabDetector:
         with _in_dir(MODEL_DIR):
             self.model = YOLOE(str(path))
         self.prompts: list[str] = []
+        self.groups: list[list[str]] = []  # Objektgruppen (prompt_groups); leer = jeder Begriff ein Objekt
 
     def set_prompts(self, prompts: list[str]) -> None:
         prompts = [p.strip() for p in prompts if p.strip()]

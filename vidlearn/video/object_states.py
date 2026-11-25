@@ -11,6 +11,12 @@ Regeln:
 Gelöst per Viterbi (dynamische Programmierung) über Kosten ≈ negative Log-Wahrscheinlichkeiten.
 
 In der Hand (meist verdeckt) folgt die Objektposition der Hand mit dem Versatz beim Aufnehmen.
+
+Mehrere Objekte (track_objects): Objekt für Objekt wird die Zustandsfolge bestimmt (jeweils ab einem anfangs
+sichtbaren Ort); gewählt wird das Objekt, dessen Bewegung die Erkennungen am besten erklärt (Kostenvorteil gegenüber
+"bleibt liegen"), dann das nächste – die Hand hält dabei höchstens ein Objekt zugleich. Gestapelte Objekte erkennt
+der Detektor als *eine* hohe Box: Ein "Stapelort" über einem Ort ist dort sichtbar, wo die Box deutlich höher ist als
+das Objekt allein (der obere Teil ist das aufgesetzte Objekt).
 """
 
 from __future__ import annotations
@@ -45,6 +51,13 @@ OCCUPANCY_WINDOW = 2.0  # Ort muss nach dem Greifen / vor dem Ablegen so lange l
 W_OCCUPIED = 15.0  # × Anteil der Frames, in denen der Ort im Fenster trotzdem belegt ist
 MIN_FREE_VIEW = 0.3  # Ruheort nur, wenn das Objekt dort so lange ohne Hand daran gesehen wurde [s]
 #                      (nur zusammen mit der Hand gesehen = gehalten, nicht abgelegt)
+# Mehrere Objekte
+MAX_OBJECTS = 4  # höchstens so viele bewegte Objekte je Video
+MIN_GAIN = 20.0  # Kostenvorteil gegenüber "bleibt am Startort liegen", ab dem ein Objekt als bewegt gilt
+STACK_RATIO = 1.4  # Turm: Box mindestens so viel höher als das Objekt allein
+STACK_MIN_TIME = 0.3  # Stapelort nur mit so viel Turm-Evidenz [s]
+C_UNSEEN_SWITCH = 3.0  # Greifen/Ablegen, während die Hand nicht erkannt wird (z. B. am Bildrand abgeschnitten)
+MIN_CARRY = 0.3  # bewegtes Objekt: mindestens eine so lange Tragephase [s]
 
 
 # ---------------------------------------------------------------------------------------------- Erkennungen
@@ -122,7 +135,8 @@ def detect_all(video, detector, start: float = 0.0, end: float | None = None, st
     if progress:
         print(f"\r  Objekterkennung: {len(ts)} Frames, {len(fr)} Erkennungen{' ' * 20}")
     nb = N_HIST
-    meta = {"prompts": list(detector.prompts), "model": detector.model_name, "start": start, "end": end, "stride": stride}
+    meta = {"prompts": list(detector.prompts), "groups": [list(g) for g in getattr(detector, "groups", [])] or [list(detector.prompts)],
+            "model": detector.model_name, "start": start, "end": end, "stride": stride}  # fmt: skip
     return FrameDetections(
         np.array(ts), np.array(fr, int), np.array(boxes, float).reshape(-1, 4), np.array(centers, float).reshape(-1, 2),
         np.array(scores, float), np.array(labels, int), np.array(hists, np.float32).reshape(-1, nb), meta,
@@ -138,6 +152,8 @@ class Place:
     frames: np.ndarray  # (N,) bool: an diesem Ort in Frame t erkannt
     hist: np.ndarray  # mittleres Farbprofil
     strength: float  # Summe der Scores
+    members: np.ndarray | None = None  # Indizes der Erkennungen dieses Orts
+    support: int | None = None  # Stapelort: Index des Orts, auf dem er liegt (sonst None)
 
 
 def build_places(dets: FrameDetections, n_frames: int, max_size: float | None = None) -> list[Place]:
@@ -166,9 +182,39 @@ def build_places(dets: FrameDetections, n_frames: int, max_size: float | None = 
         w = dets.score[g] / dets.score[g].sum()
         places.append(
             Place(np.median(dets.box[g], axis=0), np.median(dets.center[g], axis=0), float(np.median(sizes[g])), frames,
-                  (dets.hist[g] * w[:, None]).sum(0), float(dets.score[g].sum()))  # fmt: skip
+                  (dets.hist[g] * w[:, None]).sum(0), float(dets.score[g].sum()), g)  # fmt: skip
         )
     return places
+
+
+def stack_places(dets: FrameDetections, places: list[Place], n_frames: int, min_frames: int) -> list[Place]:
+    """Stapelorte: Frames, in denen am Ort k eine deutlich höhere Box steht (gleiche Unterkante, waagrecht
+    überlappend) – dort liegt etwas auf dem Objekt. Box des Stapelorts = oberer Teil (ohne das Objekt darunter)."""
+    out = []
+    bx, by, bw, bh = (dets.box[:, j] for j in range(4))
+    for k, p in enumerate(places):
+        if p.support is not None or p.members is None or len(p.members) < min_frames:
+            continue
+        h1 = float(np.percentile(dets.box[p.members, 3], 25))  # Höhe des Objekts allein
+        px, py, pw, ph = p.box
+        bottom = float(np.median(dets.box[p.members, 1] + dets.box[p.members, 3]))
+        overlap = (np.minimum(bx + bw, px + pw) - np.maximum(bx, px)) / np.maximum(np.minimum(bw, pw), 1e-6)
+        m = np.flatnonzero((overlap >= 0.6) & (np.abs(by + bh - bottom) <= 0.3 * h1) & (bh >= STACK_RATIO * h1))
+        tower = np.unique(dets.frame[m])
+        if len(tower) < min_frames:
+            continue
+        # Der Turm muss später entstehen: Die ersten Erkennungen des Orts zeigen das Objekt allein. (Steht von Anfang
+        # an etwas dahinter, sieht das im Bild wie ein Turm aus – z. B. Würfel vor einem Etui.)
+        if np.isin(np.unique(dets.frame[p.members])[:min_frames], tower).any():
+            continue
+        upper = np.column_stack([bx[m], by[m], bw[m], bh[m] - h1])
+        frames = np.zeros(n_frames, bool)
+        frames[dets.frame[m]] = True
+        w = dets.score[m] / dets.score[m].sum()
+        out.append(Place(np.median(upper, axis=0), np.median(upper[:, :2] + upper[:, 2:] / 2, axis=0),
+                         float(np.median(np.sqrt(upper[:, 2] * upper[:, 3]))), frames, (dets.hist[m] * w[:, None]).sum(0),
+                         float(dets.score[m].sum()), m, support=k))  # fmt: skip
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- Hand
@@ -218,6 +264,7 @@ class StateResult:
     ref_hist: np.ndarray | None = None  # Farbprofil des Objekts (für die Fortsetzung nach einem Schnitt)
     object_size: float | None = None  # Objektgröße [px] in dieser Einstellung
     shot_bounds: list | None = None  # Zeitgrenzen der Einstellungen (Ereignisse nicht darüber hinweg verfeinern)
+    gain: float = 0.0  # Kostenvorteil der Zustandsfolge gegenüber "bleibt am Startort liegen" (bewegt = groß)
 
 
 def track_object_states(
@@ -231,13 +278,20 @@ def track_object_states(
     start_mode: str = "select",
     ref_hist: np.ndarray | None = None,
     ref_size: float | None = None,
+    busy: np.ndarray | None = None,
+    multi: bool = False,
+    blocked: list | None = None,
 ) -> StateResult | None:
     """Plausibelste Zustandsfolge (ruht an Ort k / in der Hand) und daraus die Objektbahn.
 
     start_box: von Hand markierte Box (x, y, w, h) – dann ist der Startort der Ort mit der größten Überlappung.
     start_mode (für Einstellungen nach einem Schnitt): "select" = Startort über die Hand wählen (Standard),
     "hand" = Objekt ist zu Beginn in der Hand, "appearance" = Startort ist der anfangs sichtbare Ort, dessen
-    Farbprofil `ref_hist` am ähnlichsten ist (dasselbe Objekt aus anderer Perspektive)."""
+    Farbprofil `ref_hist` am ähnlichsten ist (dasselbe Objekt aus anderer Perspektive).
+    busy: Frames, in denen die Hand bereits ein anderes Objekt hält (dann kann dieses nicht in der Hand sein).
+    multi: Mehrobjekt-Modus – Stapelorte (Ablegen auf einem anderen Objekt, siehe stack_places), Greifen/Ablegen
+    auch bei nicht erkannter Hand (mit Aufschlag C_UNSEEN_SWITCH), Objekt beginnt nicht in der Hand.
+    blocked: [(Frames, Box)] – Orte, an denen in diesen Frames schon ein anderes Objekt liegt (dort gesperrt)."""
     n = len(dets.t)
     if len(hand) != n:
         raise ValueError("Hand- und Objekterkennung haben unterschiedliche Zeitachsen (gleiche start/end/stride verwenden).")
@@ -246,6 +300,9 @@ def track_object_states(
     places = build_places(dets, n, max_size=MAX_SIZE_HANDS * hsz)  # greifbare Objekte, keine Personen-/Armboxen
     if not places and start_mode != "hand":
         return None
+    dt = float(np.median(np.diff(dets.t))) if n > 1 else 1 / 30
+    if multi:
+        places += stack_places(dets, places, n, max(2, int(round(STACK_MIN_TIME / dt))))
 
     # --- Startort: anfangs vorhanden, Hand nähert sich (bestehende Auswahl wiederverwenden)
     t1 = dets.t[0] + window * max(dets.t[-1] - dets.t[0], 0.1)
@@ -294,7 +351,6 @@ def track_object_states(
         t = dets.frame[m]
         if have[t] and det_dist[m] <= APPEARANCE_MAX and np.linalg.norm(dets.center[m] - grasp_pt[t]) <= 1.2 * o:
             seen_in_hand[t] = True
-    dt = float(np.median(np.diff(dets.t))) if n > 1 else 1 / 30
     w_occ = max(1, int(round(OCCLUSION_WINDOW / dt)))
     w_free = max(1, int(round(OCCUPANCY_WINDOW / dt)))
     kernel = np.ones(2 * w_occ + 1)
@@ -315,15 +371,45 @@ def track_object_states(
     E = np.zeros((n, K + 1))
     for k, p in enumerate(places):
         occluded_ok = near[:, k] & seen_near[:, k]
+        if p.support is not None and p.frames.any():  # Turm schon einmal gesehen und Unterlage noch da (nur anders
+            seen_once = np.arange(n) >= np.argmax(p.frames)  # erkannt) – das aufgesetzte Objekt liegt vermutlich noch
+            occluded_ok |= places[p.support].frames & seen_once
         E[:, k] = np.where(p.frames, 0.0, np.where(occluded_ok, C_OCCLUDED, C_MISSED))
         if k != k0 and (p.frames & ~near[:, k]).sum() * dt < MIN_FREE_VIEW:
             E[:, k] = np.inf  # nie frei sichtbar → kein Ruheort
-    # Ablegen an Ort k: einmalige Kosten je nach Farbabstand; zu unähnliche Orte sind gesperrt
-    enter = np.where(app <= APPEARANCE_MAX, C_SWITCH + W_APPEARANCE * app, np.inf)
+    from vidlearn.video.objects import _iou
+
+    for mask, box in blocked or []:  # dort liegt schon ein anderes Objekt
+        for k, p in enumerate(places):
+            if _iou(p.box, box) > 0.5:
+                E[np.asarray(mask, bool), k] = np.inf
+    # Ablegen an Ort k: einmalige Kosten je nach Farbabstand; zu unähnliche Orte sind gesperrt. Stapelorte zeigen
+    # beide Objekte (gemischtes Farbprofil) – dort zählt nur, dass der Turm erst beim Ablegen entsteht.
+    # Beginnt die Einstellung mit dem Objekt in der Hand (nach einem Schnitt), stammt das Farbprofil aus einer anderen
+    # Perspektive (z. B. schräg statt von oben) – dann kostet der Farbabstand nur, ohne Orte auszuschließen.
+    app_max = np.inf if start_mode == "hand" else APPEARANCE_MAX
+    enter = np.where(app <= app_max, C_SWITCH + W_APPEARANCE * np.minimum(app, APPEARANCE_MAX), np.inf)
+    for k, p in enumerate(places):
+        if p.support is not None:
+            enter[k] = C_SWITCH
     if k0 >= 0:
         enter[k0] = C_SWITCH
     E[:, K] = np.where(seen_in_hand, C_HAND_SEEN, C_HAND_HIDDEN)
     E[~have, K] = C_HAND_HIDDEN
+    if busy is not None:
+        E[np.asarray(busy, bool), K] = np.inf  # Hand hält schon ein anderes Objekt
+    # Wo ist ein Wechsel (Greifen/Ablegen) möglich? Hand am Ort; im Mehrobjekt-Modus auch, solange die Hand nicht
+    # erkannt wird (mit Aufschlag) – verschwindet ein Objekt von A und taucht bei B auf, war es die Hand.
+    unseen = ~have if multi else np.zeros(n, bool)
+    can = near | unseen[:, None]
+    extra = np.where(near, 0.0, C_UNSEEN_SWITCH)
+    can_put, can_take = can.copy(), can.copy()
+    for k, p in enumerate(places):
+        if p.support is not None:  # auf einen Stapel nur ablegen, wenn der Turm in ±1 s zu sehen ist
+            can_put[:, k] &= seen_near[:, k]
+        elif multi:  # nur auf einen freien Ort ablegen / nur aufnehmen, wenn der Ort danach leer ist
+            can_put[:, k] &= before[:, k] < 0.5
+            can_take[:, k] &= after[:, k] < 0.5
 
     # --- Viterbi
     INF = 1e18
@@ -331,23 +417,27 @@ def track_object_states(
     B = np.zeros((n, K + 1), int)
     if k0 >= 0:
         D[0, k0] = E[0, k0]
-        D[0, K] = 10.0 + E[0, K]  # Objekt schon zu Beginn in der Hand: unwahrscheinlich, aber möglich
+        if not multi:
+            D[0, K] = 10.0 + E[0, K]  # Objekt schon zu Beginn in der Hand: unwahrscheinlich, aber möglich
     else:
         D[0, K] = E[0, K]  # nach einem Schnitt: Objekt ist in der Hand
     for t in range(1, n):
         prev = D[t - 1]
         # ruht an k: bleibt (0) oder wird abgelegt (Hand → k, nur wenn Hand dort)
         stay = prev[:K]
-        put = np.where(near[t], prev[K] + enter + W_OCCUPIED * before[t], INF)
+        put = np.where(can_put[t], prev[K] + enter + W_OCCUPIED * before[t] + extra[t], INF)
         D[t, :K] = np.minimum(stay, put) + E[t, :K]
         B[t, :K] = np.where(stay <= put, np.arange(K), K)
         # in der Hand: bleibt oder wird von einem Ort k aufgenommen (nur wenn Hand dort)
-        take = np.where(near[t], prev[:K] + C_SWITCH + W_OCCUPIED * after[t], INF)
+        take = np.where(can_take[t], prev[:K] + C_SWITCH + W_OCCUPIED * after[t] + extra[t], INF)
         j = int(np.argmin(take)) if K else 0
         if K and take[j] < prev[K]:
             D[t, K], B[t, K] = take[j] + E[t, K], j
         else:
             D[t, K], B[t, K] = prev[K] + E[t, K], K
+    best = float(D[-1].min())
+    static = float(E[:, k0].sum()) if k0 >= 0 else np.inf
+    gain = static - best if np.isfinite(static) and best < INF / 2 else 0.0
     state = np.zeros(n, int)
     state[-1] = int(np.argmin(D[-1]))
     for t in range(n - 1, 0, -1):
@@ -386,7 +476,7 @@ def track_object_states(
             "start": dets.meta.get("start"), "end": dets.meta.get("end"), "stride": dets.meta.get("stride")}  # fmt: skip
     track = ObjectTrack(dets.t.copy(), hand.frame_idx.copy(), np.ones(n, bool), boxes, W_, H_, fps, meta, detected, state)
     free = (np.column_stack([p.frames for p in places]) & ~near) if places else np.zeros((n, 0), bool)
-    return StateResult(track, places, k0, events, free, ref_hist, o)
+    return StateResult(track, places, k0, events, free, ref_hist, o, gain=gain)
 
 
 # ---------------------------------------------------------------------------------------------- mehrere Einstellungen
@@ -408,12 +498,15 @@ def track_object_states_shots(
     fps: float,
     ranges: list[tuple[int, int]],
     start_box=None,
+    busy: np.ndarray | None = None,
+    multi: bool = False,
+    blocked: list | None = None,
 ) -> StateResult | None:
     """Zustandsfolge über mehrere Einstellungen (Schnitte). Pro Einstellung eigene Ruheorte (Bildkoordinaten sind nur
     innerhalb einer Einstellung vergleichbar). Fortsetzung über den Schnitt: endet eine Einstellung "in der Hand",
     beginnt die nächste so; sonst am Ort mit dem ähnlichsten Farbprofil (dasselbe Objekt aus anderer Perspektive)."""
     if len(ranges) <= 1:
-        res = track_object_states(dets, hand, video_size, fps, start_box=start_box)
+        res = track_object_states(dets, hand, video_size, fps, start_box=start_box, busy=busy, multi=multi, blocked=blocked)
         if res is not None:
             res.shot_bounds = [(float(dets.t[0]), float(dets.t[-1]))]
         return res
@@ -425,12 +518,14 @@ def track_object_states_shots(
         if sh.valid.sum() < 3:
             parts.append((a, b, None))
             continue
+        kw = {"busy": busy[a:b] if busy is not None else None, "multi": multi,
+              "blocked": [(np.asarray(m)[a:b], box) for m, box in blocked or []]}  # fmt: skip
         if ref_hist is None:  # erste Einstellung mit Objekt
-            r = track_object_states(sd, sh, video_size, fps, start_box=start_box)
+            r = track_object_states(sd, sh, video_size, fps, start_box=start_box, **kw)
         elif last_state == -1:
-            r = track_object_states(sd, sh, video_size, fps, start_mode="hand", ref_hist=ref_hist, ref_size=ref_size)
+            r = track_object_states(sd, sh, video_size, fps, start_mode="hand", ref_hist=ref_hist, ref_size=ref_size, **kw)
         else:
-            r = track_object_states(sd, sh, video_size, fps, start_mode="appearance", ref_hist=ref_hist, ref_size=ref_size)
+            r = track_object_states(sd, sh, video_size, fps, start_mode="appearance", ref_hist=ref_hist, ref_size=ref_size, **kw)
         if r is not None:
             ref_hist = ref_hist if ref_hist is not None else r.ref_hist
             ref_size = r.object_size
@@ -451,7 +546,8 @@ def track_object_states_shots(
         for pl in r.places:
             frames = np.zeros(n, bool)
             frames[a:b] = pl.frames
-            places.append(Place(pl.box, pl.center, pl.size, frames, pl.hist, pl.strength))
+            places.append(Place(pl.box, pl.center, pl.size, frames, pl.hist, pl.strength, None,
+                                pl.support + off if pl.support is not None else None))  # fmt: skip
         st = r.track.state
         state[a:b] = np.where(st >= 0, st + off, -1)
         boxes[a:b] = r.track.boxes
@@ -475,7 +571,223 @@ def track_object_states_shots(
             "stride": dets.meta.get("stride")}  # fmt: skip
     track = ObjectTrack(dets.t.copy(), hand.frame_idx.copy(), np.ones(n, bool), boxes, W, H, fps, meta, detected, state)
     free = np.hstack(free_cols) if free_cols else np.zeros((n, 0), bool)
-    return StateResult(track, places, first.start_place, events, free, first.ref_hist, first.object_size, bounds)
+    gain = float(sum(r.gain for _, _, r in good))
+    return StateResult(track, places, first.start_place, events, free, first.ref_hist, first.object_size, bounds, gain)
+
+
+# ---------------------------------------------------------------------------------------------- mehrere Objekte
+def _complete(res: StateResult, min_carry: float = MIN_CARRY) -> bool:
+    """Mindestens einmal gegriffen, mindestens `min_carry` s getragen und danach abgelegt."""
+    tr = res.track
+    from vidlearn.video.retarget import _runs
+
+    for a, b in _runs(tr.state == -1):
+        if a > 0 and b < len(tr) and tr.t[b] - tr.t[a] >= min_carry:
+            return True
+    return False
+
+
+def _first_grasp(res: StateResult) -> float:
+    return next((te for kind, te, _ in res.events if kind == "greifen"), np.inf)
+
+
+def track_objects(
+    dets: FrameDetections,
+    hand: HandTrack,
+    video_size: tuple[int, int],
+    fps: float,
+    ranges: list[tuple[int, int]] | None = None,
+    max_objects: int = MAX_OBJECTS,
+    min_gain: float = MIN_GAIN,
+) -> list[StateResult]:
+    """Mehrere bewegte Objekte, nacheinander bestimmt. Kandidaten sind die anfangs sichtbaren Orte der ersten
+    Einstellung mit Hand; je Runde wird für jeden Kandidaten die Zustandsfolge berechnet (Stapelorte erlaubt, Hand
+    in den Tragephasen schon gewählter Objekte belegt) und das Objekt mit dem größten Kostenvorteil gegenüber
+    "bleibt liegen" übernommen – solange es vollständig gegriffen und abgelegt wird und der Vorteil mindestens
+    `min_gain` beträgt. Ergebnis nach erstem Greifen sortiert (ohne Verfeinerung der Zeitpunkte)."""
+    from vidlearn.video.objects import _iou
+
+    n = len(dets.t)
+    ranges = list(ranges) if ranges else [(0, n)]
+    a, b = next(((a, b) for a, b in ranges if hand.valid[a:b].sum() >= 3), ranges[0])
+    sd, sh = _slice_dets(dets, a, b), _slice_hand(hand, a, b)
+    places = build_places(sd, b - a, max_size=MAX_SIZE_HANDS * hand_size(sh))
+    early = sd.t <= sd.t[0] + 0.3 * max(sd.t[-1] - sd.t[0], 0.1)
+    cands = sorted((p for p in places if p.frames[early].mean() >= 0.3), key=lambda p: -p.strength)
+    busy = np.zeros(n, bool)
+    blocked: list[tuple[np.ndarray, np.ndarray]] = []  # (Frames, Box): dort liegt ein gewähltes Objekt
+    chosen: list[StateResult] = []
+    used: list[np.ndarray] = []  # Ortsboxen (erste Einstellung) bereits gewählter Objekte
+    for _ in range(max_objects):
+        best = None
+        for p in cands:
+            if any(_iou(p.box, u) > 0.3 for u in used):
+                continue
+            r = track_object_states_shots(dets, hand, video_size, fps, ranges, start_box=p.box, busy=busy, multi=True,
+                                          blocked=blocked)  # fmt: skip
+            if r is None or not _complete(r):
+                continue
+            if best is None or r.gain > best.gain:
+                best = r
+        if best is None or best.gain < min_gain:
+            break
+        chosen.append(best)
+        busy |= best.track.state == -1
+        st = best.track.state
+        t_g = _first_grasp(best)
+        k0 = best.start_place
+        # Bleibt der Startort nach dem Greifen belegt, stand dort ein zweites Objekt (z. B. dahinter, beide als eine
+        # Box erkannt) – dann bleibt er Kandidat und ist während der anfänglichen Ruhe nicht gesperrt.
+        after_g = (dets.t >= t_g) & (dets.t <= t_g + OCCUPANCY_WINDOW)
+        shared = k0 >= 0 and after_g.any() and best.places[k0].frames[after_g].mean() >= 0.5
+        for k in np.unique(st[st >= 0]):
+            mask = st == k
+            if k == k0 and shared:
+                mask = mask & (dets.t > t_g)
+            blocked.append((mask, best.places[k].box))
+        used += [best.places[k].box for k in np.unique(st[a:b][st[a:b] >= 0]) if not (k == k0 and shared)]
+    return sorted(chosen, key=_first_grasp)
+
+
+def _box_at(res: StateResult, te: float, after: bool, window: float = 1.0) -> np.ndarray:
+    """Box des ruhenden Objekts kurz nach (bzw. vor) dem Zeitpunkt te."""
+    tr = res.track
+    m = ((tr.t >= te) & (tr.t <= te + window)) if after else ((tr.t <= te) & (tr.t >= te - window))
+    m &= tr.state >= 0
+    if not m.any():
+        return tr.boxes[min(int(np.searchsorted(tr.t, te)), len(tr) - 1)].astype(float)
+    return np.median(tr.boxes[m], axis=0)
+
+
+def _sits_on(top, below) -> bool:
+    """Objekt `top` steht im Bild auf `below`: waagrecht überlappend, Oberkante darüber, Unterkante zwischen
+    0,8 Objekthöhen über der Oberkante von `below` (Box am Bildrand oder durch den Turm oft verkürzt) und dessen
+    Unterkante (in Schrägsicht steht es auf der Deckfläche, die im Bild unter der Oberkante liegt)."""
+    tx, ty, tw, th = top
+    bx, by, bw, bh = below
+    overlap = max(0.0, min(tx + tw, bx + bw) - max(tx, bx)) / max(min(tw, bw), 1e-9)
+    bottom = ty + th
+    return overlap >= 0.5 and ty < by and by - 0.8 * th <= bottom <= by + 1.1 * bh
+
+
+def _support(results: list[StateResult], i: int, k: int, te: float, level: list[int] | None = None) -> int | None:
+    """Worauf Objekt i beim Ablegen an Ort k gestellt wurde: Index eines anderen Objekts, -1 = auf etwas
+    Unverfolgtem (Stapelort ohne bewegtes Objekt darunter), None = auf dem Tisch. Passen mehrere Objekte (Turm),
+    gilt das oberste."""
+    from vidlearn.task.spec import _iou
+
+    level = level or [0] * len(results)
+    place = results[i].places[k] if k >= 0 else None
+    box_i = _box_at(results[i], te, after=True)
+    others = [j for j in range(len(results)) if j != i]
+
+    def resting(j):
+        tj = results[j].track
+        idx = min(int(np.searchsorted(tj.t, te)), len(tj) - 1)
+        return tj.state[idx] >= 0, tj.boxes[idx]
+
+    if place is not None and place.support is not None:
+        sup = results[i].places[place.support].box
+        hits = [j for j in others if resting(j)[0] and _iou(resting(j)[1], sup) > 0.3]
+        return max(hits, key=lambda j: level[j]) if hits else -1
+    hits = [j for j in others if resting(j)[0] and _sits_on(box_i, _box_at(results[j], te, after=False))]
+    return max(hits, key=lambda j: level[j]) if hits else None
+
+
+def object_steps(results: list[StateResult]) -> list[dict]:
+    """Schrittfolge aus den Zustandsfolgen mehrerer Objekte: je Tragephase {obj, t_grasp, t_release, on,
+    grasp_level, release_level}; on = Index des Objekts, auf das abgelegt wurde (-1 = unverfolgtes Objekt,
+    None = Tisch); level = Anzahl Objekte darunter (0 = auf dem Tisch)."""
+    level = [0] * len(results)
+    evs = sorted((te, 0 if kind == "loslassen" else 1, kind, k, i) for i, r in enumerate(results) for kind, te, k in r.events)
+    steps, open_ = [], {}
+    for te, _, kind, k, i in evs:
+        if kind == "greifen":
+            open_[i] = {"obj": i, "t_grasp": float(te), "t_release": None, "on": None, "grasp_level": level[i],
+                        "release_level": None}  # fmt: skip
+            continue
+        st = open_.pop(i, None) or {"obj": i, "t_grasp": None, "grasp_level": level[i]}
+        on = _support(results, i, k, te, level)
+        level[i] = (level[on] + 1 if on >= 0 else 1) if on is not None else 0
+        st.update(t_release=float(te), on=on, release_level=level[i])
+        steps.append(st)
+    steps += list(open_.values())
+    return sorted(steps, key=lambda s: s["t_grasp"] if s["t_grasp"] is not None else -1.0)
+
+
+def object_names(results: list[StateResult], dets: FrameDetections) -> list[int]:
+    """Objektgruppe (Index in dets.meta["groups"]) je Objekt: Erkennungen am ruhenden Objekt werden nach den
+    Begriffen ihrer Gruppe gezählt; Zuordnung nach dem Anteil je Gruppe (Begriffe, die mehreren Gruppen angehören,
+    zählen nicht)."""
+    groups = dets.meta.get("groups") or [dets.meta.get("prompts", [])]
+    prompts = dets.meta.get("prompts", [])
+    owner = {t: [g for g, terms in enumerate(groups) if t in terms] for t in prompts}
+    S = np.zeros((len(results), len(groups)))
+    for i, r in enumerate(results):
+        tr = r.track
+        for f in np.flatnonzero(tr.state >= 0):
+            for m in np.flatnonzero(dets.frame == f):
+                gs = owner.get(prompts[dets.label[m]], []) if 0 <= dets.label[m] < len(prompts) else []
+                if len(gs) == 1 and _iou_boxes(dets.box[m], tr.boxes[f]) > 0.5:
+                    S[i, gs[0]] += dets.score[m]
+    share = S / np.maximum(S.sum(0, keepdims=True), 1e-9)
+    out = [-1] * len(results)
+    free_g = set(range(len(groups)))
+    for _ in range(min(len(results), len(groups))):
+        cand = [(share[i, g], i, g) for i in range(len(results)) if out[i] < 0 for g in free_g]
+        if not cand:
+            break
+        v, i, g = max(cand)
+        if v <= 0:
+            break
+        out[i] = g
+        free_g.discard(g)
+    rest = sorted(free_g)
+    for i in range(len(results)):  # ohne eindeutige Erkennung: übrige Gruppen der Reihe nach
+        if out[i] < 0:
+            out[i] = rest.pop(0) if rest else min(i, len(groups) - 1)
+    return out
+
+
+def _iou_boxes(a, b) -> float:
+    iw = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    return float(inter / max(a[2] * a[3] + b[2] * b[3] - inter, 1e-9))
+
+
+def combine_objects(results: list[StateResult], groups: list[int], group_names: list[list[str]]) -> ObjectTrack:
+    """Mehrere Objektspuren zu einer ObjectTrack zusammenfassen: state = -1, solange irgendein Objekt in der Hand
+    ist (Greifzustand des Roboters), Box = aktives Objekt (in der Hand, sonst das als Nächstes gegriffene bzw. das
+    zuletzt gegriffene). Die Einzelspuren stehen in obj_state/obj_boxes, Schritte und Namen in meta."""
+    tr0 = results[0].track
+    n, M = len(tr0), len(results)
+    obj_state = np.stack([r.track.state for r in results], 1)
+    obj_boxes = np.stack([r.track.boxes for r in results], 1)
+    obj_det = np.stack([r.track.detected for r in results], 1)
+    in_hand = obj_state == -1
+    grasps = sorted((te, i) for i, r in enumerate(results) for kind, te, _ in r.events if kind == "greifen")
+    active = np.zeros(n, int)
+    for f in range(n):
+        h = np.flatnonzero(in_hand[f])
+        if len(h):
+            active[f] = h[-1]
+            continue
+        nxt = next((i for te, i in grasps if te >= tr0.t[f]), None)
+        active[f] = nxt if nxt is not None else (grasps[-1][1] if grasps else 0)
+    rows = np.arange(n)
+    state = np.where(in_hand.any(1), -1, obj_state[rows, active])
+    names = [group_names[g][0] if 0 <= g < len(group_names) and group_names[g] else f"Objekt {i + 1}" for i, g in enumerate(groups)]
+    if len(set(names)) < len(names):  # gleicher Prompt für mehrere Objekte: durchnummerieren
+        names = [f"{n} {i + 1}" for i, n in enumerate(names)]
+    steps = object_steps(results)
+    events = sorted([(kind, float(te), int(k), i) for i, r in enumerate(results) for kind, te, k in r.events], key=lambda e: e[1])
+    meta = {**tr0.meta, "method": "prompt", "events": events, "steps": steps,
+            "objects": [{"name": names[i], "group": int(groups[i]), "gain": round(float(r.gain), 1),
+                         "start_box": [round(float(v), 1) for v in r.places[r.start_place].box] if r.start_place >= 0 else None}
+                        for i, r in enumerate(results)]}  # fmt: skip
+    return ObjectTrack(tr0.t.copy(), tr0.frame_idx.copy(), np.ones(n, bool), obj_boxes[rows, active].copy(), tr0.width,
+                       tr0.height, tr0.fps, meta, obj_det[rows, active].copy(), state, obj_boxes, obj_state)  # fmt: skip
 
 
 # ---------------------------------------------------------------------------------------------- Zeitpunkte verfeinern

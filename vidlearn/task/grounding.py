@@ -29,7 +29,7 @@ TASK_GOALS = {
 class Grounding:
     task: str
     target: str = "red"
-    goal_kind: str = "zone"  # "zone" (Zielzone, Objekt auf dem Tisch) | "on" (auf dem Bezugsobjekt)
+    goal_kind: str = "zone"  # "zone" (Zielzone, Objekt auf dem Tisch) | "on" (auf dem Bezugsobjekt) | "goal" (obs["goal"])
     ref: str | None = None
     motion_transfer: bool = False  # nur die Bewegung übernommen (Zielrelation des Videos passt nicht zur Aufgabe)
     notes: list = field(default_factory=list)
@@ -46,6 +46,8 @@ class Grounding:
 
     def goal_from_obs(self, obs: dict, cubes) -> np.ndarray:
         """Sollposition der Objektmitte nach dem Ablegen, aus einer Beobachtung (einzeln oder gestapelt (N, …))."""
+        if self.goal_kind == "goal":  # Mehrschritt-Aufgabe: obs["goal"] ist schon die Sollposition der Objektmitte
+            return np.array(obs["goal"], float)
         if self.goal_kind == "zone":
             g = np.array(obs["goal"], float)
             g[..., 2] = CUBE_HALF

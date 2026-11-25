@@ -66,6 +66,8 @@ Roboter oben im Bild – passt zu Draufsicht-Videos), `wrist` (am Greifer).
 .venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_30Grad.mp4 --pitch 30 --preview --compare # Neigung vorgeben
 .venv\Scripts\python scripts\video_to_trajectory.py meinvideo.mp4 --object-prompt "mug,cup"            # anderes Objekt
 .venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_1_Figure.mp4 --object-prompt "action figure,toy figure,figurine,small figurine"
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_16_2_rubics.mp4 --preview --compare # zwei Würfel (automatisch)
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_19_3_rubics_rubics_cylinder.mp4 --object-prompt "toy cube,rubik's cube,puzzle cube,cube / blue rubik's cube / cylinder,soap bubbles"   # verschiedene Objekte: mit "/" trennen
 .venv\Scripts\python scripts\video_to_trajectory.py meinvideo.mp4 --start 2 --end 12 --play            # Ausschnitt + Viewer
 .venv\Scripts\python scripts\video_to_trajectory.py meinvideo.mp4 --object mark                        # Objekt per Maus markieren
 .venv\Scripts\python scripts\play_trajectory.py data\from_video\Video_1.npz                            # später erneut abspielen
@@ -83,6 +85,17 @@ Ablauf:
    - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
      `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
      wichtig: „cube“ allein erkennt den bunten Würfel von oben kaum.
+   - **Mehrere Objekte:** Verschiedene Objekte im Prompt mit `/` trennen, Umschreibungen eines Objekts mit `,`
+     (z. B. `"toy cube,rubik's cube / cylinder,soap bubbles"`). Auch mit *einem* Prompt (z. B. zwei gleichartige
+     Würfel) sucht `--objects auto` (Standard) nach mehreren bewegten Objekten und nimmt sie, sobald mindestens zwei
+     bewegt werden (Namen dann „toy cube 1“, „toy cube 2“); sonst gilt der Ein-Objekt-Pfad. `--objects 1` erzwingt
+     genau ein Objekt, `--objects N` begrenzt die Zahl. Objekte, die der Prompt nicht trifft, werden nicht verfolgt
+     (z. B. das Seifenblasen-Röhrchen mit „cylinder“ allein) – dann den Begriff ergänzen. Ablauf und Ergebnisse
+     siehe Meilenstein 3.2.
+   - **Zwischenergebnisse werden überschrieben:** Ein Lauf mit anderem Prompt ersetzt `<name>_object.npz`, die
+     Roboterbahn `<name>.npz` und die TaskSpec `<name>_task.json` in `data/from_video/` (die Phase-3-Datenmaschine
+     liest diese). `scripts/evaluate_videos.py --only <Video>` stellt die Fassung mit dem Label der Annotation
+     wieder her.
    - **Zustandsfolge mit physikalischen Regeln** (Viterbi über den ganzen Clip): Pro Frame ruht das Objekt an
      einem Ort oder ist in der Hand. Es bewegt sich nur mit der Hand, springt nie zwischen Ruheorten, ein Ort ist
      nach dem Greifen leer und vor dem Ablegen frei, ein Ruheort muss einmal *ohne* Hand sichtbar sein, und das
@@ -128,22 +141,26 @@ Stand mit `Trainings_Videos/` – alles automatisch, ohne `--pitch`:
 
 Liest `Trainings_Videos/Annotations.xml` (Excel „XML-Kalkulationstabelle 2003“ oder CSV; erste Spalte = Videoname,
 Spalten `Aufnahme` und `Ablage` als mm:ss.hh – mehrere Durchgänge in einer Zelle mit `/` getrennt –, optional
-`Label` bzw. `Prompt` (Objektbegriffe, dienen als Prompt) und `Ziel` (frei / neben X / auf X)), lässt die Pipeline
-laufen und schreibt einen Bericht nach `data/eval/` (Markdown, CSV, JSON). Verglichen werden Zeitpunkte,
-Schrittanzahl und Zielrelation (aus der TaskSpec). Stand (17 annotierte Videos):
+`Label` bzw. `Prompt` (Objektbegriffe, dienen als Prompt), `Ziel` (frei / neben X / auf X) und `Schnitt` (Anzahl
+Schnitte); `Label` und `Ziel` ebenfalls je Schritt mit `/` getrennt, ein einzelner Eintrag gilt für alle Schritte).
+Nennt das Label mehrere Objekte, verfolgt die Pipeline sie alle (siehe Phase 3.2). Die Pipeline läuft für jedes
+Video, der Bericht landet in `data/eval/` (Markdown, CSV, JSON). Verglichen werden Zeitpunkte, Schrittanzahl,
+Zielrelation und – bei mehreren Objekten – das Objekt je Schritt. Stand (22 annotierte Videos,
+`data/eval/report_20261124_102618.md`, Labels Stand 24.11.):
 
-| | Abstimmungsset (Video_1–6, 1_Figure, 30Grad) | neue Clips (Video_7–15, vorher nicht gesehen) |
-|---|---|---|
-| Aufnahme: mittlerer Fehler | 0,24 s (88 % innerhalb ±0,5 s) | 0,62 s (62 %), 3 × nicht erkannt |
-| Ablage: mittlerer Fehler | 0,13 s (100 %) | 0,83 s, bei 8 von 11 Schritten nicht erkannt |
-| Simulation | 8 / 8 erfolgreich | 3 / 9 erfolgreich (Kopfhörer, Schlüssel, Actionfigur) |
+| | Video_1–6, 1_Figure, 30Grad | Video_7–15 | Mehrschritt Video_16–20 |
+|---|---|---|---|
+| Aufnahme: mittlerer Fehler | 0,24 s (88 % innerhalb ±0,5 s) | 0,62 s (62 %), 3 von 11 nicht erkannt | 0,84 s (55 %), 2 von 13 nicht erkannt |
+| Ablage: mittlerer Fehler | 0,13 s (100 %) | 0,52 s (50 %), 5 von 11 nicht erkannt | 1,06 s (45 %) – Video_20 verfolgt das falsche Objekt (+5 s) |
+| Simulation (Videobahn) | 8 / 8 | 6 / 9 (vorher 3 / 9) | 4 / 5 (Mehrschritt-Aufgabe, s. u.) |
 
-Die Schwellen wurden am Abstimmungsset eingestellt – erst die neuen Clips zeigen die tatsächliche Verallgemeinerung.
-Hauptursachen dort: In den Mehrperspektiven-Clips (Schrägsicht ↔ Draufsicht, z. B. Controller, Handyverpackung)
-wird die Draufsicht als „Kamerageometrie unbrauchbar“ verworfen (Rollen ±160–173°, Ebenenanteil < 0,6 – für steile
-Draufsichten ist das Rollen aber kein sinnvolles Kriterium), genau dort wird abgelegt; außerdem wird das Ablegen
-systematisch 0,5–1 s zu spät erkannt. Wird die Pipeline daraufhin angepasst, werden diese Clips zum Abstimmungsset
-und es braucht neue Testclips.
+Video_7–15 waren zunächst zurückgehalten (vorher: 3 / 9) und sind inzwischen **Abstimmungsdaten** – es gibt derzeit
+kein ungesehenes Testset; neue Clips sind nötig, bevor man von Verallgemeinerung sprechen kann. Die Mehrperspektiven-
+Clips mit Controller (Schrägsicht ↔ Draufsicht) scheiterten nicht an der Kamerasperre, sondern daran, dass nach dem
+Schnitt das Farbprofil aus der Schrägsicht mit der Draufsicht verglichen wurde – der Ablageort wurde dadurch
+ausgeschlossen. Seit Einstellungen, die mit dem Objekt in der Hand beginnen, Ablageorte nicht mehr nach Farbe sperren,
+gelingen Video_9/10/11. Offen: Video_12 (zweimal bewegtes Spielzeugauto, Ablegen nicht erkannt), Video_14 (vier
+Einstellungen, falscher Startort), Video_15.
 
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
@@ -153,7 +170,7 @@ Objekt sollte etwas Struktur haben (auf einer völlig einfarbigen Fläche fehlen
 vom Objekt wegziehen. Normale Rückkamera verwenden; Selfie-Aufnahmen sind oft gespiegelt (`--mirror`).
 Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungsbedingungen und Urheberrecht beachten).
 
-**Grenzen der aktuellen Version:** ein Objekt pro Clip; eine hantierende Hand pro Einstellung (kein Übergeben
+**Grenzen der aktuellen Version:** mehrere Objekte nur mit Prompt je Objekt (`"a / b / c"`); eine hantierende Hand pro Einstellung (kein Übergeben
 zwischen den Händen); Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
 durchgehend angenommen (Handposition vor = nach dem Schnitt); metrischer Maßstab aus der Handgröße
 (MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
@@ -196,7 +213,10 @@ ohne programmierten Experten. Die Kette hat drei Glieder, jedes mit eigener Mess
 4. **Datenmaschine** (`vidlearn/learn/datagen.py`): jede Videobahn in vielen zufälligen Szenen ausführen, **nur
    Erfolge behalten** – die Simulation filtert falsche Pseudo-Labels. Parallel in 8 Prozessen, ≈ 1 min für 1200 Szenen.
 5. **Policy** (`vidlearn/learn/policy.py`): 20 objektzentrierte Merkmale (Objekt/Ziel/anderes Objekt relativ zum
-   TCP, Greiferöffnung, …), MLP sagt 16 Schritte relativ zum TCP voraus, 8 werden ausgeführt. Reines PyTorch.
+   TCP, Greiferöffnung, …), 16 Schritte relativ zum TCP werden vorhergesagt, 8 ausgeführt. Zwei Köpfe (`--head`):
+   **flow** (Standard) – Flow Matching: Das Netz lernt, Rauschen in einen Aktions-Chunk zu überführen, und erzeugt
+   so *einen* der gezeigten Bewegungsstile (Startrauschen mit Temperatur 0,5, `--temp`); **l1** – Regression, gibt
+   je Zustand eine gemittelte Antwort. Reines PyTorch.
 6. **Auswertung** (`vidlearn/learn/evaluate.py`): Test-Seeds ab 10000 (getrennt von der Datenerzeugung),
    Störungen `push` (Objekt vor dem Greifen 3–5 cm versetzt), `obs_noise` (±5 mm), `start_noise`.
 
@@ -211,37 +231,128 @@ ohne programmierten Experten. Die Kette hat drei Glieder, jedes mit eigener Mess
 - Typischer Fehlermodus der Policy: Sie bringt das Objekt bis knapp ans Ziel, senkt die letzten Millimeter nicht ab
   und **lässt nie los** (in den Daten wird erst losgelassen, wenn das Objekt aufsteht). Das tritt auf, wenn viele
   verschiedene Videostile auf wenige Daten treffen, und beim präzisionskritischen Stapeln (Toleranz 2 cm) – dort
-  schwankt das Ergebnis zwischen Trainingsläufen von 0 % bis 99 %. Deshalb trainiert `run_phase3.py` jede Policy mit
-  mehreren Seeds. Naheliegende Abhilfen: ein multimodaler Policy-Kopf (Flow Matching statt L1-Regression, damit
-  verschiedene Stile nicht gemittelt werden) und gezielte Korrekturdaten am Ablageort.
+  schwankt das Ergebnis zwischen Trainingsläufen von 0 % bis 99 %. Ursache ist der L1-Kopf, der verschiedene Stile
+  mittelt. **Der Flow-Matching-Kopf behebt das** (je 100 ungesehene Szenen; ohne Angabe 1 Trainings-Seed, sonst
+  Mittel und Spanne über 3 Seeds):
+
+  | | L1 (Regression) | Flow, Temperatur 1,0 | **Flow, Temperatur 0,5 (Standard)** |
+  |---|---|---|---|
+  | 11 Videos, 109 Episoden | 30 % | 48 % | 45 % |
+  | 11 Videos, 218 Episoden | 42 % | 76 % | **80 %** |
+  | 11 Videos, 436 Episoden | 61 % | 90 % | **95 %** |
+  | 11 Videos, 1194 Episoden | 94 % (92–97) | 92 % (91–93) | **95 % (91–97)** |
+  | `stack` aus Pick-and-Place-Videos | 51 % (0–99) | 84 % (81–86) | **97 % (94–99)** |
+  | `stack` aus programmiertem Experten | 96 % (94–97) | 70 % (62–82) | 90 % (85–97) |
+
+  Flow Matching braucht für dasselbe Ergebnis etwa ein Drittel der Daten und ist zwischen Trainingsläufen stabil;
+  es ist daher der Standard (`train_policy.py --head l1` für die Regression).
+- **Rausch-Temperatur beim Erzeugen:** Mit vollem Startrauschen (1,0) wird alle 8 Schritte eine neue, stark streuende
+  Stichprobe gezogen; der Greiferwert springt um die Schaltschwelle (Stack-Experte: 15,6 Greiferwechsel je Episode
+  statt 2,1 bei L1), der Würfel fällt unterwegs herunter. Halbes Rauschen (0,5) behebt das (Spalte oben). Ohne
+  Rauschen (0, deterministisch) ist Flow auf den vollen Datensätzen gleichauf bis leicht besser, bei wenigen,
+  vielfältigen Daten meist leicht schlechter (beides innerhalb der Messstreuung); in einem exakt symmetrischen
+  Spielbeispiel (zwei gleich häufige Stile) bleibt es zwischen den Stilen hängen. Eine Hysterese am Greifer hilft
+  nicht. Neuauswertung derselben Policies: `data/experiments/20261123_153722/temperatur.md`.
 
 **Ergebnis** (`run_phase3.py`, 11 Videos, 1200 Szenen je Datensatz, 100 ungesehene Test-Szenen, Policies mit
-3 Trainings-Seeds: Mittel und Spanne; Bericht in `data/experiments/20261122_150203/report.md`):
+3 Trainings-Seeds: Mittel und Spanne; Bericht in `data/experiments/20261123_153722/report.md`, Flow-Werte mit
+Temperatur 0,5 aus `temperatur.md` daneben – dieselben Policies neu ausgewertet):
 
 | Variante | ohne Störung | Objekt versetzt (push) | Posen verrauscht |
 |---|---|---|---|
 | R0 Videobahn unverändert abspielen | 0 % | – | – |
 | R1 objektbezogen umgerechnet, offen abgespielt | 99 % | 10 % | 93 % |
-| Policy aus programmiertem Experten | 96 % (95–97) | 27 % (15–33) | 53 % (35–66) |
+| Policy aus programmiertem Experten, L1 | 96 % (95–97) | 27 % (15–33) | 53 % (35–66) |
+| Policy aus programmiertem Experten, Flow | 96 % (93–100) | 57 % (48–62) | 73 % (58–81) |
 | Policy nur aus den Original-Videobahnen | 0 % | – | – |
-| **Policy aus vermehrten Videodaten** | **94 % (92–97)** | **88 % (84–91)** | **80 % (77–85)** |
+| Policy aus vermehrten Videodaten, L1 | 94 % (92–97) | 88 % (84–91) | 80 % (77–85) |
+| **Policy aus vermehrten Videodaten, Flow** | **95 % (91–97)** | **96 % (93–98)** | **89 % (84–92)** |
 
 - **Übertragen:** 1194 von 1200 umgerechneten Video-Demos gelingen in neuen Szenen (97–100 % je Video).
-- **H1 bestätigt:** Ohne programmierten Experten erreicht die Policy aus 11 Videos fast Expertenniveau; ohne
-  objektbezogene Vermehrung (Original-Bahnen) 0 %.
+- **H1 bestätigt:** Ohne programmierten Experten erreicht die Policy aus 11 Videos Expertenniveau (95 % gegenüber
+  96 %); ohne objektbezogene Vermehrung (Original-Bahnen) 0 %.
 - **H2 bestätigt:** Wird das Objekt vor dem Greifen versetzt, scheitert das Abspielen (10 %), die Policy regelt
-  nach (88 %) – und ist dabei deutlich robuster als die Experten-Policy (27 %): Die verschiedenen menschlichen
-  Bewegungsstile decken mehr Zustände ab als der eine programmierte Ablauf.
-- **H3 nur teilweise:** Mehr Episoden helfen klar (109 → 218 → 436 → 1194: 30 → 42 → 61 → 93 %). Mehr *verschiedene*
-  Videos bei gleich wenigen Episoden (≈ 109) schaden dagegen (1–2 Videos 76–87 %, 8–11 Videos 19–26 %): Die
-  L1-Regression mittelt verschiedene Stile – ein multimodaler Policy-Kopf ist der nächste Schritt.
+  nach (Flow 96 %, L1 88 %) – und ist dabei deutlich robuster als die Experten-Policy (57 % bzw. 27 %): Die
+  verschiedenen menschlichen Bewegungsstile decken mehr Zustände ab als der eine programmierte Ablauf.
+- **H3 teilweise:** Mehr Episoden helfen klar (109 → 218 → 436 → 1194: Flow 45 → 80 → 95 → 95 %, L1 30 → 42 → 61 →
+  94 %). Mehr *verschiedene* Videos bei gleich wenigen Episoden (≈ 109, also immer weniger je Video) schaden dagegen
+  bei beiden Köpfen (Flow 1/2/4/8/11 Videos: 98/91/52/41/27 %, L1: 76/87/39/19/26 %) – Flow fällt später ab. Ein
+  einzelner Stil ist mit 109 Episoden gut abgedeckt, 11 Stile mit je ≈ 10 Episoden nicht. Ob Vielfalt bei
+  ausreichender Menge je Video hilft (z. B. Robustheit), ist damit nicht beantwortet.
 - **Bewegungsübertragung auf `stack`** (Pick-and-Place-Videos, abgelegt auf dem blauen Würfel): offen abgespielt
-  82 %, Policy 51 % mit großer Spanne (0–99 % je Seed), Experte 96 %.
+  82 %, Flow-Policy 97 % (94–99), L1-Policy 51 % mit großer Spanne (0–99 % je Seed); Policies aus dem
+  programmierten Stapel-Experten: L1 96 %, Flow 90 % (85–97).
 
 **Grenzen (Meilenstein 3.1):** ein bewegtes Objekt; in der Simulation steht ein Würfel stellvertretend für jedes
-Objekt; Zustand (Objektposen) statt Bilder; Greifer senkrecht. Nächste Meilensteine: 3.2 mehrstufige Aufgaben aus
-Video ohne Aufgabencode (mehrere Objekte, generische Erfolgsprüfung aus der TaskSpec), 3.3 bildbasierte Policy,
-3.4 RL – Basislinie von Null vs. Feintuning mit Video-Vorwissen, 3.5 Latent-Action-Modell (Ausblick).
+Objekt; Zustand (Objektposen) statt Bilder; Greifer senkrecht.
+
+### Meilenstein 3.2: Mehrstufige Aufgaben aus Video – ohne Aufgabencode
+
+```powershell
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_16_2_rubics.mp4 --preview --compare   # gleichartige Objekte: automatisch
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\Video_19_3_rubics_rubics_cylinder.mp4 `
+    --object-prompt "toy cube,rubik's cube,puzzle cube,cube / blue rubik's cube / cylinder,soap bubbles"
+.venv\Scripts\python scripts\run_multistep.py          # H4-Experiment → data/experiments/<zeit>/multistep.md (≈ 25 min)
+```
+
+**Prompt für mehrere Objekte:** Verschiedenartige Objekte (Würfel und Röhrchen) brauchen je eine Gruppe im Prompt,
+mit `/` getrennt – ohne `/` sucht YOLOE nur nach den Begriffen der einen Gruppe, das Röhrchen wird dann gar nicht
+erkannt. Gleichartige Objekte (zwei Würfel) findet auch ein einzelner Prompt (`--objects auto`, Standard);
+`--objects 1` erzwingt die Ein-Objekt-Auswertung. `evaluate_videos.py` bildet die Gruppen aus der Label-Spalte der
+Annotation (`a / b / c`). Ein Lauf mit anderem Prompt überschreibt die Ergebnisse in `data/from_video/`.
+
+**Verstehen – mehrere Objekte und Stapeln** (`vidlearn/video/object_states.py`): Die bewegten Objekte werden nacheinander bestimmt: Für jeden anfangs sichtbaren Ort wird die
+Zustandsfolge berechnet, übernommen wird das Objekt, dessen Bewegung die Erkennungen am besten erklärt – mit zwei
+Zusatzregeln: Die Hand hält höchstens ein Objekt zugleich, und wo ein schon gewähltes Objekt liegt, kann kein anderes
+liegen. Gestapelte Objekte erkennt YOLOE als *eine* hohe Box; ein „Stapelort“ ist deshalb dort, wo die Box am Ort
+eines Objekts deutlich höher wird (gleiche Unterkante, ≥ 1,4-fache Höhe, nachdem das Objekt allein zu sehen war).
+Greifen und Ablegen sind auch erlaubt, während die Hand nicht erkannt wird (beim hohen Seifenblasen-Röhrchen ragt
+sie über den oberen Bildrand). Ergebnis je Schritt: Objekt, Zeiten, Unterlage („auf Objekt j“) und Stapelebene.
+
+| Video | erkannt | Videobahn in der Simulation |
+|---|---|---|
+| Video_16 (Würfel frei, blauer Würfel darauf) | 2/2 Schritte, „auf“ richtig | gelingt |
+| Video_18 (3er-Turm: blau, bunt, Röhrchen) | 3/3 Schritte, beide „auf“ richtig | scheitert (2. Würfel wird vor dem Greifen 1 cm verschoben) |
+| Video_19 (3er-Turm, Schrägsicht 30°) | 3/3 Schritte, beide „auf“ richtig | **gelingt** |
+| Video_20 (Würfel, Würfel, Brillenetui) | 1/3 – mit Label „glasses case, case“ wird ein falsches Objekt gewählt (mit dem früheren Tippfehler-Label 2/3) | – |
+| Video_17 (Würfel, Röhrchen) | 2/2, „auf“ richtig (mit „soap bubbles“ im Label; mit „cylinder“ allein findet YOLOE das Röhrchen nicht) | gelingt |
+
+**Video → Roboter mit mehreren Schritten** (`retarget.py`, Schrittinfo aus der Objektverfolgung): eine Szene mit
+einem Würfel je Objekt und eine generische Mehrschritt-Aufgabe (`tasks.SpecTask`: Zielscheibe oder „auf Würfel j“ je
+Schritt, Fortschritt der Reihe nach, Erfolg = alle Schritte erreicht und am Ende erfüllt). Damit ein Stapel gelingt,
+genügt die Handposition nicht (Ablegepunkte lagen 4–16 cm neben dem Würfel darunter, Stapeln verlangt 2 cm). Die
+Bahn wird daher an die Schrittfolge angepasst: Ablegen „auf j“ an die aktuelle Lage von j, Höhe je Stapelebene,
+senkrechtes Absenken/Anheben an jedem Greif- und Ablegeereignis (die Hand schwebt oft tief neben dem Turm und zieht
+seitlich weg), Sicherheitsabstand zu allen ruhenden Objekten, nach dem letzten Ablegen nur noch nach oben.
+
+**Handeln – Hypothese H4** (`vidlearn/learn/sequencer.py`, `skills.py`): Die Policy ist eine *Fähigkeit* „bringe
+Objekt X zu Ziel G“, gelernt nur aus **Einzelschritt**-Episoden; die Schrittfolge kommt aus der TaskSpec des Videos,
+ein Sequenzer schaltet weiter, sobald das Schritt-Prädikat erfüllt und losgelassen ist (dazwischen ein festes,
+aufgabenunabhängiges senkrechtes Abheben). Die Fähigkeitsdaten stammen aus den 12 Einzelschritt-Videos
+(objektbezogen umgerechnet) in Szenen, wie Schrittfolgen sie erzeugen: 2–3 Würfel, vorgestapelte Türme (Ablegen auf
+Ebene 2), zufällige Startpose. Behalten werden nur Episoden, die gelingen *und* keinen anderen Würfel verschieben.
+Ergebnis (`data/experiments/20261123_214722/multistep.md`, 3 Trainings-Seeds, je 100 ungesehene Szenen):
+
+| Aufgabe (Herkunft) | Fähigkeit aus Videos + Sequenzer | Experte je Schritt + Sequenzer | Videobahn abspielen |
+|---|---|---|---|
+| 2er-Stapel (Video_16, Video_20) | **71 %** (67–76) | 100 % | 0 % |
+| 3er-Turm (Video_18, Video_19) | **47 %** (42–52), im Mittel 2,7 von 3 Schritten | 99 % | 0 % |
+| zwei Objekte ablegen | **72 %** (68–76) | 100 % | – |
+
+- **H4 bestätigt (mit Abstand zur Obergrenze):** Aus den Videos entstehen neue Mehrschritt-Aufgaben – ohne
+  Aufgabencode, ohne Mehrschritt-Demos und ohne neues Training; die Videobahn selbst passt nur zur Szene des Videos.
+- **Was nötig war** (gemessen auf 30 Szenen): Fähigkeitsdaten nur aus Pick-and-Place- und Stapel-Episoden mit zwei
+  Würfeln → 10 % (2er-Stapel) / 3 % (Turm); vielfältige Szenen → 47 % / 10 %; senkrechtes Abheben beim Schrittwechsel
+  → 57 % / 47 % (direkt nach dem Loslassen steht der Arm tief neben dem abgelegten Würfel – kein Startzustand der
+  Einzelschritt-Daten). Der Experte brauchte dieselbe Lehre: Plan erst inklusive Rückzug beenden (40 % → 100 %).
+- **Hauptfehler jetzt:** Ein früher abgelegter Würfel wird bei einem späteren Schritt angestoßen (Diagnose auf 40
+  Szenen: Turm 18 von 20 Fehlschlägen, zwei ablegen 5 von 9). Ansätze: Abstände zu anderen Objekten stärker in den Daten (mehr Episoden mit nahen
+  Würfeln), RL-Feintuning mit der Schritt-Belohnung aus der TaskSpec (Meilenstein 3.4).
+
+**Grenzen (3.2):** Objekte brauchen einen eigenen Prompt; die Benennung zweier ähnlicher Würfel („bunt“ vs. „blau“)
+über die YOLOE-Klassen ist unzuverlässig (die Identität kommt aus Ort + Farbprofil, nicht aus dem Namen);
+Video_14/15/12 offen; Stellvertreter immer gleich große Würfel. Nächste Meilensteine: 3.3 bildbasierte Policy, 3.4 RL –
+Basislinie von Null vs. Feintuning mit Video-Vorwissen, 3.5 Latent-Action-Modell (Ausblick).
 
 ## Schnittstelle für das Video-Modell: Trajektorienformat
 
@@ -274,7 +385,7 @@ TCP-Tracking-Fehler (Soll ↔ Ist). Der Scripted Expert erreicht 100 % Erfolg be
 vidlearn/sim/scene.py       Szenenaufbau (MjSpec): Panda, Tisch, Würfel, Zielzone, Kameras, TCP-Site
 vidlearn/sim/env.py         Gymnasium-Umgebung TabletopEnv (Steuermodi, Beobachtungen, Viewer, Rendering)
 vidlearn/sim/ik.py          Damped-Least-Squares-IK + Quaternion-Helfer
-vidlearn/sim/tasks.py       Aufgaben: Platzierung, Belohnung, Erfolgskriterium
+vidlearn/sim/tasks.py       Aufgaben: Platzierung, Belohnung, Erfolgskriterium; Mehrschritt-Aufgabe aus einer Beschreibung
 vidlearn/sim/scripted.py    Scripted Expert (Wegpunkte → ee_abs-Trajektorie)
 vidlearn/sim/trajectory.py  Trajektorienformat (.npz), Resampling
 vidlearn/sim/rollout.py     Abspielen + Metriken, MP4-Export
@@ -282,7 +393,7 @@ vidlearn/sim/viz.py         Bahnmarker im Viewer
 vidlearn/video/hands.py     Handerkennung (MediaPipe) → HandTrack, Videozugriff
 vidlearn/video/detector.py  Open-Vocabulary-Objekterkennung per Text-Prompt (YOLOE-26)
 vidlearn/video/objects.py   ObjectTrack, Veränderungserkennung, Markierung, CSRT-Verfolgung
-vidlearn/video/object_states.py  Objektzustände (ruht / in der Hand) per Viterbi mit physikalischen Regeln
+vidlearn/video/object_states.py  Objektzustände (ruht / in der Hand) per Viterbi mit physikalischen Regeln; mehrere Objekte, Stapel
 vidlearn/video/camera.py    Kamerageometrie (MoGe-2): Bildwinkel, Tischebene, Neigung, Drehung Kamera → Tisch
 vidlearn/video/shots.py     Schnitterkennung (PySceneDetect), Kameragruppen (gleiche Kamera wiedererkennen)
 vidlearn/video/pipeline.py  Gesamtablauf als Bibliotheksfunktion (run_video), genutzt von Skripten und Auswertung
@@ -300,6 +411,8 @@ vidlearn/learn/dataset.py   Demo-Datensätze (Speichern/Laden, Teilmengen)
 vidlearn/learn/features.py  Zustandsmerkmale und Aktionsdarstellung der Policy
 vidlearn/learn/policy.py    Policy mit Aktions-Chunks (Training, Agent)
 vidlearn/learn/evaluate.py  Auswertung im geschlossenen Regelkreis, Störungen, Vergleichs-Agenten
+vidlearn/learn/sequencer.py Mehrschritt-Aufgaben: TaskSpec → Sim-Aufgabe, Sequenzer über einer Fähigkeit, Auswertung
+vidlearn/learn/skills.py    Fähigkeitsdaten: Einzelschritte in vielfältigen Szenen (Türme, Startposen), aus Videos
 scripts/                    Kommandozeilen-Werkzeuge (siehe oben)
 tests/                      pytest
 ```
@@ -313,9 +426,8 @@ tests/                      pytest
 
 ## Nächste Phasen
 
-1. **Phase 3.2 – mehrstufige Aufgaben aus Video:** mehrere Objekte im Video verfolgen, Schrittfolge in der TaskSpec,
-   Sim-Aufgabe direkt aus der TaskSpec (Würfel als Stellvertreter, generische Erfolgsprüfung), Sequenzer für die
-   Policy. Dafür hilfreich: Clips mit zwei Objekten nacheinander, 2er-Stapel, 3er-Turm.
+1. **Neue, ungesehene Testclips** – Video_7–15 sind inzwischen Abstimmungsdaten; für Mehrschritt-Aufgaben auch
+   solche mit anderen Objekten/Perspektiven (ungesehene Stapel- und Ablagefolgen).
 2. **Phase 3.3 – bildbasierte Policy** (Front- + Handgelenkkamera), **3.4 – RL** (Basislinie von Null mit spärlicher
    Belohnung vs. Feintuning mit Video-Vorwissen und Belohnung aus der TaskSpec), **3.5 – Latent-Action-Modell**.
 3. Evaluations-Set weiter ausbauen (YouTube, echter Mehrperspektiven-Clip); Objekt-Stellvertreter mit gemessenen

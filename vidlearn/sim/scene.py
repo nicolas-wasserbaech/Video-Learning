@@ -21,6 +21,8 @@ CUBE_COLORS = {
     "red": (0.85, 0.15, 0.15, 1.0),
     "blue": (0.15, 0.35, 0.85, 1.0),
     "yellow": (0.95, 0.8, 0.1, 1.0),
+    "orange": (0.95, 0.5, 0.1, 1.0),
+    "purple": (0.55, 0.25, 0.75, 1.0),
 }
 PREFIX = "panda/"  # Namenspräfix aller Roboterelemente im kompilierten Modell
 ARM_JOINTS = tuple(f"{PREFIX}joint{i}" for i in range(1, 8))
@@ -73,6 +75,7 @@ class SceneConfig:
     cubes: tuple[str, ...] = ("red",)
     target_zone: bool = False  # grüne Zielscheibe auf dem Tisch (Mocap, verschiebbar)
     reach_marker: bool = False  # schwebende Zielkugel für Reach-Aufgaben (Mocap)
+    zones: int = 0  # weitere Zielscheiben "zone_0", "zone_1", … (Mehrschritt-Aufgaben)
 
 
 def lookat_quat(pos, target, up=(0.0, 0.0, 1.0)) -> np.ndarray:
@@ -134,6 +137,18 @@ def build_spec(cfg: SceneConfig = SceneConfig()) -> mujoco.MjSpec:
         zone = world.add_body(name="target_zone", mocap=True, pos=[0.5, 0.2, 0.0])
         zone.add_geom(
             name="target_zone_geom",
+            type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+            size=[0.05, 0.0008, 0],
+            pos=[0, 0, 0.0008],
+            rgba=[0.1, 0.8, 0.2, 0.6],
+            contype=0,
+            conaffinity=0,
+        )
+
+    for i in range(cfg.zones):
+        zone = world.add_body(name=f"zone_{i}", mocap=True, pos=[0.5, 0.2 - 0.12 * i, 0.0])
+        zone.add_geom(
+            name=f"zone_{i}_geom",
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[0.05, 0.0008, 0],
             pos=[0, 0, 0.0008],

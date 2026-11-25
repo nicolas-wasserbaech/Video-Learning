@@ -6,7 +6,9 @@
 
 Die Schritte stammen aus den Greifphasen der Roboterbahn (diese folgen der Objekt-Zustandsfolge). Bezugsobjekte werden
 nach dem Ablegen mit einem breiten Tisch-Vokabular erkannt (YOLOE, wenige Frames, Hand schon weg) – z. B. die
-Computermaus, neben die eine Figur gestellt wird. Gespeichert als <name>_task.json neben der Trajektorie.
+Computermaus, neben die eine Figur gestellt wird. Bei mehreren verfolgten Objekten (Prompt "a / b / c") kommen
+Objekt je Schritt und "auf"-Relationen (Stapeln) aus der Objektverfolgung. Gespeichert als <name>_task.json neben
+der Trajektorie.
 """
 
 from __future__ import annotations
@@ -273,19 +275,33 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
     runs = _runs(acts[:, 7] > 0.5)
     obj = res.obj
     prompt = prompt or (obj.meta.get("prompt") if obj is not None else None) or "object"
-    name = prompt.split(",")[0].strip()
-    objects = [SpecObject(name=name, role="moved")]
+    multi = obj is not None and obj.obj_state is not None and bool(obj.meta.get("steps"))
+    if multi:  # mehrere verfolgte Objekte: Namen aus der Objektgruppe
+        objects = [SpecObject(name=o["name"], role="moved") for o in obj.meta["objects"]]
+        tracks = [obj.single(i) for i in range(obj.n_objects)]
+        infos = [s for s in obj.meta["steps"] if s.get("t_grasp") is not None]
+    else:
+        objects = [SpecObject(name=prompt.split("/")[0].split(",")[0].strip(), role="moved")]
+        tracks, infos = [obj], []
+    n_moved = len(objects)
     notes = []
     t_end = float(res.track.t[-1])
 
+    def info_for(tg):
+        return min(infos, key=lambda s: abs(s["t_grasp"] - tg)) if infos and tg is not None else None
+
     if obj is not None and runs:
-        t_g0 = st[runs[0][0]] if st is not None else None
-        if t_g0 is not None and np.isfinite(t_g0):
-            b0 = obj.boxes[min(int(np.searchsorted(obj.t, t_g0)), len(obj) - 1)]
-            objects[0].size_m = (round(s, 3) if (s := _sizes(res.track, float(np.sqrt(b0[2] * b0[3])))) else None)
+        for i, tri in enumerate(tracks):
+            first = next((s for s, _ in runs if st is not None and np.isfinite(st[s])
+                          and (not multi or (info_for(float(st[s])) or {}).get("obj") == i)), None)  # fmt: skip
+            if first is None:
+                continue
+            t_g0 = float(st[first])
+            b0 = tri.boxes[min(int(np.searchsorted(tri.t, t_g0)), len(tri) - 1)]
+            objects[i].size_m = (round(s, 3) if (s := _sizes(res.track, float(np.sqrt(b0[2] * b0[3])))) else None)
             if video is not None:
                 try:
-                    objects[0].color_rgb = _mean_color(video, max(float(obj.t[0]), t_g0 - 0.3), b0)
+                    objects[i].color_rgb = _mean_color(video, max(float(tri.t[0]), t_g0 - 0.3), b0)
                 except Exception:  # Farbe ist nur Zusatzinformation
                     pass
 
@@ -300,8 +316,18 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
         if e < len(acts):
             disp = [round(float(v), 3) for v in acts[min(e, len(acts) - 1), :2] - acts[s, :2]]
         goal = {"type": "free", "ref": None, "offset_xy": None}
+        info = info_for(tg) if multi else None
+        oi = int(info["obj"]) if info else 0
+        if info and info.get("on") is not None and tr is not None:  # gestapelt (aus der Objektverfolgung)
+            ref = info["on"]
+            if ref < 0:  # Unterlage ist kein bewegtes Objekt
+                objects.append(SpecObject(name="object", role="reference"))
+                ref = len(objects) - 1
+            steps.append(SpecStep(oi, tg, tr, {"type": "on", "ref": int(ref), "offset_xy": [0.0, 0.0]},
+                                  [int(s), int(e) if e < len(acts) else None], disp))  # fmt: skip
+            continue
         if use_context and tr is not None:
-            box = _rest_box_after(obj, tr)
+            box = _rest_box_after(tracks[oi], tr)
             times = _hand_away_times(res.track, box, tr, t_end)
             if times:
                 from vidlearn.video.object_states import hand_size
@@ -314,8 +340,19 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                         frames.append([(d.label, d.box, d.score) for d in detector.detect(rgb)])
                 ref = choose_reference(box, frames, REF_MAX_HANDS * hand_size(res.track))
                 if ref is not None:
-                    objects.append(SpecObject(name=ref["label"], role="reference", box=[round(v, 1) for v in ref["box"]]))
-                    goal = {"type": ref["relation"], "ref": len(objects) - 1, "offset_xy": None,
+                    # ein anderes verfolgtes Objekt? (dann darauf verweisen statt ein neues Bezugsobjekt anzulegen)
+                    same = [j for j, trj in enumerate(tracks) if j != oi and trj is not None
+                            and _iou(trj.boxes[min(int(np.searchsorted(trj.t, tr)), len(trj) - 1)], ref["box"]) > 0.3]  # fmt: skip
+                    if same and any(s2.get("obj") == same[0] and s2.get("t_grasp") is not None and s2["t_grasp"] > tr
+                                    for s2 in infos):  # fmt: skip
+                        ref = None  # Bezugsobjekt wird später selbst bewegt – taugt nicht als Bezug: "frei"
+                    elif same:
+                        ref_idx = same[0]
+                    else:
+                        objects.append(SpecObject(name=ref["label"], role="reference", box=[round(v, 1) for v in ref["box"]]))
+                        ref_idx = len(objects) - 1
+                if ref is not None:
+                    goal = {"type": ref["relation"], "ref": ref_idx, "offset_xy": None,
                             "gap_sizes": round(ref["gap"], 2)}  # fmt: skip
                     try:
                         goal["offset_xy"] = _table_offset(res, tr, box, ref["box"])
@@ -323,9 +360,10 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                         notes.append(f"Versatz zum Bezugsobjekt nicht bestimmbar: {ex}")
             else:
                 notes.append(f"Nach dem Ablegen bei {tr:.1f} s keine freie Sicht – Bezugsobjekt nicht gesucht.")
-        steps.append(SpecStep(0, tg, tr, goal, [int(s), int(e) if e < len(acts) else None], disp))
+        steps.append(SpecStep(oi, tg, tr, goal, [int(s), int(e) if e < len(acts) else None], disp))
     if not use_context:
         notes.append("Ohne Kontext-Erkennung (kein Video/Detektor) – Ablage als 'frei' angenommen.")
     meta = {"task_hint": res.cfg.task, "sim_success": bool(res.sim.success) if res.sim is not None else None,
-            "notes": notes, "prompt": prompt}  # fmt: skip
+            "notes": notes, "prompt": prompt, "moved_objects": n_moved,
+            "object_groups": [o.get("group") for o in obj.meta["objects"]] if multi else None}  # fmt: skip
     return TaskSpec(objects, steps, str(traj.meta.get("source", video or "")), SPEC_VERSION, meta)

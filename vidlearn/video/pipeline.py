@@ -16,16 +16,20 @@ from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import RolloutResult, run_trajectory
 from vidlearn.task.spec import TaskSpec, spec_from_result
 from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
-from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available
+from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available, flat_terms, prompt_groups
 from vidlearn.video.hands import HAND_TRACK_VERSION, HandTrack, extract_hand_track, video_info
 from vidlearn.video.interaction import grip_from_object, grip_from_states
 from vidlearn.video.object_states import (
     FrameDetections,
     apply_hand_choice,
     choose_interacting_hand,
+    MAX_OBJECTS,
+    combine_objects,
     detect_all,
+    object_names,
     refine_events,
     track_object_states_shots,
+    track_objects,
 )
 from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
 from vidlearn.video.retarget import RetargetConfig, RetargetResult, retarget
@@ -37,7 +41,7 @@ MIN_PLANE_INLIERS = 0.6
 MAX_ROLL_DEG = 45.0
 
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
-OBJECT_CACHE_VERSION = 9
+OBJECT_CACHE_VERSION = 13
 
 
 @dataclass
@@ -50,7 +54,8 @@ class PipelineOptions:
     redetect: bool = False
     # Objekt
     object: str = "auto"  # auto | prompt | change | mark | none
-    object_prompt: str = DEFAULT_PROMPT
+    object_prompt: str = DEFAULT_PROMPT  # mehrere Objekte mit "/" trennen, Umschreibungen mit ","
+    max_objects: str = "auto"  # "auto" = mehrere bewegte Objekte auch bei einem Prompt suchen, "1" = genau eins, "N"
     detector_model: str = DEFAULT_MODEL
     object_box: str | None = None
     object_time: float | None = None
@@ -119,8 +124,10 @@ def make_detector(opts):
             raise SystemExit("--object prompt braucht Ultralytics: powershell -ExecutionPolicy Bypass -File setup.ps1")
         return None
     det = OpenVocabDetector(model=opts.detector_model)
-    det.set_prompts(opts.object_prompt.split(","))
-    print(f"Objekterkennung: {opts.detector_model} auf {det.device}, Prompt {det.prompts}")
+    det.groups = prompt_groups(opts.object_prompt)
+    det.set_prompts(flat_terms(det.groups))
+    objs = " | ".join(", ".join(g) for g in det.groups)
+    print(f"Objekterkennung: {opts.detector_model} auf {det.device}, " + (f"{len(det.groups)} Objekte: {objs}" if len(det.groups) > 1 else f"Prompt {det.prompts}"))
     return det
 
 
@@ -131,6 +138,7 @@ def load_or_detect(video: Path, det, cache: Path, opts) -> FrameDetections:
         m = dets.meta
         if _same_range(m, opts) and m.get("prompts") == det.prompts and m.get("model") == det.model_name:
             print(f"Objekterkennung aus Cache: {cache}")
+            dets.meta["groups"] = [list(g) for g in det.groups]  # Gruppierung ändert die Erkennung nicht
             return dets
     print("Objekterkennung auf allen Frames ...")
     dets = detect_all(video, det, start=opts.start, end=opts.end, stride=opts.stride)
@@ -143,11 +151,15 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
     Handspur ggf. mit der Hand, die mit dem Objekt hantiert (pro Einstellung gewählt).
 
     Mit Detektor: Erkennung auf allen Frames → hantierende Hand wählen → Zustandsfolge (ruht / in der Hand) per
-    Viterbi mit physikalischen Regeln → Zeitpunkte lokal verfeinern. Ohne Detektor / ohne Treffer:
-    Veränderungserkennung + CSRT."""
+    Viterbi mit physikalischen Regeln → Zeitpunkte lokal verfeinern. Nennt der Prompt mehrere Objekte ("a / b"),
+    werden die bewegten Objekte nacheinander bestimmt (object_states.track_objects) und zu einer Spur mit
+    Schrittfolge zusammengefasst. Bei nur einem Prompt (z. B. zwei gleichartige Würfel) wird ebenso gesucht
+    (opts.max_objects "auto"), übernommen aber nur, wenn mindestens zwei Objekte bewegt werden – sonst der
+    bewährte Ein-Objekt-Pfad. Ohne Detektor / ohne Treffer: Veränderungserkennung + CSRT."""
     ranges = ranges or [(0, len(track))]
     cache = out.with_name(f"{out.stem}_object.npz")
     wanted = {"object": opts.object, "prompt": opts.object_prompt, "model": opts.detector_model,
+              "max_objects": str(opts.max_objects),
               "version": OBJECT_CACHE_VERSION, "shots": [list(r) for r in (ranges or [(0, len(track))])]}  # fmt: skip
     manual = bool(opts.object_box) or opts.object == "mark"
     if not manual and cache.exists() and not opts.redetect:
@@ -173,6 +185,17 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
         hand_track, choice = choose_interacting_hand(track, dets, ranges)
         if "andere" in choice:
             print("Hantierende Hand je Einstellung: " + ", ".join(choice))
+        n_max = MAX_OBJECTS if str(opts.max_objects) == "auto" else int(opts.max_objects)
+        if (len(det.groups) > 1 or n_max > 1) and not found:
+            # ein Prompt für alle Objekte: nur übernehmen, wenn wirklich mehrere bewegt werden
+            obj = _track_several(video, dets, hand_track, (width, height), fps, ranges, max(n_max, len(det.groups)),
+                                 min_objects=1 if len(det.groups) > 1 else 2)  # fmt: skip
+            if obj is not None:
+                obj.meta.update(wanted, method="Zustände, mehrere Objekte", hand_choice=choice)
+                obj.save(cache)
+                return obj, hand_track
+            if len(det.groups) > 1:
+                print("  Keine bewegten Objekte gefunden – versuche ein einzelnes Objekt.")
         res = track_object_states_shots(dets, hand_track, (width, height), fps, ranges,
                                         start_box=found[0] if found else None)  # fmt: skip
         if res is not None:
@@ -202,6 +225,27 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
     obj.meta.update(wanted, method=method)
     obj.save(cache)
     return obj, track
+
+
+def _track_several(video, dets, hand, size, fps, ranges, max_objects: int = MAX_OBJECTS,
+                   min_objects: int = 1) -> ObjectTrack | None:  # fmt: skip
+    """Mehrere bewegte Objekte verfolgen, Zeitpunkte verfeinern, zu einer Spur mit Schrittfolge zusammenfassen.
+    None, wenn weniger als min_objects bewegte Objekte gefunden werden."""
+    results = track_objects(dets, hand, size, fps, ranges, max_objects=max_objects)
+    if len(results) < max(1, min_objects):
+        return None
+    for r in results:
+        refine_events(video, r, dets, hand=hand)
+    groups = object_names(results, dets)
+    obj = combine_objects(results, groups, dets.meta.get("groups") or [dets.meta.get("prompts", [])])
+    names = [o["name"] for o in obj.meta["objects"]]
+    print(f"Objekte: {len(results)} bewegt – " + ", ".join(names))
+    for k, st in enumerate(obj.meta["steps"]):
+        where = "frei" if st["on"] is None else ("auf unverfolgtem Objekt" if st["on"] < 0 else f"auf '{names[st['on']]}'")
+        tg = f"{st['t_grasp']:5.2f}" if st["t_grasp"] is not None else "  ?  "
+        tr = f"{st['t_release']:5.2f}" if st["t_release"] is not None else "  ?  "
+        print(f"  Schritt {k + 1}: '{names[st['obj']]}' greifen {tg} s, ablegen {tr} s ({where})")
+    return obj
 
 
 def obj_signature(obj) -> list | None:
@@ -289,9 +333,10 @@ def process_track(
         time_scale=opts.time_scale, grip_threshold=opts.grip_threshold_cm / 100 if opts.grip_threshold_cm else None,
         grip_pause=opts.grip_pause, contact_fix=opts.contact_fix,
     )  # fmt: skip
+    steps_info = obj.meta.get("steps") if obj is not None and obj.obj_state is not None else None
     res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera, shots=ranges, cameras=cameras,
-                   groups=groups, skip=skip)  # fmt: skip
-    env = TabletopEnv(task=cfg.task, render_mode=None, max_steps=None)
+                   groups=groups, skip=skip, steps_info=steps_info)  # fmt: skip
+    env = TabletopEnv(task=res.trajectory.meta.get("task_desc") or cfg.task, render_mode=None, max_steps=None)
     env.reset(seed=0, options=res.trajectory.meta.get("scene"))
     frames: list | None = [] if record_camera else None
     sim = run_trajectory(env, res.trajectory, hold_s=1.0, record=frames, record_camera=record_camera or "front")

@@ -40,13 +40,14 @@ def main() -> int:
     ap.add_argument("--render", choices=["human"], help="im MuJoCo-Viewer zuschauen (nacheinander)")
     ap.add_argument("--record", type=Path, help="Episoden nacheinander als Video speichern (.mp4)")
     ap.add_argument("--camera", default="front", help="Kamera für --record")
+    ap.add_argument("--temp", type=float, help="Rausch-Temperatur des flow-Kopfs (Standard: aus der Policy)")
     args = ap.parse_args()
 
     if args.policy:
         from vidlearn.learn.policy import Policy
 
         pol = Policy.load(args.policy)
-        spec, grounding, name = {"kind": "bc", "path": str(args.policy)}, pol.grounding, args.policy.stem
+        spec, grounding, name = {"kind": "bc", "path": str(args.policy), "flow_temp": args.temp}, pol.grounding, args.policy.stem
         task = args.task or pol.grounding.task
     elif args.agent:
         kind, _, video = args.agent.partition(":")

@@ -135,7 +135,36 @@ def test_chunk_labels_and_actions_roundtrip():
 
 
 # ------------------------------------------------------------------ Policy und Auswertung
-def test_policy_learns_demo_chunks_end_to_end(tmp_path):
+def test_flow_head_keeps_two_styles_apart():
+    """Gleiche Beobachtung, zwei Antworten (+a oder −a, je zur Hälfte): Flow Matching erzeugt beide sauber und jede
+    Stichprobe ist in sich stimmig; die L1-Regression kann nur eine Antwort je Zustand geben. Mit Temperatur 0
+    (ohne Startrauschen) landet Flow Matching bei diesen exakt symmetrischen Stilen in der Mitte – deshalb ist der
+    Standard 0,5."""
+    import torch
+
+    from vidlearn.learn.policy import PolicyConfig, fit_arrays
+
+    rng = np.random.default_rng(0)
+    n = 4000
+    x = rng.normal(size=(n, 4)).astype(np.float32)
+    y = (rng.choice([-1.0, 1.0], n)[:, None, None] * np.full((n, 4, 5), 0.1)).astype(np.float32)
+    cfg = dict(horizon=4, steps=1500, batch=256, hidden=128, obs_noise=0.0)
+    flow, _ = fit_arrays(x, y, np.arange(n) // 20, PolicyConfig(head="flow", **cfg), "cpu", progress=False)
+    s = flow.predict(np.repeat(x[:1], 200, 0), torch.Generator().manual_seed(1)).reshape(200, -1)
+    m = s.mean(1)
+    assert 0.3 < (m > 0).mean() < 0.7  # beide Stile kommen vor
+    assert np.abs(m).mean() > 0.06  # kein Mittelwert nahe 0
+    assert ((np.sign(s) == np.sign(m)[:, None]).mean(1) > 0.9).mean() > 0.8  # Stichproben (fast) durchweg stimmig
+    flow.cfg.flow_temp = 0.0
+    d = flow.predict(np.repeat(x[:1], 20, 0), torch.Generator().manual_seed(1)).reshape(20, -1).mean(1)
+    assert np.ptp(d) < 1e-6 and abs(d[0]) < 0.03  # deterministisch, aber gemittelt
+    l1, _ =fit_arrays(x, y, np.arange(n) // 20, PolicyConfig(head="l1", **cfg), "cpu", progress=False)
+    r = l1.predict(np.repeat(x[:1], 200, 0)).reshape(200, -1).mean(1)
+    assert np.ptp(r) < 1e-6  # Regression: immer dieselbe Antwort
+
+
+@pytest.mark.parametrize("head", ["l1", "flow"])
+def test_policy_learns_demo_chunks_end_to_end(tmp_path, head):
     """Training → Speichern/Laden → Agent: Im Startzustand einer gelernten Demo plant der Agent deren nächste Ziele.
     (Ob die Policy im geschlossenen Regelkreis robust ist, misst scripts/run_phase3.py auf vielen Szenen.)"""
     from vidlearn.learn.datagen import generate, make_jobs
@@ -145,17 +174,23 @@ def test_policy_learns_demo_chunks_end_to_end(tmp_path):
     g = ground(None, "pick_place")
     eps, _ = generate(make_jobs("scripted", 1, seed0=5), "pick_place", g, [], workers=1, progress=False)
     save_dataset(tmp_path / "ds", eps, {"name": "eins", "task": "pick_place", "grounding": g.to_dict(), "cubes": ["red", "blue"]})
-    pol, hist = train_policy(load_dataset(tmp_path / "ds"), PolicyConfig(steps=1500, batch=256, hidden=256, obs_noise=0.0),
-                             device="cpu", log_every=500, progress=False)  # fmt: skip
-    assert hist[-1]["train"] < hist[0]["train"] and hist[-1]["train"] < 0.05
+    pol, hist = train_policy(load_dataset(tmp_path / "ds"), PolicyConfig(steps=1500, batch=256, hidden=256, obs_noise=0.0,
+                             head=head), device="cpu", log_every=500, progress=False)  # fmt: skip
+    assert hist[-1]["train"] < hist[0]["train"]
+    if head == "l1":
+        assert hist[-1]["train"] < 0.05
     agent = BCAgent(Policy.load(pol.save(tmp_path / "p.pt")))
+    assert agent.policy.cfg.head == head
     env = TabletopEnv(task="pick_place", max_steps=None)
     obs, _ = env.reset(seed=5)
     agent.reset(env, obs)
     acts = np.array([agent.act(obs) for _ in range(agent.exec_steps)])
     env.close()
     want = eps[0]["target"][: agent.exec_steps, :3]
-    np.testing.assert_allclose(acts[:, :3], want, atol=0.025)  # nach kurzem Training nicht exakt, aber nah
+    # nach kurzem Training nicht exakt, aber nah. Flow Matching passt sich einer einzelnen Demo viel langsamer an als
+    # die Regression (auch nach 4000 Schritten noch ≈ 6 cm Abweichung am Ende des Chunks) – die Präzision im
+    # geschlossenen Regelkreis misst scripts/run_phase3.py, hier geht es um die Kette Training → Datei → Agent.
+    np.testing.assert_allclose(acts[:, :3], want, atol=0.025 if head == "l1" else 0.1)
     assert np.dot(acts[-1, :3] - obs["tcp_pos"], want[-1] - obs["tcp_pos"]) > 0  # gleiche Richtung (Bezugssystem stimmt)
     assert (acts[:, 7] == 0).all()  # Greifer bleibt bei der Anfahrt offen
 

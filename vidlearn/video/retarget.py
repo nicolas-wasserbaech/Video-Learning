@@ -18,6 +18,7 @@ import numpy as np
 
 from vidlearn.sim.ik import topdown_quat
 from vidlearn.sim.scene import CUBE_HALF
+from vidlearn.sim.tasks import SPEC_COLORS, spec_task_desc
 from vidlearn.sim.scripted import waypoints_to_trajectory
 from vidlearn.sim.trajectory import Trajectory
 from vidlearn.video.geometry import Intrinsics, LiftedHand, cam_to_table_rotation, lift_track
@@ -29,11 +30,22 @@ WS_HI = np.array([0.72, 0.32])
 Z_MIN, Z_MAX = 0.015, 0.6
 GRASP_Z = CUBE_HALF + 0.002  # TCP-Höhe beim Greifen (Würfelmitte)
 PLACE_CLEARANCE = 0.006  # TCP etwas über der Ablagehöhe öffnen
+STACK_CLEARANCE = 0.006  # auf einem Stapel öffnen wie auf dem Tisch (eigene Konstante, falls Würfel nachgeben)
 # Sicherheitstrichter: ab CLEAR_R0 seitlichem Versatz zur Objektmitte steigt die Mindesthöhe, ab CLEAR_R1 muss
 # der TCP über der Objektoberkante (Fingerspitzen ragen ~1 cm unter den TCP) bleiben; zwischen CLEAR_R2 und CLEAR_R3
 # läuft die Grenze sanft aus (kein Höhensprung, wenn sich die Hand entfernt).
 CLEAR_R0, CLEAR_R1, CLEAR_R2, CLEAR_R3 = 0.008, 0.02, 0.07, 0.15
+# Mehrere Objekte: Objekte, die gerade weder gegriffen noch abgelegt werden, nur in Fingerreichweite überfliegen
+# (sonst hielte ein Nachbarwürfel in 8 cm Abstand den TCP beim Greifen über Würfelhöhe)
+CLEAR_P0, CLEAR_P1 = 0.05, 0.065
+# beim Tragen ragt der Würfel unter den TCP und seitlich über die Finger hinaus: mehr Abstand zu anderen Objekten
+CLEAR_C0, CLEAR_C1, CARRY_EXTRA_Z = 0.065, 0.085, 0.015
+FINAL_RETREAT = 1.0  # Mehrschritt: nach dem letzten Ablegen nur noch so lange (nach oben) zurückziehen [s]
+V_VERTICAL = 0.15  # Mehrschritt: senkrechtes Absenken vor dem Greifen / Hochziehen nach dem Ablegen [m/s]
+LIFT_H = 0.04  # Mehrschritt: getragenes Objekt nach dem Greifen so weit senkrecht anheben (vor dem Ablegen absenken)
+CARRY_GUARD = 0.4  # so lange nach dem Greifen / vor dem Ablegen gilt der Tragezuschlag noch nicht [s]
 CLEAR_Z = 2 * CUBE_HALF + 0.025
+LEVEL_H = 2 * CUBE_HALF  # Höhe einer Stapelebene (in der Simulation steht ein Würfel für jedes Objekt)
 BORDER_MARGIN = 0.01  # Landmarks so nah am Bildrand (normiert) → Hand abgeschnitten, Tiefe unbrauchbar
 CUT_FIT = 0.25  # an Schnitten: so lange Abschnitte [s] je Seite für die Geradenanpassung
 
@@ -208,6 +220,42 @@ def resting_object_xy(r: np.ndarray, grasp_runs: list[tuple[int, int]]) -> np.nd
     return out
 
 
+def object_timelines(r: np.ndarray, grasp_runs: list[tuple[int, int]], run_obj: list[int], run_levels: list[tuple[int, int]],
+                     static_xy: list | None = None) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:  # fmt: skip
+    """Je Objekt (xy pro Frame, NaN während es getragen wird; Stapelebene pro Frame; aktiv pro Frame): anfangs am
+    ersten Greifpunkt des Objekts, nach jedem Loslassen am Ablegepunkt. Aktiv = in der Lücke vor seiner Tragephase
+    (Anfahrt) bzw. danach (Rückzug) – dort gilt der volle Trichter (senkrecht anfahren/wegziehen); im Rückzug
+    (viertes Element) ohne Ausnahme über der Mitte: nach dem Ablegen nicht wieder tief an das Objekt heran. Sonst
+    passiv (nur Kollisionsabstand). static_xy: nie bewegte Unterlagen (passiv)."""
+    n = len(r)
+    out = []
+    bounds = [0] + [e for _, e in grasp_runs]  # Lücke vor Tragephase k: [Ende k-1, Beginn k)
+    for o in dict.fromkeys(run_obj):
+        runs = [(s, e, lv) for (s, e), oo, lv in zip(grasp_runs, run_obj, run_levels) if oo == o]
+        xy, lvl = np.full((n, 2), np.nan), np.zeros(n)
+        pos, level, t0 = r[runs[0][0], :2], runs[0][2][0], 0
+        for s, e, (_, lr) in runs:
+            xy[t0:s], lvl[t0:s] = pos, level
+            if e >= n:
+                t0 = n
+                break
+            pos, level, t0 = r[e, :2], lr, e
+        xy[t0:], lvl[t0:] = pos, level
+        active, retreat = np.zeros(n, bool), np.zeros(n, bool)
+        for k, ((s, e), oo) in enumerate(zip(grasp_runs, run_obj)):
+            if oo != o:
+                continue
+            active[bounds[k] : s] = True  # Anfahrt zu diesem Objekt
+            if e < n:
+                nxt = grasp_runs[k + 1][0] if k + 1 < len(grasp_runs) else n
+                active[e:nxt] = retreat[e:nxt] = True  # Rückzug
+        retreat &= ~np.concatenate([[False], active[:-1]]) | retreat  # (nur Lesbarkeit: Rückzug ⊂ aktiv)
+        out.append((xy, lvl, active, retreat))
+    for p in static_xy or []:
+        out.append((np.tile(np.asarray(p, float), (n, 1)), np.zeros(n), np.zeros(n, bool), np.zeros(n, bool)))
+    return out
+
+
 def _line_at(ts: np.ndarray, xs: np.ndarray, t: float) -> np.ndarray:
     """Ausgleichsgerade durch (ts, xs) – (N,) und (N, D) – ausgewertet bei t."""
     if len(ts) < 2:
@@ -228,13 +276,17 @@ def retarget(
     cameras: list | None = None,
     groups: list[int] | None = None,
     skip: set[int] | None = None,
+    steps_info: list[dict] | None = None,
 ) -> RetargetResult:
     """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
     ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt.
     camera: geschätzte Kamera (eine Einstellung). shots + cameras: Indexbereiche der Einstellungen auf dem Track
     und je eine Kamera (oder None = pitch/fov aus cfg) – für Videos mit Schnitten. groups: Kameragruppe je
     Einstellung (gleiche Kamera = gleiches Koordinatensystem, keine Verbindung über den Schnitt nötig). skip:
-    Einstellungen ohne brauchbare Kamera – werden ausgelassen und überbrückt."""
+    Einstellungen ohne brauchbare Kamera – werden ausgelassen und überbrückt.
+    steps_info: Mehrschritt-Videos (object_states.object_steps) – je Tragephase {obj, t_grasp, on, grasp_level,
+    release_level}: Höhen beim Greifen/Ablegen je Stapelebene, Sicherheitstrichter um alle ruhenden Objekte, Szene
+    mit einem Würfel je Objekt und Schrittfolge (meta["task_desc"], tasks.SpecTask)."""
     if cfg.task not in ("pick_place", "stack"):
         raise ValueError("task muss 'pick_place' oder 'stack' sein")
     if cfg.orientation not in ("fixed", "yaw"):
@@ -359,11 +411,23 @@ def retarget(
         if note:
             warnings.append(note)
     grasp_runs = _runs(closed)
+    # Mehrschritt: je Tragephase Objekt, Stapelebenen (beim Greifen, beim Ablegen) und Unterlage
+    multi = bool(steps_info) and bool(grasp_runs)
+    if multi:
+        infos = [s for s in steps_info if s.get("t_grasp") is not None]
+        run_info = [min(infos, key=lambda s: abs(s["t_grasp"] - t[a])) if infos else {} for a, _ in grasp_runs]
+        run_obj = [int(i.get("obj", 0)) for i in run_info]
+        run_levels = [(int(i.get("grasp_level") or 0), int(i.get("release_level") or 0)) for i in run_info]
+        run_on = [i.get("on") for i in run_info]
+    else:
+        run_obj = [0] * len(grasp_runs)
+        run_levels = [(0, 0)] * len(grasp_runs)
+        run_on = [None] * len(grasp_runs)
 
     # Szene: Objekt am ersten Greifpunkt, Ziel am letzten Ablegepunkt
     i_g = grasp_runs[0][0] if grasp_runs else None
     i_l = grasp_runs[-1][1] if grasp_runs and grasp_runs[-1][1] < len(closed) else None
-    if len(grasp_runs) > 1:
+    if len(grasp_runs) > 1 and not multi:
         warnings.append(f"{len(grasp_runs)} Greifphasen erkannt – Ziel ist der letzte Ablegepunkt.")
     if i_g is not None and i_l is None:
         warnings.append("Objekt wird bis zum Videoende gehalten (kein Loslassen erkannt).")
@@ -395,6 +459,32 @@ def retarget(
     r = rel + target
     r[:, :2] = np.clip(r[:, :2], WS_LO, WS_HI)
 
+    # --- Mehrschritt: Lagekorrektur. Die Handposition ist zum Stapeln zu ungenau (auf 2 cm genau nötig). Aus der
+    # Schrittfolge ist bekannt, wo jedes Objekt liegt: Ablegen "auf" j → Ablegepunkt = aktuelle Lage von j; erneutes
+    # Greifen eines Objekts → dort, wo es zuletzt abgelegt wurde. Die Korrektur wird zwischen den Ereignissen linear
+    # verteilt (wie die Höhenkorrektur).
+    if multi and cfg.contact_fix:
+        pos_of: dict[int, np.ndarray] = {}
+        idx, corr = [], []
+        for (s, e), o, on in zip(grasp_runs, run_obj, run_on):
+            idx.append(s)
+            corr.append(pos_of[o] - r[s, :2] if o in pos_of else np.zeros(2))
+            pos_of.setdefault(o, r[s, :2].copy())
+            if e >= len(r):
+                break
+            idx.append(e)
+            if on is not None and on >= 0 and on in pos_of:
+                corr.append(pos_of[on] - r[e, :2])
+                pos_of[o] = pos_of[on].copy()
+            else:
+                corr.append(np.zeros(2))
+                pos_of[o] = r[e, :2].copy()
+        corr = np.array(corr)
+        big = np.linalg.norm(corr, axis=1).max() if len(corr) else 0.0
+        r[:, :2] += np.stack([np.interp(np.arange(len(r)), idx, corr[:, j]) for j in (0, 1)], axis=1)
+        if big > 0.03:
+            warnings.append(f"Greif-/Ablegepunkte an die Objektlage angepasst (max. {big * 100:.0f} cm).")
+
     # --- Kontaktkorrektur der Höhe: bei jedem Greifen/Loslassen steht das Objekt auf dem Tisch (bzw. beim letzten
     # Ablegen im Stack-Task auf dem Zielwürfel). Abweichungen (Tiefendrift) werden dazwischen linear ausgeglichen.
     contact_corr = None
@@ -402,10 +492,14 @@ def retarget(
         idx, req = [], []
         for k, (s, e) in enumerate(grasp_runs):
             idx.append(s)
-            req.append(GRASP_Z)
+            req.append(GRASP_Z + LEVEL_H * run_levels[k][0])
             if e < len(r):
                 idx.append(e)
-                req.append(place_z if k == len(grasp_runs) - 1 else GRASP_Z + PLACE_CLEARANCE)
+                if multi:
+                    lv = run_levels[k][1]
+                    req.append(GRASP_Z + LEVEL_H * lv + (STACK_CLEARANCE if lv > 0 else PLACE_CLEARANCE))
+                else:
+                    req.append(place_z if k == len(grasp_runs) - 1 else GRASP_Z + PLACE_CLEARANCE)
         offsets = np.array(req) - r[idx, 2]
         r[:, 2] += np.interp(np.arange(len(r)), idx, offsets)
         contact_corr = float(offsets[np.argmax(np.abs(offsets))])
@@ -438,15 +532,96 @@ def retarget(
     # --- Sicherheitstrichter um das ruhende Objekt: Eine menschliche Hand darf sich seitlich und tief nähern,
     # ein Parallelgreifer würde das Objekt dabei wegschieben. Außerhalb der Tragephasen muss der TCP daher über der
     # Objektoberkante bleiben, solange er nicht über dem Objekt zentriert ist (Anfahren/Wegziehen senkrecht).
+    static_xy = [r[e, :2] for (s, e), on in zip(grasp_runs, run_on) if on == -1 and e < len(r)]  # unverfolgte Unterlagen
     if cfg.clearance and grasp_runs:
         frame_of_grid = np.clip(np.searchsorted(t_rel, tg, side="right") - 1, 0, len(t_rel) - 1)
-        obj_g = resting_object_xy(r, grasp_runs)[frame_of_grid]
-        obj_g[closed_g] = np.nan
-        d = np.linalg.norm(pos_g[:, :2] - obj_g, axis=1)
-        inner = _smoothstep((d - CLEAR_R0) / (CLEAR_R1 - CLEAR_R0))
-        outer = 1.0 - _smoothstep((d - CLEAR_R2) / (CLEAR_R3 - CLEAR_R2))
-        z_safe = np.where(np.isfinite(d), GRASP_Z + inner * outer * (CLEAR_Z - GRASP_Z), -np.inf)
+        if multi:
+            timelines = object_timelines(r, grasp_runs, run_obj, run_levels, static_xy)
+        else:
+            timelines = [(resting_object_xy(r, grasp_runs), np.zeros(len(r)), np.ones(len(r), bool), np.zeros(len(r), bool))]
+        # Mehrere Objekte: Über einem aktiven Objekt zentriert (Greifen/Ablegen) gelten von den übrigen nur die
+        # Kollisionsabstände – sonst höbe der Trichter eines Nachbarwürfels den Griff an.
+        geo = []
+        release_step = np.zeros(len(pos_g), bool)  # erster offener Schritt nach einer Tragephase (dort wird abgelegt)
+        release_step[1:] = closed_g[:-1] & ~closed_g[1:]
+        for xy, lvl, act, ret in timelines:
+            obj_g, lv_g, act_g = xy[frame_of_grid], lvl[frame_of_grid], act[frame_of_grid]
+            if not multi:  # (ein Objekt: während des Tragens kein Trichter)
+                obj_g[closed_g] = np.nan
+            d = np.linalg.norm(pos_g[:, :2] - obj_g, axis=1)
+            inner = np.where(np.isfinite(d), _smoothstep((d - CLEAR_R0) / (CLEAR_R1 - CLEAR_R0)), 1.0)
+            if multi:  # Rückzug: über der Mitte keine Ausnahme mehr (außer im Ablegeschritt selbst)
+                inner = np.where(ret[frame_of_grid] & ~release_step, 1.0, inner)
+            geo.append((d, inner, lv_g, act_g))
+        z_safe = np.full(len(pos_g), -np.inf)
+        carry = np.zeros(len(pos_g), bool)  # getragener Würfel (angehoben) braucht mehr Abstand
+        if multi:
+            guard = int(round(CARRY_GUARD / cfg.dt))
+            for a, b in _runs(closed_g):
+                carry[a + guard : max(a + guard, b - guard)] = True
+        for i, (d, inner, lv_g, act_g) in enumerate(geo):
+            centered_other = np.zeros(len(pos_g))
+            for j, (_, inner_j, _, act_j) in enumerate(geo):
+                if j != i:
+                    centered_other = np.maximum(centered_other, np.where(act_j | carry, 1.0 - inner_j, 0.0))
+            outer = 1.0 - _smoothstep((d - CLEAR_R2) / (CLEAR_R3 - CLEAR_R2))
+            p0, p1 = np.where(carry, CLEAR_C0, CLEAR_P0), np.where(carry, CLEAR_C1, CLEAR_P1)
+            near_p = 1.0 - _smoothstep((d - p0) / (p1 - p0))  # passiv: nur Finger- bzw. Würfelreichweite
+            if multi:  # beim Tragen über diesem Objekt zentriert = darauf ablegen: dann kein Zusatzabstand
+                near_p = np.where(carry, near_p * inner, near_p)
+            zg, zc = GRASP_Z + LEVEL_H * lv_g, CLEAR_Z + LEVEL_H * lv_g + np.where(carry, CARRY_EXTRA_Z, 0.0)
+            full = (1.0 - centered_other) * inner * outer + centered_other * near_p
+            w = np.where(act_g & ~carry, full, near_p)
+            region = np.isfinite(d)
+            if multi:  # mehrere Objekte: außerhalb des Trichters keine Untergrenze (sonst gälte überall die
+                region &= d < np.where(act_g & ~carry, CLEAR_R3, p1)  # Greifhöhe eines gestapelten Objekts)
+            z_safe = np.maximum(z_safe, np.where(region, zg + w * (zc - zg), -np.inf))
         pos_g[:, 2] = np.maximum(pos_g[:, 2], z_safe)
+
+    # --- Mehrschritt: senkrechte Stücke an jedem Greif-/Ablegeereignis (wie der programmierte Experte): vor dem
+    # Greifen senkrecht absenken, danach das Objekt LIFT_H senkrecht anheben; vor dem Ablegen aus LIFT_H senkrecht
+    # absenken, danach hochziehen, bis die Fingerspitzen über dem Objekt sind. Die Hand schwebt sonst oft tief neben
+    # den Objekten und bewegt sich schräg weg – offene Finger oder der getragene Würfel schieben dabei Würfel weg.
+    runs_g = _runs(closed_g)
+    if multi and len(runs_g) == len(run_levels):
+        def vertical(k, stop, step, z_top):
+            # ab Schritt k (Ereignis) in Richtung `step`: xy auf die Ereignisstelle, Höhe monoton; ist die Hand dort
+            # schon seitlich versetzt, aber noch tief, mit V_VERTICAL senkrecht auf z_top – bis z_top erreicht ist
+            center = pos_g[k, :2].copy()
+            z, j = pos_g[k, 2], k + step
+            while 0 <= j < n and j != stop and z < z_top:
+                if np.linalg.norm(pos_g[j, :2] - center) < CLEAR_R1:
+                    z = max(pos_g[j, 2], z)  # zentriert: Bahn der Hand (senkrecht) übernehmen
+                else:
+                    z = min(z_top, max(pos_g[j, 2], z + V_VERTICAL * cfg.dt))
+                pos_g[j] = [*center, z]
+                j += step
+            for m in range(4):  # waagrecht weich zur Handbahn zurück
+                jj = j + m * step
+                if not (0 <= jj < n) or jj == stop:
+                    break
+                a_ = (m + 1) / 5
+                pos_g[jj, :2] = (1 - a_) * center + a_ * pos_g[jj, :2]
+                pos_g[jj, 2] = max(pos_g[jj, 2], z_top)
+
+        for k, ((a, b), (lg, lr)) in enumerate(zip(runs_g, run_levels)):
+            prev_b = runs_g[k - 1][1] if k > 0 else -1
+            vertical(a, prev_b, -1, CLEAR_Z + LEVEL_H * lg)  # rückwärts ab dem Greifen: senkrechte Anfahrt
+            if b < n:  # rückwärts ab dem Ablegen: senkrecht absenken (erst danach, damit es Vorrang hat)
+                vertical(b, a, -1, pos_g[b, 2] + LIFT_H)
+            vertical(a, b, +1, pos_g[a, 2] + LIFT_H)  # vorwärts ab dem Greifen: senkrecht anheben
+            if b < n:
+                nxt = runs_g[k + 1][0] if k + 1 < len(runs_g) else n
+                vertical(b, nxt, +1, CLEAR_Z + LEVEL_H * lr)  # vorwärts ab dem Ablegen: senkrechter Rückzug
+
+    # --- Mehrschritt: nach dem letzten Ablegen nur noch kurz nach oben zurückziehen. Danach verlässt die Hand meist
+    # das Bild (Tiefe unbrauchbar) – ein Abtauchen zum Tisch würde einen gebauten Turm umwerfen.
+    if multi and grasp_runs and grasp_runs[-1][1] < len(closed):
+        k_rel = int(np.searchsorted(tg, t_rel[grasp_runs[-1][1]]))
+        if k_rel < n:
+            pos_g[k_rel:, 2] = np.maximum.accumulate(np.maximum(pos_g[k_rel:, 2], pos_g[k_rel, 2]))
+            n = min(n, k_rel + int(round(FINAL_RETREAT / cfg.dt)) + 1)
+            pos_g, yaw_g, closed_g, src_g = pos_g[:n], yaw_g[:n], closed_g[:n], src_g[:n]
 
     # --- Pausen an Greifereignissen: erst Arm beruhigen (alter Greiferzustand), dann Greifer schalten und halten
     n_settle = int(round(cfg.grip_settle / cfg.dt))
@@ -472,7 +647,36 @@ def retarget(
 
     # --- Szene & Metadaten
     scene = None
-    if i_g is not None and i_l is not None:
+    task_desc = None
+    if multi and i_g is not None:
+        # ein Würfel je Objekt (am ersten Greifpunkt) und je unverfolgter Unterlage; Ziel je Schritt: Zielscheibe am
+        # Ablegepunkt (frei) oder Oberseite des Bezugswürfels (auf)
+        order = list(dict.fromkeys(run_obj))
+        cube_of = {o: i for i, o in enumerate(order)}
+        cubes_xy = [r[next(s for (s, _), oo in zip(grasp_runs, run_obj) if oo == o), :2] for o in order]
+        steps, zones = [], []
+        for (s, e), o, on in zip(grasp_runs, run_obj, run_on):
+            if e >= len(r):
+                continue  # nicht abgelegt
+            if on is None or (on >= 0 and on not in cube_of):
+                steps.append({"obj": cube_of[o], "goal": "zone", "ref": len(zones)})
+                zones.append([float(v) for v in r[e, :2]])
+            elif on == -1:
+                cubes_xy.append(r[e, :2])
+                steps.append({"obj": cube_of[o], "goal": "on", "ref": len(cubes_xy) - 1})
+            else:
+                steps.append({"obj": cube_of[o], "goal": "on", "ref": cube_of[on]})
+        if steps and len(cubes_xy) <= len(SPEC_COLORS):
+            task_desc = spec_task_desc(len(cubes_xy), steps)
+            scene = {"cubes": {SPEC_COLORS[i]: [float(xy[0]), float(xy[1]), 0.0] for i, xy in enumerate(cubes_xy)},
+                     "zones": zones}  # fmt: skip
+            for i in range(len(cubes_xy)):
+                for j in range(i + 1, len(cubes_xy)):
+                    if np.linalg.norm(cubes_xy[i] - cubes_xy[j]) < 0.07:
+                        warnings.append(f"Würfel {i + 1} und {j + 1} starten sehr nah beieinander.")
+        else:
+            warnings.append("Mehrschritt-Szene nicht darstellbar (kein Schritt abgelegt oder zu viele Objekte).")
+    elif i_g is not None and i_l is not None:
         cube_xy, goal_xy = r[i_g, :2], r[i_l, :2]
         if cfg.task == "pick_place":
             scene = {"cubes": {"red": [*map(float, cube_xy), 0.0]}, "goal": [*map(float, goal_xy), 0.0]}
@@ -494,6 +698,9 @@ def retarget(
     }
     if scene is not None:
         meta["scene"] = scene
+    if task_desc is not None:
+        meta["task_desc"] = task_desc
+        meta["task"] = "spec"
     traj = Trajectory("ee_abs", cfg.dt, actions, meta, extras={"source_time": source_time})
 
     report = {
@@ -517,7 +724,8 @@ def retarget(
         "scale_used": cfg.scale * scale_fit,
         "scaled_to_fit": scale_fit < 1.0,
         "contact_correction_cm": contact_corr * 100 if contact_corr is not None else None,
-        "scene": {"cube": r[i_g, :2].tolist(), "goal": r[i_l, :2].tolist()} if scene else None,
+        "scene": {"cube": r[i_g, :2].tolist(), "goal": r[i_l, :2].tolist()} if scene and not task_desc else None,
+        "task_desc": task_desc,
         "steps": len(actions),
         "warnings": warnings,
     }
