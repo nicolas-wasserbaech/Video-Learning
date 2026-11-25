@@ -1,7 +1,8 @@
 """Daten für die Fähigkeit "bringe Objekt X zu Ziel G" in vielfältigen Szenen (Meilenstein 3.2).
 
-Jede Episode ist *ein* Schritt (keine Mehrschritt-Demo): Zielwürfel in eine Zielscheibe oder auf einen anderen Würfel
-– der auch schon auf einem dritten stehen kann (Ablegen auf Ebene 2). Damit die Fähigkeit später in einer
+Jede Episode ist *ein* Schritt (keine Mehrschritt-Demo): Zielwürfel in eine Zielscheibe, *neben* einen anderen Würfel
+(Zielscheibe 6,5–12 cm daneben – "neben X" aus dem Video) oder auf einen anderen Würfel – der auch schon auf einem
+dritten stehen kann (Ablegen auf Ebene 2). Damit die Fähigkeit später in einer
 Schrittfolge funktioniert, variieren die Szenen so, wie es Schrittfolgen mit sich bringen: 2–3 Würfel, vorgestapelte
 Türme, Start des Arms aus einer zufälligen Pose (dort, wo ein vorheriger Schritt geendet hätte). Die Bewegung
 stammt aus den Videobahnen (objektbezogen umgerechnet, segments.transfer); behalten werden nur Episoden, die in der
@@ -29,13 +30,16 @@ from vidlearn.sim.tasks import SPEC_COLORS, spec_task_desc
 from vidlearn.task.grounding import Grounding
 
 SKILL_GROUNDING = Grounding("spec", "red", "goal")
-P_ON, P_TOWER, P_THREE, P_START = 0.5, 0.4, 0.6, 0.6  # Anteile: auf Würfel, davon auf Turm; 3 Würfel; Startpose
+P_ON, P_NEAR, P_TOWER, P_THREE, P_START = 0.4, 0.3, 0.4, 0.6, 0.6  # Anteile: auf Würfel, neben Würfel, davon
+#                                                                     auf Turm; 3 Würfel; zufällige Startpose
+SKILL_DATA_VERSION = 2  # 2: mit "neben"-Episoden (Datensatzordner phase3_skill2_<n>)
 MAX_DISTURB = 0.01  # andere Würfel dürfen sich höchstens so weit bewegen [m]
 
 
 def skill_desc(n_cubes: int, goal: str) -> dict:
-    """Einschritt-Aufgabe: Würfel 0 ("red") in Zielscheibe 0 bzw. auf Würfel 1."""
-    step = {"obj": 0, "goal": "zone"} if goal == "zone" else {"obj": 0, "goal": "on", "ref": 1}
+    """Einschritt-Aufgabe: Würfel 0 ("red") in Zielscheibe 0 bzw. auf Würfel 1 ("near" nutzt die Zielscheibe,
+    die neben Würfel 1 gelegt wird – siehe setup_scene)."""
+    step = {"obj": 0, "goal": "on", "ref": 1} if goal == "on" else {"obj": 0, "goal": "zone"}
     return spec_task_desc(n_cubes, [step])
 
 
@@ -43,9 +47,11 @@ def make_skill_jobs(n: int, n_sources: int, seed0: int = 0) -> list[dict]:
     rng = np.random.default_rng(seed0)
     jobs = []
     for i in range(n):
-        on = rng.random() < P_ON
+        u = rng.random()
+        goal = "on" if u < P_ON else ("near" if u < P_ON + P_NEAR else "zone")
+        on = goal == "on"
         n_cubes = 3 if (rng.random() < P_THREE or (on and rng.random() < P_TOWER)) else 2
-        jobs.append({"seed": seed0 + i, "src": int(rng.integers(n_sources)), "goal": "on" if on else "zone",
+        jobs.append({"seed": seed0 + i, "src": int(rng.integers(n_sources)), "goal": goal,
                      "cubes": n_cubes, "tower": bool(on and n_cubes == 3 and rng.random() < P_TOWER),
                      "start": bool(rng.random() < P_START)})  # fmt: skip
     return jobs
@@ -70,6 +76,20 @@ def setup_scene(env, job: dict, rng) -> dict:
         x2, y2 = cubes[SPEC_COLORS[2]][:2]
         cubes[SPEC_COLORS[1]] = [x2, y2, float(rng.uniform(-0.3, 0.3)), 3 * CUBE_HALF]
         obs, _ = env.reset(seed=job["seed"], options={"cubes": cubes, "zones": env.task.zones[:, :2].tolist()})
+    if job.get("goal") == "near":  # Zielscheibe neben Würfel 1 legen (frei, im Arbeitsbereich)
+        from vidlearn.sim.tasks import NEAR_MIN, WORKSPACE_HI, WORKSPACE_LO
+
+        xy = [env.task.cube_xyz(env.data, i)[:2] for i in range(len(env.task.scene.cubes))]
+        for _ in range(100):
+            ang, dist = rng.uniform(-np.pi, np.pi), rng.uniform(NEAR_MIN, 0.12)
+            t = xy[1] + dist * np.array([np.cos(ang), np.sin(ang)])
+            ok = (t >= WORKSPACE_LO - 0.03).all() and (t <= WORKSPACE_HI + 0.03).all()
+            if ok and all(np.linalg.norm(t - xy[j]) >= 0.08 for j in range(len(xy)) if j != 1):
+                cubes = {c: [*xy[i], 0.0] for i, c in enumerate(env.task.scene.cubes)}
+                obs, _ = env.reset(seed=job["seed"], options={"cubes": cubes, "zones": [t.tolist()]})
+                break
+        else:
+            raise RuntimeError("kein freier Platz neben dem Bezugswürfel")
     if job["start"]:  # wie nach einem vorherigen Schritt: Arm irgendwo über dem Tisch
         p0, q0 = env.tcp_pose()
         target = np.array([rng.uniform(0.35, 0.62), rng.uniform(-0.22, 0.22), rng.uniform(0.1, 0.25)])
@@ -126,7 +146,7 @@ def build_skill_dataset(out: str | Path, video_paths, episodes: int = 2400, seed
             "tower": r["tower"], "start": r["start"], "cubes_n": r["cubes"]} for r in res if r["success"]]  # fmt: skip
     stats: dict[str, dict] = {}
     for r in res:
-        key = "auf Turm" if r["tower"] else ("auf Würfel" if r["goal"] == "on" else "Zielscheibe")
+        key = "auf Turm" if r["tower"] else {"on": "auf Würfel", "near": "neben Würfel"}.get(r["goal"], "Zielscheibe")
         s = stats.setdefault(key, {"tries": 0, "ok": 0, "disturbed": 0})
         s["tries"] += 1
         s["ok"] += int(r["success"])

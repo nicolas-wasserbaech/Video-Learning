@@ -27,7 +27,9 @@ Tipps für eigene Aufnahmen: Kamera fest (Stativ/angelehnt), Hand und Objekt gut
 Kameraneigung und Bildwinkel werden aus dem Bild geschätzt (MoGe-2, Tischebene um das ruhende Objekt);
 --pitch/--fov übersteuern die Schätzung (30 = schräg gegenüber, 90 = senkrecht von oben).
 
-Ausgaben (Standard: data/from_video/<name>...):
+Ausgaben – Ordner: Videos aus Trainings_Videos/ nach data/from_video/ (dort liest die Phase-3-Datenmaschine ihre
+Trainingsquellen), alle anderen Videos nach data/from_video_test/ (Testvideos geraten so nicht ins Training);
+mit --out frei wählbar:
   <name>.npz            Trajektorie (abspielbar mit scripts/play_trajectory.py)
   <name>_hands.npz      Zwischenergebnis der Handerkennung (Cache; mit --redetect neu berechnen)
   <name>_detections.npz Objekterkennung auf allen Frames (Cache)
@@ -43,7 +45,15 @@ import argparse
 import sys
 from pathlib import Path
 
-from vidlearn.paths import VIDEO_OUT_DIR
+from vidlearn.paths import DATA_DIR, VIDEO_OUT_DIR
+
+TEST_OUT_DIR = DATA_DIR / "from_video_test"
+
+
+def default_out(video: Path) -> Path:
+    """Trainingsvideos (Ordner Trainings_Videos) → data/from_video (Quellen der Datenmaschine), sonst → data/from_video_test."""
+    folder = VIDEO_OUT_DIR if Path(video).resolve().parent.name == "Trainings_Videos" else TEST_OUT_DIR
+    return folder / f"{Path(video).stem}.npz"
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import run_trajectory
 from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT
@@ -57,7 +67,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video", type=Path, nargs="?", help="Videodatei (mp4, mov, ...)")
     ap.add_argument("--synthetic", action="store_true", help="synthetische Handbewegung statt Video")
-    ap.add_argument("--out", type=Path, help="Ausgabedatei (.npz)")
+    ap.add_argument("--out", type=Path, help="Ausgabedatei (.npz); Standard: data/from_video/<name>.npz für Videos aus "
+                    "Trainings_Videos/, sonst data/from_video_test/<name>.npz")
     g = ap.add_argument_group("Handerkennung")
     g.add_argument("--hand", default="auto", choices=["auto", "left", "right"], help="auto = Hand mit der meisten Bewegung")
     g.add_argument("--start", type=float, default=0.0, help="Startzeit im Video [s]")
@@ -124,7 +135,8 @@ def main() -> int:
             if not args.video.exists():
                 ap.error(f"Video nicht gefunden: {args.video}")
             name, video = args.video.stem, args.video
-            out = args.out or VIDEO_OUT_DIR / f"{name}.npz"
+            out = args.out or default_out(video)
+            print(f"Ausgaben nach {out.parent}")
             result = run_video(video, out, opts, record_camera=record)
     except ValueError as e:
         print(f"FEHLER: {e}")

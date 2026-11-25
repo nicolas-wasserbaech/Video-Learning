@@ -87,6 +87,8 @@ class RetargetResult:
     frame_aperture: np.ndarray = field(repr=False, default=None)
     frame_robot_pos: np.ndarray = field(repr=False, default=None)
     lifted: LiftedHand = field(repr=False, default=None)
+    # Transformation Kamera → Roboterframe, wie für die Handbahn verwendet (für image_to_robot)
+    frame: dict | None = field(repr=False, default=None)
 
     def format_report(self) -> str:
         r = self.report
@@ -316,6 +318,7 @@ def retarget(
     palm = np.full((n, 3), np.nan)
     aperture = np.full(n, np.nan)
     depths, cut_frac, cam_notes = [], [], []
+    shot_frames: list[dict] = []  # je verwendeter Einstellung: Bildbereich, Intrinsik, Drehung, Versatz
     lifted = None
     prev_tail = None  # (Zeiten, Rohpositionen) am Ende der vorigen Einstellung – für die Verbindung am Schnitt
     prev_si = None  # zuletzt verarbeitete Einstellung (nur direkt anschließende werden extrapoliert verbunden)
@@ -378,6 +381,8 @@ def retarget(
                 offset = prev_tail[1][-1] - raw[0]
         group_offset.setdefault(gid, offset)
         ps += offset
+        shot_frames.append({"a": int(a2), "b": int(b2), "K": (float(K.fx), float(K.fy), float(K.cx), float(K.cy)),
+                            "R": R.copy(), "offset": np.asarray(offset, float).copy()})  # fmt: skip
         tail = ts >= ts[-1] - CUT_FIT
         prev_tail = (ts[tail], raw[tail] + offset)
         prev_si = si
@@ -439,10 +444,11 @@ def retarget(
         anchor = p[i_g].copy()
         mid_xy = 0.5 * (p[i_g, :2] + p[i_l, :2]) if i_l is not None else p[i_g, :2]
         target = np.array([*center, GRASP_Z])
-        rel = p - np.array([*mid_xy, anchor[2]])
+        anchor_vec = np.array([*mid_xy, anchor[2]])
     else:
-        rel = p - np.array([*p[:, :2].mean(0), p[:, 2].min()])
+        anchor_vec = np.array([*p[:, :2].mean(0), p[:, 2].min()])
         target = np.array([*center, 0.08])
+    rel = p - anchor_vec
     # Maßstab nur am aufgabenrelevanten Abschnitt (Greifen bis Loslassen) prüfen; Anfang/Ende der Bewegung
     # (Hand kommt vom Körper der Person) werden stattdessen an den Arbeitsraumrand begrenzt.
     scale_fit = 1.0
@@ -488,6 +494,7 @@ def retarget(
     # --- Kontaktkorrektur der Höhe: bei jedem Greifen/Loslassen steht das Objekt auf dem Tisch (bzw. beim letzten
     # Ablegen im Stack-Task auf dem Zielwürfel). Abweichungen (Tiefendrift) werden dazwischen linear ausgeglichen.
     contact_corr = None
+    contact_idx, contact_off = [], []  # Höhenkorrektur je Ereignis (für die Tischhöhe in image_to_robot)
     if cfg.contact_fix and grasp_runs:
         idx, req = [], []
         for k, (s, e) in enumerate(grasp_runs):
@@ -501,6 +508,7 @@ def retarget(
                 else:
                     req.append(place_z if k == len(grasp_runs) - 1 else GRASP_Z + PLACE_CLEARANCE)
         offsets = np.array(req) - r[idx, 2]
+        contact_idx, contact_off = list(idx), [float(o) for o in offsets]
         r[:, 2] += np.interp(np.arange(len(r)), idx, offsets)
         contact_corr = float(offsets[np.argmax(np.abs(offsets))])
         if abs(contact_corr) > 0.06:
@@ -738,4 +746,68 @@ def retarget(
     f_ap[sl] = aperture
     f_pos = np.full((N, 3), np.nan)
     f_pos[sl] = r
-    return RetargetResult(traj, report, track.t.copy(), f_closed, f_ap, f_pos, lifted)
+    frame = {"first": int(first), "shots": shot_frames, "scale": float(cfg.scale), "anchor": anchor_vec,
+             "scale_fit": float(scale_fit), "target": target, "contact_idx": contact_idx, "contact_off": contact_off,
+             "width": track.width, "height": track.height}  # fmt: skip
+    return RetargetResult(traj, report, track.t.copy(), f_closed, f_ap, f_pos, lifted, frame)
+
+
+def image_to_robot(frame: dict, frame_index: int, uv, height: float = CUBE_HALF) -> np.ndarray | None:
+    """Bildpunkt (u, v) [px] im Videoframe `frame_index` (Index der Handspur) → Position (x, y) im Roboterframe.
+
+    Mit derselben Transformation wie die Handbahn (Kamera und Versatz der Einstellung, Verankerung, Maßstab): Der
+    Sehstrahl wird mit der waagrechten Ebene in `height` über dem Tisch geschnitten (Standard: Würfelmitte – für die
+    Mitte einer Objektbox). Die Tischhöhe folgt der Höhenkorrektur der Bahn (Tiefendrift der Hand). None, wenn der
+    Frame in keiner verwendeten Einstellung liegt oder der Strahl die Ebene nicht trifft."""
+    if not frame or not frame.get("shots"):
+        return None
+    shots = frame["shots"]
+    shot = next((sh for sh in shots if sh["a"] <= frame_index < sh["b"]), None)
+    if shot is None:  # Frame in ausgelassener Einstellung: nächstgelegene Einstellung derselben Bahn
+        shot = min(shots, key=lambda sh: min(abs(frame_index - sh["a"]), abs(frame_index - (sh["b"] - 1))))
+    fx, fy, cx, cy = shot["K"]
+    d_cam = np.array([(uv[0] - cx) / fx, (uv[1] - cy) / fy, 1.0])
+    sf = frame["scale"] * frame["scale_fit"]
+    d_r = (np.asarray(shot["R"]) @ d_cam) * sf
+    o_r = (np.asarray(shot["offset"]) - frame["anchor"]) * frame["scale_fit"] + frame["target"]
+    i = frame_index - frame["first"]
+    drift = float(np.interp(i, frame["contact_idx"], frame["contact_off"])) if frame["contact_idx"] else 0.0
+    z_plane = height - drift  # vor der Höhenkorrektur lag der Tisch um `drift` verschoben
+    if abs(d_r[2]) < 1e-9:
+        return None
+    lam = (z_plane - o_r[2]) / d_r[2]
+    if lam <= 0:
+        return None
+    return (o_r + lam * d_r)[:2]
+
+
+# Ruhende Hindernisse (Bezugsobjekte, die erst nach dem Retargeting bekannt sind): getragener Würfel bzw. offene Finger
+# dürfen sie nicht streifen. Radien so, dass ein Ablegen direkt daneben (tasks.NEAR_MIN = 6,5 cm Mittenabstand) nicht
+# angehoben wird.
+OBST_CARRY = (0.055, 0.065)  # getragen: 5-cm-Würfel neben 5-cm-Würfel + Spiel
+OBST_OPEN = (0.045, 0.06)  # offene Finger
+
+
+def clear_obstacles(actions: np.ndarray, obstacles_xy, dt: float = 0.05) -> tuple[np.ndarray, float]:
+    """ee_abs-Aktionen (T, 8) so anheben, dass sie ruhende Würfel an obstacles_xy nicht streifen: innerhalb eines
+    Zylinders um jedes Hindernis muss der TCP über dessen Oberkante (+ Fingerspitzen bzw. getragener Würfel) bleiben.
+    Die Mindesthöhe wird zeitlich geglättet (kein Sprung). Gibt (Aktionen, größte Anhebung [m]) zurück."""
+    a = np.array(actions, float)
+    if not len(obstacles_xy):
+        return a, 0.0
+    carry = a[:, 7] > 0.5
+    floor = np.full(len(a), -np.inf)
+    for o in obstacles_xy:
+        d = np.linalg.norm(a[:, :2] - np.asarray(o, float)[None], axis=1)
+        r0 = np.where(carry, OBST_CARRY[0], OBST_OPEN[0])
+        r1 = np.where(carry, OBST_CARRY[1], OBST_OPEN[1])
+        w = 1.0 - _smoothstep((d - r0) / (r1 - r0))
+        z = CLEAR_Z + np.where(carry, CARRY_EXTRA_Z, 0.0)
+        floor = np.maximum(floor, np.where(w > 0, GRASP_Z + w * (z - GRASP_Z), -np.inf))
+    # zeitlich glätten: Maximum über ±0,3 s, damit der Arm rechtzeitig steigt und erst danach sinkt
+    k = max(1, int(round(0.3 / dt)))
+    pad = np.pad(floor, k, mode="edge")
+    floor = np.max(np.lib.stride_tricks.sliding_window_view(pad, 2 * k + 1), axis=1)
+    lift = np.maximum(floor - a[:, 2], 0.0)
+    a[:, 2] += lift
+    return a, float(lift.max())

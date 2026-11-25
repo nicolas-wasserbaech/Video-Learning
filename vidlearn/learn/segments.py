@@ -113,6 +113,9 @@ def source_from_trajectory(traj: Trajectory, name: str | None = None) -> SourceD
         if st["goal"] == "zone":
             zx, zy = scene["zones"][st["ref"]][:2]
             place = [zx, zy, CUBE_HALF]
+        elif st["goal"] == "near":  # neben einem ruhenden Bezugswürfel: Ablagepunkt = Bezug + Versatz
+            cx, cy = list(scene["cubes"].values())[st["ref"]][:2]
+            place = [cx + st["offset"][0], cy + st["offset"][1], CUBE_HALF]
         else:
             cx, cy = list(scene["cubes"].values())[st["ref"]][:2]
             place = [cx, cy, 3 * CUBE_HALF]
