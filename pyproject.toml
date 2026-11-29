@@ -29,6 +29,9 @@ detect = [
 # Automatische Kamerageometrie (Neigung, Bildwinkel) aus einem Bild: MoGe-2 (Microsoft, MIT-Lizenz), und
 # Schnitterkennung (PySceneDetect, BSD-3). Beide ziehen eine andere OpenCV-Variante nach – setup.ps1 repariert das.
 geometry = ["moge @ git+https://github.com/microsoft/MoGe.git", "scenedetect>=0.7"]
+# Lokales Bild-Sprach-Modell (Qwen3.5, Apache-2.0) zum Benennen der Objekte ohne Annotation; Gewichte lädt
+# scripts/setup_assets.py einmalig, danach läuft alles offline (vidlearn/video/vlm.py).
+vlm = ["transformers>=5.5", "accelerate>=1.10"]
 
 [tool.setuptools.packages.find]
 include = ["vidlearn*"]

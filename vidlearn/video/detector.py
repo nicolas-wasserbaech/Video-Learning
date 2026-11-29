@@ -13,6 +13,8 @@ Hinweise:
 
 from __future__ import annotations
 
+import re
+
 import contextlib
 import os
 from dataclasses import dataclass
@@ -22,6 +24,10 @@ import numpy as np
 
 from vidlearn.paths import MODEL_DIR
 
+# Getestet (29.11.): yoloe-26l erkennt schwierige Objekte deutlich besser (Messer 0,10 → 0,63, schwarzer Controller
+# 0,20 → 0,44) und ist nur ≈ 27 % langsamer, aber die ganze Kette wird schlechter (Trainingsclips Simulation 75 → 62 %,
+# Schrittanzahl 19 → 14/22; T1–T23 14 → 13/23; nur Set B 4 → 6/16) – die Objektverfolgung ist auf 26s abgestimmt.
+# Daher Standard 26s; 26l per --detector-model wählbar.
 DEFAULT_MODEL = "yoloe-26s-seg.pt"
 # Mehrere Umschreibungen erhöhen die Trefferquote deutlich: "cube" allein erkennt einen bunten Würfel von oben
 # kaum (Score < 0,1), "toy cube" ist in der Schrägansicht stark, "rubik's cube" in der Draufsicht.
@@ -33,6 +39,33 @@ def prompt_groups(prompt: str) -> list[list[str]]:
     "toy cube,rubik's cube / cylinder" → [["toy cube", "rubik's cube"], ["cylinder"]]."""
     groups = [[t.strip() for t in g.split(",") if t.strip()] for g in str(prompt).split("/")]
     return [g for g in groups if g]
+
+
+_SPELLING = [(re.compile(r"\brubi[ck]'?s?\b", re.I), "rubik's")]  # rubics, rubiks, rubik, rubik's
+
+
+def normalize_prompt(prompt: str | None) -> str:
+    """Prompt aufbereiten (für manuelle Läufe und die Auswertung gleich; mehrfach anwendbar): Leerzeichen und
+    Schreibweisen vereinheitlichen ("rubics" → "rubik's"); das erste Würfel-Objekt nutzt den bewährten Würfel-Prompt
+    mit mehreren Umschreibungen (ein einzelner Begriff wie "rubics cube" wird deutlich schlechter erkannt), weitere
+    Würfel behalten ihre eigene Beschreibung (z. B. "blue rubik's cube") – unterschieden werden die Objekte über ihr
+    Farbprofil. Leer → DEFAULT_PROMPT."""
+    groups, have_cube = [], False
+    for part in str(prompt or "").split("/"):
+        terms = []
+        for t in part.split(","):
+            t = " ".join(t.split())
+            for pat, rep in _SPELLING:
+                t = pat.sub(rep, t)
+            if t and t not in terms:
+                terms.append(t)
+        if not terms:
+            continue
+        if any("cube" in t.lower() for t in terms):
+            terms = DEFAULT_PROMPT.split(",") if not have_cube else terms
+            have_cube = True
+        groups.append(",".join(terms))
+    return " / ".join(groups) if groups else DEFAULT_PROMPT
 
 
 def flat_terms(groups: list[list[str]]) -> list[str]:

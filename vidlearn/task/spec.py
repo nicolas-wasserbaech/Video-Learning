@@ -26,11 +26,16 @@ GOAL_NAMES_DE = {"free": "frei", "next_to": "neben", "on": "auf"}
 # Breites Vokabular für Gegenstände auf dem Tisch (nur zum Finden von Bezugsobjekten am Ablageort)
 CONTEXT_PROMPT = (
     "computer mouse,keyboard,laptop,mobile phone,cup,mug,bowl,plate,box,book,bottle,can,glass,pen,remote control,"
-    "toy,toy figure,cube,block,ball,container,basket,tray,lid,notebook,headphones,charger,wallet,keys,coaster"
+    "toy,toy figure,cube,block,ball,container,basket,tray,lid,notebook,headphones,charger,wallet,keys,coaster,"
+    # Unterlagen, auf die gestellt wird (fehlten bei Set B: Schneidebrett, Schwamm)
+    "cutting board,chopping board,sponge,placemat,magazine,folder,napkin,towel"
 )
 REF_MIN_SCORE = 0.25  # schwächere Kontext-Erkennungen ignorieren
 REF_MAX_GAP = 1.5  # Bezugsobjekt: Lücke zwischen den Boxen höchstens so viele Objektgrößen
 REF_MAX_HANDS = 2.5  # größere Boxen (Laptop, Tisch, Person) sind keine Bezugsobjekte – in Handgrößen
+RAISED_MIN, LEVEL_MAX = 0.015, 0.008  # Ablegehöhe über der Greifhöhe [m]: ab RAISED_MIN "erhöht", |h| bis LEVEL_MAX "Tisch"
+SUPPORT_MIN_SIZE = 1.3  # Unterlage: Box mindestens so viel größer als das Objekt (sonst: das Objekt selbst)
+SUPPORT_MIN_SCORE = 0.15  # Mindest-Score einer Unterlage, wenn die Ablegehöhe "erhöht" sagt
 
 
 @dataclass
@@ -41,6 +46,8 @@ class SpecObject:
     color_rgb: list | None = None  # mittlere Farbe (0–255), z. B. für Stellvertreter in der Simulation
     box: list | None = None  # Bildbox beim Ablegen [px] (Nachvollziehbarkeit)
     xy: list | None = None  # Lage auf dem Tisch im Roboterframe [m] (aus der Bildbox projiziert; bewegte: Startlage)
+    half_size: list | None = None  # gemessene halbe Kantenlängen [hx, hy, hz] [m] (z. B. Unterlage), sonst unbekannt
+    yaw: float | None = None  # Drehung um die Hochachse im Roboterframe [rad] (zu half_size)
 
 
 @dataclass
@@ -136,40 +143,71 @@ def relation_from_boxes(obj_box, ref_box) -> str:
     return "on" if on else "next_to"
 
 
-def choose_reference(obj_box, detections: list[list], max_size: float) -> dict | None:
+def _supports(box, obj_box) -> bool:
+    """Könnte `box` die Unterlage des Objekts sein? Deutlich größer, enthält die Mitte der Objekt-Unterkante, ragt
+    unter dem Objekt hervor und ist breiter – eine etwas größere Box des Objekts selbst (Set B: "Tasse neben cup")
+    hat dieselbe Unterkante und zählt nicht."""
+    size, o_size = float(np.sqrt(box[2] * box[3])), float(np.sqrt(obj_box[2] * obj_box[3]))
+    bx, by = obj_box[0] + obj_box[2] / 2, obj_box[1] + obj_box[3]
+    inside = box[0] <= bx <= box[0] + box[2] and box[1] <= by <= box[1] + box[3]
+    below = box[1] + box[3] >= by + 0.1 * obj_box[3]  # Unterlage reicht unter die Objekt-Unterkante
+    wider = box[2] >= 1.2 * obj_box[2]
+    return size >= SUPPORT_MIN_SIZE * o_size and inside and below and wider
+
+
+def choose_reference(obj_box, detections: list[list], max_size: float, raised: bool | None = None,
+                     exclude_labels=()) -> dict | None:  # fmt: skip
     """Bezugsobjekt aus Kontext-Erkennungen mehrerer Frames wählen.
 
     detections: pro Frame eine Liste von (label, box, score). Ignoriert werden schwache, zu große (Laptop, Person)
-    und mit dem Objekt selbst überlappende Erkennungen. Gruppiert über die Frames (IoU), gewählt wird die am
-    häufigsten gesehene Gruppe mit der kleinsten Lücke zum Objekt (höchstens REF_MAX_GAP Objektgrößen)."""
+    und mit dem Objekt selbst überlappende Erkennungen – außer deutlich größeren Boxen, die die Objekt-Unterkante
+    enthalten (mögliche Unterlage, z. B. eine flache Verpackung). Gruppiert über die Frames (IoU), gewählt wird die am
+    häufigsten gesehene Gruppe mit der kleinsten Lücke zum Objekt (höchstens REF_MAX_GAP Objektgrößen).
+    raised: Ablegehöhe aus der Handbahn – True (deutlich über der Greifhöhe): eine Unterlage wird bevorzugt und gilt
+    als "auf"; False (auf Tischhöhe): "auf" ist ausgeschlossen (in Schrägsicht sieht *dahinter* oft wie *darauf* aus);
+    None: nur die Bildgeometrie zählt. exclude_labels: Begriffe des bewegten Objekts selbst (dessen Erkennung unter
+    einem dieser Namen ist kein Bezug)."""
+    exclude = {str(x).strip().lower() for x in exclude_labels}
     o_size = float(np.sqrt(obj_box[2] * obj_box[3]))
     oc = np.array([obj_box[0] + obj_box[2] / 2, obj_box[1] + obj_box[3] / 2])
     groups: list[dict] = []
     for frame in detections:
         for label, box, score in frame:
+            if str(label).strip().lower() in exclude:
+                continue  # das bewegte Objekt selbst
             size = float(np.sqrt(box[2] * box[3]))
             c = np.array([box[0] + box[2] / 2, box[1] + box[3] / 2])
-            if score < REF_MIN_SCORE or size > max_size:
+            support = _supports(box, obj_box)
+            # Unterlage mit passender Ablegehöhe: Geometrie und Höhe sprechen dafür – dann genügt eine schwächere
+            # Erkennung (T20: Verpackung als "mobile phone" mit Score 0,16–0,22)
+            min_score = SUPPORT_MIN_SCORE if (raised and support) else REF_MIN_SCORE
+            if score < min_score or size > max_size:
                 continue
-            if _iou(box, obj_box) > 0.2 or np.linalg.norm(c - oc) < 0.6 * o_size:
+            if not support and (_iou(box, obj_box) > 0.2 or np.linalg.norm(c - oc) < 0.6 * o_size):
                 continue  # das Objekt selbst (unter anderem Namen erkannt)
             gap = _box_gap(box, obj_box) / o_size
             if gap > REF_MAX_GAP:
                 continue
             g = next((g for g in groups if _iou(g["box"], box) > 0.3), None)
             if g is None:
-                groups.append({"labels": {label: score}, "box": list(map(float, box)), "score": score, "gap": gap, "n": 1})
+                groups.append({"labels": {label: score}, "box": list(map(float, box)), "score": score, "gap": gap, "n": 1,
+                               "support": support})  # fmt: skip
             else:
                 g["labels"][label] = max(g["labels"].get(label, 0.0), score)
                 g["n"] += 1
+                g["support"] = g["support"] or support
                 if score > g["score"]:
                     g.update(box=list(map(float, box)), score=score, gap=gap)
     if not groups:
         return None
-    best = min(groups, key=lambda g: (-g["n"], g["gap"]))
+    pool = [g for g in groups if g["support"]] if raised else []
+    best = min(pool or groups, key=lambda g: (-g["n"], g["gap"]))
     label = max(best["labels"], key=best["labels"].get)
+    relation = "on" if (raised and best["support"]) else relation_from_boxes(obj_box, best["box"])
+    if raised is False and relation == "on":
+        relation = "next_to"
     return {"label": label, "box": best["box"], "score": float(best["score"]), "gap": float(best["gap"]),
-            "relation": relation_from_boxes(obj_box, best["box"])}  # fmt: skip
+            "relation": relation}  # fmt: skip
 
 
 # ---------------------------------------------------------------------------------------------- aus der Pipeline
@@ -244,9 +282,11 @@ def _mean_color(video, t: float, box) -> list | None:
     return [int(v) for v in np.median(crop.reshape(-1, 3), axis=0)] if crop.size else None
 
 
-def spec_from_result(res, video: str | Path | None = None, detector=None, prompt: str | None = None) -> TaskSpec:
+def spec_from_result(res, video: str | Path | None = None, detector=None, prompt: str | None = None,
+                     context_extra=None) -> TaskSpec:  # fmt: skip
     """TaskSpec aus einem PipelineResult. Mit `video` + `detector` (OpenVocabDetector) werden Bezugsobjekte am
-    Ablageort gesucht, sonst gilt jede Ablage als 'frei'. Der Detektor bekommt dabei das Kontext-Vokabular."""
+    Ablageort gesucht, sonst gilt jede Ablage als 'frei'. Der Detektor bekommt dabei das Kontext-Vokabular, erweitert um
+    `context_extra` (z. B. Unterlagen und Bezüge, die das lokale Bild-Sprach-Modell genannt hat)."""
     traj = res.retarget.trajectory
     acts = traj.actions
     st = traj.extras.get("source_time")
@@ -286,7 +326,18 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
 
     use_context = video is not None and detector is not None and obj is not None
     if use_context:
-        detector.set_prompts([s.strip() for s in CONTEXT_PROMPT.split(",")])
+        vocab = [t.strip() for t in CONTEXT_PROMPT.split(",")]
+        vocab += [t.strip().lower() for t in context_extra or [] if t and t.strip() and t.strip().lower() not in vocab]
+        detector.set_prompts(list(dict.fromkeys(vocab)))
+    from vidlearn.video.detector import prompt_groups
+
+    groups_p = prompt_groups(prompt) if prompt else []
+
+    def own_terms(i: int) -> set:
+        """Begriffe des bewegten Objekts i (seine Prompt-Gruppe + Name) – dessen Erkennung ist kein Bezug."""
+        g = (obj.meta["objects"][i].get("group") if multi and i < len(obj.meta.get("objects", [])) else 0) if obj else 0
+        terms = set(groups_p[g]) if g is not None and 0 <= g < len(groups_p) else set()
+        return {t.lower() for t in terms} | {objects[i].name.lower()}
     steps = []
     for s, e in runs:
         tg = float(st[s]) if st is not None and np.isfinite(st[s]) else None
@@ -317,7 +368,13 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                     rgb = _read_frame(video, t)
                     if rgb is not None:
                         frames.append([(d.label, d.box, d.score) for d in detector.detect(rgb)])
-                ref = choose_reference(box, frames, REF_MAX_HANDS * hand_size(res.track))
+                from vidlearn.video.retarget import placed_height
+
+                h_up = placed_height(getattr(res.retarget, "frame", None), res.track.t, tg, tr) if tg is not None else None
+                raised = None  # Höhe nur in plausiblen Grenzen verwerten (Tiefendrift der Hand bis über 10 cm)
+                if h_up is not None and -0.01 <= h_up <= 0.10:
+                    raised = True if h_up >= RAISED_MIN else False if abs(h_up) <= LEVEL_MAX else None
+                ref = choose_reference(box, frames, REF_MAX_HANDS * hand_size(res.track), raised, own_terms(oi))
                 if ref is not None:
                     # ein anderes verfolgtes Objekt? (dann darauf verweisen statt ein neues Bezugsobjekt anzulegen)
                     same = [j for j, trj in enumerate(tracks) if j != oi and trj is not None
@@ -332,7 +389,9 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                         ref_idx = len(objects) - 1
                 if ref is not None:
                     goal = {"type": ref["relation"], "ref": ref_idx, "offset_xy": None, "ref_xy": None,
-                            "gap_sizes": round(ref["gap"], 2)}  # fmt: skip
+                            "gap_sizes": round(ref["gap"], 2), "ref_t": round(float(times[0]), 3),
+                            "placed_height": None if h_up is None else round(float(h_up), 3),
+                            "ref_box": [round(float(v), 1) for v in ref["box"]]}  # fmt: skip
                     ref_xy = _project(res, times[0], ref["box"])
                     if ref_xy is not None and e < len(acts):
                         goal["ref_xy"] = ref_xy

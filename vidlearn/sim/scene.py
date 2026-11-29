@@ -76,6 +76,13 @@ class SceneConfig:
     target_zone: bool = False  # grüne Zielscheibe auf dem Tisch (Mocap, verschiebbar)
     reach_marker: bool = False  # schwebende Zielkugel für Reach-Aufgaben (Mocap)
     zones: int = 0  # weitere Zielscheiben "zone_0", "zone_1", … (Mehrschritt-Aufgaben)
+    # halbe Kantenlängen (hx, hy, hz) je Objekt in der Reihenfolge von `cubes`; fehlend/leer = 5-cm-Würfel. So stehen
+    # gemessene Stellvertreter in der Szene, z. B. eine flache Verpackung als Unterlage.
+    sizes: tuple = ()
+
+    def half(self, i: int) -> tuple[float, float, float]:
+        s = self.sizes[i] if i < len(self.sizes) else None
+        return tuple(float(v) for v in s) if s else (CUBE_HALF, CUBE_HALF, CUBE_HALF)
 
 
 def lookat_quat(pos, target, up=(0.0, 0.0, 1.0)) -> np.ndarray:
@@ -120,15 +127,16 @@ def build_spec(cfg: SceneConfig = SceneConfig()) -> mujoco.MjSpec:
     frame = world.add_frame()
     spec.attach(_load_panda(), frame=frame, prefix=PREFIX)
 
-    for color in cfg.cubes:
-        body = world.add_body(name=f"cube_{color}", pos=[0.5, 0.0, CUBE_HALF])
+    for i, color in enumerate(cfg.cubes):
+        half = cfg.half(i)
+        body = world.add_body(name=f"cube_{color}", pos=[0.5, 0.0, half[2]])
         body.add_freejoint(name=f"cube_{color}_joint")
         body.add_geom(
             name=f"cube_{color}_geom",
             type=mujoco.mjtGeom.mjGEOM_BOX,
-            size=[CUBE_HALF] * 3,
+            size=list(half),
             rgba=CUBE_COLORS[color],
-            mass=0.1,
+            mass=max(0.05, 0.1 * (half[0] * half[1] * half[2]) / CUBE_HALF**3),  # Dichte wie der 5-cm-Würfel
             condim=4,
             friction=[1.0, 0.005, 0.0001],
         )

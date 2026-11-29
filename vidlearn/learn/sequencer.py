@@ -50,9 +50,11 @@ def ground_steps(spec) -> tuple[dict, list[str]]:
             continue
         ref = st.goal.get("ref")
         if st.goal_type in ("on", "next_to") and ref is not None:
-            if ref not in cube_of:  # Bezugsobjekt wird nie bewegt: eigener (ruhender) Würfel
+            if ref not in cube_of:  # Bezugsobjekt wird nie bewegt: eigener (ruhender) Würfel bzw. Quader mit Maßen
                 cube_of[ref] = len(cube_of)
-                notes.append(f"Bezugsobjekt '{spec.objects[ref].name}' als ruhender Würfel.")
+                hs = getattr(spec.objects[ref], "half_size", None)
+                notes.append(f"Bezugsobjekt '{spec.objects[ref].name}' als ruhender "
+                             + (f"Quader {2 * hs[0] * 100:.0f} x {2 * hs[1] * 100:.0f} x {2 * hs[2] * 100:.1f} cm." if hs else "Würfel."))  # fmt: skip
             if st.goal_type == "on":
                 steps.append({"obj": cube_of[st.obj], "goal": "on", "ref": cube_of[ref]})
             else:
@@ -64,7 +66,12 @@ def ground_steps(spec) -> tuple[dict, list[str]]:
             steps.append({"obj": cube_of[st.obj], "goal": "zone"})
     if not steps:
         raise ValueError("Kein Schritt mit Ablegen.")
-    return spec_task_desc(len(cube_of), steps), notes
+    sizes = [None] * len(cube_of)
+    for oi, ci in cube_of.items():
+        hs = getattr(spec.objects[oi], "half_size", None)
+        if hs and spec.objects[oi].role == "reference":
+            sizes[ci] = list(hs)
+    return spec_task_desc(len(cube_of), steps, sizes), notes
 
 
 class StepGoal:
@@ -78,27 +85,31 @@ class StepGoal:
 
     def goal_from_obs(self, obs: dict, cubes) -> np.ndarray:
         poses = np.asarray(obs["object_poses"], float)
+        h_obj, h_ref = self.step.get("h_obj", CUBE_HALF), self.step.get("h_ref", CUBE_HALF)  # halbe Höhen
         if self.step["goal"] == "zone":
             z = self.zones[self.step["ref"]]
-            return np.broadcast_to(np.array([z[0], z[1], CUBE_HALF]), poses[..., 0, :3].shape).copy()
+            return np.broadcast_to(np.array([z[0], z[1], h_obj]), poses[..., 0, :3].shape).copy()
         g = poses[..., self.step["ref"], :3].copy()
         if self.step["goal"] == "near":
             g[..., :2] += np.asarray(self.step["offset"], float)
-            g[..., 2] = CUBE_HALF
+            g[..., 2] = h_obj
         else:
-            g[..., 2] += 2 * CUBE_HALF
+            g[..., 2] += h_ref + h_obj
         return g
 
 
 def step_done_obs(obs: dict, step: dict, zones: np.ndarray) -> bool:
-    """Schritt-Prädikat aus der Beobachtung (wie SpecTask.step_done)."""
+    """Schritt-Prädikat aus der Beobachtung (wie SpecTask.step_done; bei einer größeren Unterlage zählt "tol" –
+    waagrechte Toleranz als Kreis mit dem kleineren Wert aus SpecTask.on_tolerance)."""
     poses = np.asarray(obs["object_poses"], float)
     p = poses[step["obj"], :3]
+    h_obj, h_ref = step.get("h_obj", CUBE_HALF), step.get("h_ref", CUBE_HALF)
     if step["goal"] in ("zone", "near"):
         z = StepGoal(step, zones).goal_from_obs(obs, None)
-        return bool(np.linalg.norm(p[:2] - z[:2]) < ZONE_TOL and p[2] < CUBE_HALF + Z_TOL)
+        return bool(np.linalg.norm(p[:2] - z[:2]) < ZONE_TOL and p[2] < h_obj + Z_TOL)
     r = poses[step["ref"], :3]
-    return bool(np.linalg.norm(p[:2] - r[:2]) < ON_TOL and abs(p[2] - r[2] - 2 * CUBE_HALF) < Z_TOL)
+    tol = step.get("tol", ON_TOL)
+    return bool(np.linalg.norm(p[:2] - r[:2]) < tol and abs(p[2] - r[2] - h_ref - h_obj) < Z_TOL)
 
 
 # ---------------------------------------------------------------------------------------------- Agenten
@@ -118,8 +129,14 @@ class SequenceAgent:
             self.generator = torch.Generator()
 
     def reset(self, env, obs) -> None:
-        self.steps = [{"obj": o, "goal": g, "ref": r, "offset": env.task.near.get(k, (None,))[0]}
-                      for k, (o, g, r) in enumerate(env.task.steps)]  # fmt: skip
+        task = env.task
+        self.steps = []
+        for k, (o, g, r) in enumerate(task.steps):
+            st = {"obj": o, "goal": g, "ref": r, "offset": task.near.get(k, (None,))[0], "h_obj": float(task.half(o)[2])}
+            if g == "on":
+                st["h_ref"] = float(task.half(r)[2])
+                st["tol"] = float(min(task.on_tolerance(o, r)))
+            self.steps.append(st)
         self.zones = env.task.zones.copy()
         self.cubes = env.task.scene.cubes
         self.env = env
@@ -206,6 +223,10 @@ def make_seq_agent(spec: dict):
         if spec.get("flow_temp") is not None:
             pol.cfg.flow_temp = float(spec["flow_temp"])
         return SequenceAgent("bc", pol)
+    if kind == "seq_bc_res":  # Fähigkeit + gelernte Korrektur (learn/rl.py)
+        from vidlearn.learn.rl import load_residual_agent
+
+        return load_residual_agent(spec["path"], spec["residual"])
     if kind == "seq_scripted":
         return SequenceAgent("scripted")
     if kind == "replay":
@@ -216,8 +237,19 @@ def make_seq_agent(spec: dict):
 
 
 # ---------------------------------------------------------------------------------------------- Auswertung
-def run_spec_episode(env, agent, seed: int, max_steps: int, hold: int = 20) -> dict:
-    obs, info = env.reset(seed=seed)
+def jitter_scene(scene: dict, seed: int, xy: float = 0.01, yaw: float = 0.1) -> dict:
+    """Nachgestellte Video-Szene leicht verrauscht (Objektlagen ±xy [m], Drehung ±yaw [rad], je Seed anders) – die
+    Rekonstruktion aus dem Video ist ohnehin nur auf etwa einen Zentimeter genau."""
+    rng = np.random.default_rng(seed)
+    cubes = {}
+    for c, v in scene["cubes"].items():
+        v = list(v) + [0.0] * (3 - len(v))
+        cubes[c] = [v[0] + rng.normal(0, xy), v[1] + rng.normal(0, xy), v[2] + rng.normal(0, yaw), *v[3:]]
+    return {**scene, "cubes": cubes}
+
+
+def run_spec_episode(env, agent, seed: int, max_steps: int, hold: int = 20, scene: dict | None = None) -> dict:
+    obs, info = env.reset(seed=seed, options=jitter_scene(scene, seed) if scene else None)
     agent.reset(env, obs)
     streak, steps = 0, 0
     for t in range(max_steps):
@@ -233,36 +265,52 @@ def run_spec_episode(env, agent, seed: int, max_steps: int, hold: int = 20) -> d
 _S: dict = {}
 
 
-def _sinit(desc: dict, agent_spec: dict, max_steps: int) -> None:
+def _sinit(desc: dict, agent_spec: dict, max_steps: int, scene: dict | None = None) -> None:
     import torch
 
     torch.set_num_threads(1)
     _S["env"] = TabletopEnv(task=desc, control_mode="ee_abs", max_steps=None)
     _S["agent"] = make_seq_agent(agent_spec)
     _S["max_steps"] = max_steps
+    _S["scene"] = scene
 
 
 def _srun(seed: int) -> dict:
-    return run_spec_episode(_S["env"], _S["agent"], seed, _S["max_steps"])
+    return run_spec_episode(_S["env"], _S["agent"], seed, _S["max_steps"], scene=_S.get("scene"))
 
 
 def evaluate_spec(name: str, agent_spec: dict, desc: dict, n: int = 100, seed0: int = 10000, workers: int | None = None,
-                  max_steps: int | None = None):  # fmt: skip
-    """Agent auf n ungesehenen, zufälligen Szenen der Mehrschritt-Aufgabe `desc` (parallel)."""
+                  max_steps: int | None = None, scene: dict | None = None):  # fmt: skip
+    """Agent auf n ungesehenen, zufälligen Szenen der Mehrschritt-Aufgabe `desc` (parallel). Mit `scene` (nachgestellte
+    Video-Szene, reset-Optionen) stattdessen n leicht verrauschte Fassungen dieser Szene (jitter_scene)."""
     from vidlearn.learn.evaluate import EvalResult, wilson
 
     max_steps = max_steps or 250 * len(desc["steps"])
     workers = workers or max(1, min(8, (os.cpu_count() or 2) - 2))
     seeds = [seed0 + i for i in range(n)]
     if workers == 1:
-        _sinit(desc, agent_spec, max_steps)
+        _sinit(desc, agent_spec, max_steps, scene)
         eps = [_srun(s) for s in seeds]
     else:
-        with ProcessPoolExecutor(max_workers=workers, initializer=_sinit, initargs=(desc, agent_spec, max_steps)) as ex:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_sinit, initargs=(desc, agent_spec, max_steps, scene)) as ex:
             eps = list(ex.map(_srun, seeds, chunksize=2))
     k = sum(e["success"] for e in eps)
     steps = [e["steps"] for e in eps if e["success"]]
     return EvalResult(name, "spec", "none", n, k, k / n, wilson(k, n), float(np.mean(steps)) if steps else None, eps)
+
+
+def video_scene_task(traj) -> tuple[dict, dict] | None:
+    """Aufgabe und Szene, wie sie aus einem Video nachgestellt wurden (meta["task_desc"]/["scene"] der Videobahn) –
+    eine Pick-and-Place-Szene wird zur Mehrschritt-Beschreibung mit einer Zielscheibe. None ohne Szene."""
+    scene = traj.meta.get("scene")
+    if not scene:
+        return None
+    if traj.meta.get("task_desc"):
+        return traj.meta["task_desc"], scene
+    if scene.get("goal") is not None and "red" in scene.get("cubes", {}):
+        return spec_task_desc(1, [{"obj": 0, "goal": "zone"}]), {"cubes": {"red": scene["cubes"]["red"]},
+                                                                 "zones": [list(scene["goal"][:2])]}  # fmt: skip
+    return None
 
 
 def mean_steps_done(res) -> float:

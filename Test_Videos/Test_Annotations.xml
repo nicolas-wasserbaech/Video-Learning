@@ -9,7 +9,7 @@
   <Author>Nicolas Wasserbäch</Author>
   <LastAuthor>Nicolas Wasserbäch</LastAuthor>
   <Created>2026-11-22T09:57:55Z</Created>
-  <LastSaved>2026-11-25T17:31:49Z</LastSaved>
+  <LastSaved>2026-11-26T18:34:38Z</LastSaved>
   <Version>16.00</Version>
  </DocumentProperties>
  <OfficeDocumentSettings xmlns="urn:schemas-microsoft-com:office:office">
@@ -38,14 +38,15 @@
   </Style>
  </Styles>
  <Worksheet ss:Name="Tabelle1">
-  <Table ss:ExpandedColumnCount="6" ss:ExpandedRowCount="20" x:FullColumns="1"
+  <Table ss:ExpandedColumnCount="7" ss:ExpandedRowCount="24" x:FullColumns="1"
    x:FullRows="1" ss:DefaultColumnWidth="60" ss:DefaultRowHeight="15">
    <Column ss:AutoFitWidth="0" ss:Width="201.75"/>
    <Column ss:AutoFitWidth="0" ss:Width="187.5"/>
    <Column ss:AutoFitWidth="0" ss:Width="165.75"/>
    <Column ss:AutoFitWidth="0" ss:Width="547.5"/>
-   <Column ss:AutoFitWidth="0" ss:Width="246"/>
+   <Column ss:AutoFitWidth="0" ss:Width="333"/>
    <Column ss:AutoFitWidth="0" ss:Width="141.75"/>
+   <Column ss:AutoFitWidth="0" ss:Width="112.5"/>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">Video</Data></Cell>
     <Cell><Data ss:Type="String">Aufnahme 1.Lauf / 2. Lauf / 3. Lauf</Data></Cell>
@@ -53,6 +54,7 @@
     <Cell><Data ss:Type="String">Label</Data></Cell>
     <Cell><Data ss:Type="String">Ziel 1 / Ziel 2 / Ziel 3</Data></Cell>
     <Cell><Data ss:Type="String">Schnitt / Perspektivwechsel</Data></Cell>
+    <Cell><Data ss:Type="String">Besonderheiten</Data></Cell>
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">T1</Data></Cell>
@@ -206,6 +208,39 @@
     <Cell><Data ss:Type="String">frei / neben Computermaus</Data></Cell>
     <Cell><Data ss:Type="Number">0</Data></Cell>
    </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T20_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.76</Data></Cell>
+    <Cell><Data ss:Type="String">00:09.49</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung</Data></Cell>
+    <Cell><Data ss:Type="Number">1</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T21_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.36 / 00:12.12</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.61 / 00:16.61</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube / small figurine, figurine</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung / auf rubics cube</Data></Cell>
+    <Cell><Data ss:Type="Number">2</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T22_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.94 / 00:10.55 / 00:17.72</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.24 / 00:12.95 / 00:21.25</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube / soap bubbles / rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung / neben Handyverpackung mit Rubics cube drauf / frei</Data></Cell>
+    <Cell><Data ss:Type="Number">2</Data></Cell>
+    <Cell><Data ss:Type="String">Schnitte Zeitverzögert</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T23_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.43 / 00:14.38</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.42 / 00:19.78</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube / blue rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">vor bzw neben blauen Rubics Cube / auf bunten Rubics cube</Data></Cell>
+    <Cell><Data ss:Type="Number">2</Data></Cell>
+   </Row>
   </Table>
   <WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel">
    <PageSetup>
@@ -219,8 +254,8 @@
    <Panes>
     <Pane>
      <Number>3</Number>
-     <ActiveRow>19</ActiveRow>
-     <ActiveCol>4</ActiveCol>
+     <ActiveRow>22</ActiveRow>
+     <ActiveCol>6</ActiveCol>
     </Pane>
    </Panes>
    <ProtectObjects>False</ProtectObjects>

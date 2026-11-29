@@ -140,6 +140,49 @@ def test_track_objects_finds_free_placement_then_stacking(hand_gap):
     np.testing.assert_array_equal(obj.single(1).state, obj.obj_state[:, 1])
 
 
+def test_record_policy_episode_records_obs_and_executed_targets():
+    """Selbstverbesserung: eigene Episoden eines Agenten im Format der Datenmaschine (hier der Experte als Agent)."""
+    from vidlearn.learn.sequencer import SequenceAgent
+    from vidlearn.learn.skills import record_policy_episode
+
+    env = TabletopEnv(task=spec_task_desc(2, [{"obj": 0, "goal": "zone"}]), control_mode="ee_abs", max_steps=None)
+    env.reset(seed=3)
+    ep = record_policy_episode(env, SequenceAgent("scripted"), max_steps=400)
+    env.close()
+    n = len(ep["target"])
+    assert ep["success"] and ep["target"].shape == (n, 5)
+    assert ep["obs"]["object_poses"].shape == (n, 2, 7) and ep["obs"]["goal"].shape == (n, 3)
+    assert ep["target"][:, 4].min() >= 0.0 and ep["target"][:, 4].max() > 0.9  # Greifer 0..1, wird geschlossen
+
+
+def test_goal_with_several_relations_counts_any_of_them():
+    from vidlearn.video.evaluation import Annotation, AnnStep, EvalRow, parse_goals
+
+    assert parse_goals("neben Orange, auf Schneidebrett") == {"next_to", "on"}
+    assert parse_goals("neben Schwamm, neben Küchenschwamm") == {"next_to"}
+    assert parse_goals("aus Buch") is None and parse_goals("") is None
+    ann = Annotation("V #2", 1.0, 2.0, None, "auf Buch, neben Sonnenbrille", [AnnStep(1.0, 2.0, "auf Buch, neben Sonnenbrille")])
+    assert EvalRow("V #2", ann, 1.0, 2.0, True, goal_detected="next_to").goal_correct
+    assert EvalRow("V #2", ann, 1.0, 2.0, True, goal_detected="on").goal_correct
+    assert not EvalRow("V #2", ann, 1.0, 2.0, True, goal_detected="free").goal_correct
+    unknown = Annotation("W", 1.0, 2.0, None, "aus Buch", [AnnStep(1.0, 2.0, "aus Buch")])
+    assert EvalRow("W", unknown, 1.0, 2.0, True, goal_detected="on").goal_correct is None
+
+
+def test_min_dwell_removes_flicker_but_keeps_real_moves():
+    from vidlearn.video.object_states import min_dwell
+
+    flicker = np.array([0] * 10 + [-1, 0, -1, 0, -1, 0, -1] + [-1] * 10 + [1] * 10)  # Einzelbild-Wechsel beim Greifen
+    out = min_dwell(flicker, 6)
+    segs = np.split(out, np.flatnonzero(np.diff(out)) + 1)
+    assert [int(s[0]) for s in segs] == [0, -1, 1]  # ruht – getragen – ruht, kein Flackern mehr
+    assert len(segs[1]) >= 10 and list(out[:10]) == [0] * 10 and list(out[27:]) == [1] * 10
+    blip = np.array([2] * 10 + [-1, -1] + [2] * 10)  # kurzes "Greifen" am selben Ort → ruht weiter
+    assert (min_dwell(blip, 6) == 2).all()
+    real = np.array([0] * 10 + [-1] * 20 + [1] * 10)  # echtes Umsetzen bleibt
+    assert (min_dwell(real, 6) == real).all()
+
+
 def test_stack_place_needs_object_seen_alone_first():
     """Steht von Anfang an etwas hinter dem Objekt (hohe gemeinsame Box), ist das kein Stapel."""
     from vidlearn.video.object_states import build_places, stack_places
@@ -217,6 +260,22 @@ def test_annotations_per_step_labels_goals_and_cuts(tmp_path):
     assert a["V1"].objects == ["rubics cube", "blue rubics cube"] and a["V1"].cuts == 0
     assert [s.label for s in a["V2"].steps] == ["Toy Car", "Toy Car"] and a["V2"].objects == ["Toy Car"]
     assert [s.goal_type for s in a["V2"].steps] == ["free", "free"] and a["V2"].cuts == 2
+
+
+def test_annotations_position_words_and_remarks(tmp_path):
+    from vidlearn.video.evaluation import load_annotations
+
+    p = tmp_path / "a.csv"
+    p.write_text(
+        "Video;Aufnahme;Ablage;Label;Ziel;Schnitt / Perspektivwechsel;Besonderheiten\n"
+        "V1;00:01.00 / 00:05.00;00:02.00 / 00:06.00;cube / blue cube;vor bzw neben blauen Würfel / hinter X;2;"
+        "Schnitte Zeitverzögert\n"
+        "V2;00:01.00;00:02.00;cube;frei;0;\n",
+        encoding="utf-8",
+    )
+    a = load_annotations(p)
+    assert [s.goal_type for s in a["V1"].steps] == ["next_to", "next_to"]
+    assert a["V1"].remark == "Schnitte Zeitverzögert" and a["V2"].remark is None
 
 
 # ------------------------------------------------------------------ Handeln: Sequenzer + Fähigkeit
@@ -297,6 +356,78 @@ def test_image_to_robot_matches_hand_positions():
             assert np.linalg.norm(np.asarray(xy) - want) < 0.02, (pitch, f, xy, want)
 
 
+def test_choose_reference_uses_support_and_placed_height():
+    """Eine große Box unter dem Objekt (flache Verpackung) ist eine mögliche Unterlage, nicht "das Objekt selbst";
+    die Ablegehöhe aus der Handbahn entscheidet zwischen "auf" und "neben"."""
+    from vidlearn.task.spec import choose_reference
+
+    obj = [100, 100, 50, 50]
+    frames = [[("book", [60, 120, 160, 80], 0.6), ("cup", [170, 95, 50, 55], 0.7)]] * 3
+    up = choose_reference(obj, frames, 500, raised=True)
+    assert up["label"] == "book" and up["relation"] == "on"
+    flat = choose_reference(obj, frames, 500, raised=False)
+    assert flat["relation"] == "next_to"
+    no_support = [[("cup", [170, 95, 50, 55], 0.7)]] * 3
+    assert choose_reference(obj, no_support, 500, raised=True)["label"] == "cup"
+
+
+def test_merge_same_camera_drops_cuts_within_one_camera():
+    from vidlearn.video.shots import merge_same_camera
+
+    shots = [(0, 5), (5, 10), (10, 17), (17, 28), (28, 35), (35, 45)]  # wie TT14: Belichtungssprünge in Kamera 1
+    out, groups, n = merge_same_camera(shots, [1, 1, 1, 2, 1, 1])
+    assert out == [(0, 17), (17, 28), (28, 45)] and groups == [0, 1, 0] and n == 3
+
+
+def test_reference_ignores_the_moved_object_itself():
+    """Set B: "Tasse neben cup" – eine etwas größere Box der Tasse selbst ist weder Unterlage noch Bezug."""
+    from vidlearn.task.spec import choose_reference
+
+    obj = [100, 100, 50, 60]
+    own = [[("cup", [92, 92, 66, 70], 0.8)]] * 3  # Box der Tasse selbst, kaum größer, gleiche Unterkante
+    assert choose_reference(obj, own, 500, raised=True) is None
+    named = [[("mug", [170, 95, 50, 60], 0.7)]] * 3  # eine zweite Erkennung mit dem Namen des bewegten Objekts
+    assert choose_reference(obj, named, 500, exclude_labels={"mug", "cup"}) is None
+    assert choose_reference(obj, named, 500)["label"] == "mug"
+
+
+def test_support_platform_from_image_box_is_placed_and_trajectory_puts_on_top():
+    """"auf X" mit nie bewegtem X (z. B. flache Verpackung): X wird als Quader mit Maßen aus der Bildbox unter den
+    Ablagepunkt gestellt, die Bahn legt auf seiner Oberseite ab, und die nachgestellte Szene gelingt."""
+    from types import SimpleNamespace as NS
+
+    from vidlearn.sim.env import TabletopEnv
+    from vidlearn.sim.rollout import run_trajectory
+    from vidlearn.video.pipeline import PLATFORM_H_DEFAULT, add_reference_objects
+    from vidlearn.video.retarget import RetargetConfig, _runs, retarget
+    from vidlearn.video.synthetic import make_synthetic_track
+
+    track, truth = make_synthetic_track(pitch_deg=50, seed=1)
+    obj = truth["object_track"]
+    res = retarget(track, RetargetConfig(pitch_deg=50), closed_override=obj.state == -1 if obj.state is not None else None)
+    traj = res.trajectory
+    s, e = _runs(traj.actions[:, 7] > 0.5)[0]
+    st_time = traj.extras["source_time"]
+    x, y, w, h = obj.boxes[-1]  # Objekt am Ablageort; Unterlage: breiter, Unterkante darunter
+    box = [x - 1.2 * w, y + 0.2 * h, 3.4 * w, 1.6 * h]
+    step = NS(t_grasp=float(st_time[s]), t_release=float(st_time[e]), traj_idx=(int(s), int(e)), goal_type="on", obj=0,
+              goal={"type": "on", "ref": 1, "ref_box": box, "ref_t": float(track.t[-1])})  # fmt: skip
+    spec = NS(steps=[step], objects=[NS(role="moved", name="cube"),
+                                     NS(role="reference", name="box", xy=None, half_size=None, yaw=None)])  # fmt: skip
+    z_before = traj.actions[e, 2]
+    notes = add_reference_objects(NS(retarget=res, track=track), spec)
+    assert any("Unterlage 'box' als Quader" in n for n in notes), notes
+    desc = traj.meta["task_desc"]
+    assert desc["steps"] == [{"obj": 0, "goal": "on", "ref": 1}] and desc["sizes"][0] is None
+    hx, hy, hz = desc["sizes"][1]
+    assert hz == pytest.approx(PLATFORM_H_DEFAULT / 2) and hx >= 0.035 and hy >= 0.035
+    assert traj.actions[e, 2] == pytest.approx(z_before + PLATFORM_H_DEFAULT, abs=1e-6)
+    env = TabletopEnv(task=desc, render_mode=None, max_steps=None)
+    env.reset(seed=0, options=traj.meta["scene"])
+    assert run_trajectory(env, traj, hold_s=1.0).success
+    env.close()
+
+
 def test_clear_obstacles_lifts_path_over_reference_but_not_release_beside_it():
     from vidlearn.sim.ik import topdown_quat
     from vidlearn.video.retarget import GRASP_Z, clear_obstacles
@@ -344,7 +475,7 @@ def test_reference_object_closer_than_near_min_is_placed_beside_release():
     result, spec, traj = _reference_case((0.41, -0.08))  # auf dem Startplatz des bewegten Objekts: Schein-Bezug
     notes = add_reference_objects(result, spec)
     assert any("nicht aufgestellt" in n for n in notes), notes
-    assert traj.meta["task_desc"]["steps"][0]["goal"] == "zone"
+    assert traj.meta.get("task_desc") is None and traj.meta["scene"]["goal"] is not None  # Szene unverändert
 
 
 def test_step_predicate_from_obs_matches_sim_task():

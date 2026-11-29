@@ -392,7 +392,7 @@ def retarget(
         depths.append(float(np.nanmean(lifted.grasp_cam[a2:b2, 2])))
     ok = np.isfinite(p[:, 0])
     if ok.sum() < 2:
-        raise ValueError("Keine Einstellung mit ausreichend erkannter Hand.")
+        raise ValueError("Keine auswertbare Einstellung (Hand nicht erkannt oder keine Kamerageometrie).")
     if not ok.all():  # Einstellungen ohne Hand überbrücken
         p, palm = fill_gaps(t, np.nan_to_num(p), ok), fill_gaps(t, np.nan_to_num(palm), ok)
         aperture = fill_gaps(t, np.nan_to_num(aperture), ok)
@@ -750,6 +750,32 @@ def retarget(
              "scale_fit": float(scale_fit), "target": target, "contact_idx": contact_idx, "contact_off": contact_off,
              "width": track.width, "height": track.height}  # fmt: skip
     return RetargetResult(traj, report, track.t.copy(), f_closed, f_ap, f_pos, lifted, frame)
+
+
+def contact_offset_at(frame: dict | None, t_track: np.ndarray, t: float) -> float | None:
+    """Höhenkorrektur der Bahn (Kontaktkorrektur) zum Videozeitpunkt t; None ohne Korrektur."""
+    if not frame or not frame.get("contact_idx"):
+        return None
+    i = min(int(np.searchsorted(t_track, t)), len(t_track) - 1) - frame["first"]
+    return float(np.interp(i, frame["contact_idx"], frame["contact_off"]))
+
+
+def placed_height(frame: dict | None, t_track: np.ndarray, t_grasp: float, t_release: float) -> float | None:
+    """Wie viel höher die Hand beim Ablegen stand als beim Greifen [m] – ≈ Höhe einer Unterlage, auf die gestellt
+    wurde (die Kontaktkorrektur zieht beide Ereignisse auf Tischhöhe; ihr Unterschied ist der Höhenunterschied der
+    Hand, bis auf die Tiefendrift dazwischen). None ohne Korrektur."""
+    a, b = contact_offset_at(frame, t_track, t_grasp), contact_offset_at(frame, t_track, t_release)
+    if a is None or b is None:
+        return None
+    # nur innerhalb derselben Kamera vergleichbar (Einstellungen anderer Kameras sind nur grob aneinandergefügt)
+    rot = []
+    for t in (t_grasp, t_release):
+        i = min(int(np.searchsorted(t_track, t)), len(t_track) - 1)
+        sh = next((x for x in frame.get("shots", []) if x["a"] <= i < x["b"]), None)
+        rot.append(None if sh is None else np.asarray(sh["R"]))
+    if rot[0] is None or rot[1] is None or not np.allclose(rot[0], rot[1]):
+        return None
+    return a - b + PLACE_CLEARANCE
 
 
 def image_to_robot(frame: dict, frame_index: int, uv, height: float = CUBE_HALF) -> np.ndarray | None:

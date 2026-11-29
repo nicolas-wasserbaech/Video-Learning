@@ -32,10 +32,11 @@ from vidlearn.learn.datagen import find_video_sources, ground_sources
 from vidlearn.learn.dataset import load_dataset
 from vidlearn.learn.evaluate import TEST_SEED0, save_results
 from vidlearn.learn.policy import PolicyConfig, train_policy
-from vidlearn.learn.sequencer import evaluate_spec, ground_steps, mean_steps_done
-from vidlearn.learn.skills import SKILL_DATA_VERSION, build_skill_dataset
+from vidlearn.learn.sequencer import evaluate_spec, ground_steps, mean_steps_done, video_scene_task
+from vidlearn.learn.skills import SKILL_DATA_VERSION, VARIANTS, build_skill_dataset
 from vidlearn.paths import DATA_DIR, VIDEO_OUT_DIR
 from vidlearn.sim.tasks import spec_task_desc
+from vidlearn.sim.trajectory import Trajectory
 from vidlearn.task.spec import TaskSpec
 
 STANDARD_TASKS = {
@@ -45,6 +46,9 @@ STANDARD_TASKS = {
     "neben X ablegen": [{"obj": 0, "goal": "near", "ref": 1, "offset": [0.0, 0.08]}],
     "stapeln, dann daneben": [{"obj": 0, "goal": "zone"}, {"obj": 1, "goal": "on", "ref": 0},
                               {"obj": 2, "goal": "near", "ref": 0, "offset": [0.0, 0.09]}],
+    # Prüfszenario wie T1: dicht neben einem ruhenden Objekt (kleinster Abstand) – ein flacher, seitlicher Rückzug wie
+    # beim Menschen schiebt es weg; ob die Policy das vermeidet, kommt aus den Daten, nicht aus einer Regel
+    "dicht neben X": [{"obj": 0, "goal": "near", "ref": 1, "offset": [0.0, 0.065]}],
 }
 
 
@@ -92,6 +96,10 @@ def main() -> int:
     ap.add_argument("--policies", type=Path,
                     help="vorhandene Fähigkeits-Policies (*.pt) aus diesem Ordner laden statt neu zu trainieren")
     ap.add_argument("--no-standard", action="store_true", help="nur Aufgaben aus Videos, keine Standardaufgaben")
+    ap.add_argument("--variants", type=int, default=VARIANTS,
+                    help="Versuche je Fähigkeits-Szene (1 = nur die Videobewegung, ohne Rückzug-Varianten)")
+    ap.add_argument("--yield-n", type=int, default=20,
+                    help="Ausbeute: Episoden je Video in seiner nachgestellten Szene (leicht verrauscht); 0 = aus")
     args = ap.parse_args()
     if args.quick:
         args.episodes, args.steps, args.n, args.seeds = 600, 4000, 20, 1
@@ -114,7 +122,8 @@ def main() -> int:
         tasks.setdefault(key, {"name": f"aus {name}", "desc": desc, "videos": []})["videos"].append((name, traj))
 
     print("\n2) Fähigkeit aus Einzelschritt-Videos")
-    ds = DATA_DIR / "datasets" / f"phase3_skill{SKILL_DATA_VERSION}_{args.episodes}"
+    ds = DATA_DIR / "datasets" / (f"phase3_skill{SKILL_DATA_VERSION}_{args.episodes}"
+                                  + (f"_v{args.variants}" if args.variants != VARIANTS else ""))
     if args.policies:  # schon trainiert (z. B. für ungesehene Testclips): nichts neu erzeugen
         policies = sorted(Path(args.policies).glob("*.pt"))
         if not policies:
@@ -128,7 +137,7 @@ def main() -> int:
         if not (ds / "meta.json").exists() or args.fresh or \
                 sorted(json.loads((ds / "meta.json").read_text(encoding="utf-8")).get("videos", [])) != sorted(n for n, _ in paths):  # fmt: skip
             print(f"  Erzeuge {ds.name} aus {len(paths)} Videos ...")
-            build_skill_dataset(ds, paths, args.episodes, workers=args.workers, progress=False)
+            build_skill_dataset(ds, paths, args.episodes, workers=args.workers, progress=False, variants=args.variants)
         data = load_dataset(ds)
         print(f"  {ds.name}: {len(data.episodes)} Episoden – {data.meta['stats']}")
         policies = []
@@ -155,6 +164,30 @@ def main() -> int:
             row[label] = {"rates": [r.rate for r in rs], "ci": [list(r.ci) for r in rs],
                           "steps_done": [mean_steps_done(r) for r in rs]}  # fmt: skip
         rows.append(row)
+
+    # Ausbeute: kann die Policy, was das jeweilige Video zeigt – in dessen nachgestellter Szene?
+    yield_rows = []
+    if args.yield_n > 0:
+        print()
+        print("4) Ausbeute je Video (Policy in der nachgestellten Szene)")
+        for p in sorted(Path(args.tasks_dir).glob("*_task.json")):
+            name = p.stem.removesuffix("_task")
+            npz = p.with_name(name + ".npz")
+            if not npz.exists():
+                continue
+            spec = TaskSpec.load(p)
+            vs = video_scene_task(Trajectory.load(npz))
+            if vs is None:
+                continue
+            desc_v, scene_v = vs
+            rs = [evaluate_spec(f"{name}: Video-Szenario", {"kind": "seq_bc", "path": str(pp)}, desc_v, args.yield_n,
+                                TEST_SEED0, args.workers, scene=scene_v) for pp in policies]  # fmt: skip
+            rates = [r.rate for r in rs]
+            yield_rows.append({"video": name, "task": describe(desc_v), "steps": len(desc_v["steps"]),
+                               "replay": spec.meta.get("sim_success"), "policy": rates,
+                               "steps_done": [mean_steps_done(r) for r in rs]})  # fmt: skip
+            print(f"  {name}: {describe(desc_v)} | Videobahn {'ja' if spec.meta.get('sim_success') else 'nein'} | "
+                  f"Policy {np.mean(rates) * 100:.0f} %", flush=True)
 
     def cell(v):
         if v is None:
@@ -186,7 +219,21 @@ def main() -> int:
               "Schrittfolge kommt aus der TaskSpec des Videos (Sequenzer, learn/sequencer.py). Videos mit gleicher "
               "Schrittstruktur ergeben dieselbe Sim-Aufgabe (ein Würfel je Objekt, zufällige Szenen); die Videobahn wird "
               "je Video abgespielt (Spanne über die Videos).", ""]  # fmt: skip
+    if yield_rows:
+        ok = [np.mean(r["policy"]) for r in yield_rows]
+        lines += ["## Ausbeute je Video", "",
+                  f"Policy (Fähigkeit + Sequenzer, dieselben Policies) in der *nachgestellten* Szene jedes Videos, je "
+                  f"{args.yield_n} leicht verrauschte Fassungen (±1 cm, ±6°). Die Videobahn ist nur die 1:1 übertragene "
+                  "menschliche Bewegung; was am Ende handelt, ist die Policy. Mittel über alle Videos: "
+                  f"**{np.mean(ok) * 100:.0f} %**, Videos mit ≥ 50 %: {sum(x >= 0.5 for x in ok)} von {len(ok)}.", "",
+                  "| Video | erkannte Aufgabe | Videobahn in eigener Szene | Policy im Video-Szenario |", "|---|---|---|---|"]  # fmt: skip
+        for r in yield_rows:
+            rates = [x * 100 for x in r["policy"]]
+            pol = f"{np.mean(rates):.0f} %" + (f" ({min(rates):.0f}–{max(rates):.0f})" if len(rates) > 1 else "")
+            lines.append(f"| {r['video']} | {r['task']} | {'gelingt' if r['replay'] else 'scheitert'} | {pol} |")
+        lines.append("")
     (out_dir / "multistep.md").write_text("\n".join(lines), encoding="utf-8")
+    (out_dir / "yield.json").write_text(json.dumps(yield_rows, indent=1, ensure_ascii=False), encoding="utf-8")
     (out_dir / "multistep.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
     save_results(results, out_dir / "results.json")
     print(f"\nBericht: {out_dir / 'multistep.md'}  ({(time.time() - t0) / 60:.0f} min)")

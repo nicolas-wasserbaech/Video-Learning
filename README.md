@@ -99,11 +99,13 @@ Roboter oben im Bild – passt zu Draufsicht-Videos), `wrist` (am Greifer).
 Ablauf:
 1. **Schnitte erkennen** (PySceneDetect): Jede Einstellung wird für sich ausgewertet (eigene Kamera, eigene
    Objektorte). Einstellungen derselben Kamera (z. B. Hauptkamera → Nahaufnahme → zurück) werden am Bildhintergrund
-   erkannt und teilen sich Kamera und Koordinatensystem. Einstellungen ohne Hand (z. B. schwarzer Vorspann) oder
-   ohne brauchbare Kamerageometrie (z. B. eingeblendete Nahaufnahme ohne Tisch) werden überbrückt.
+   erkannt und teilen sich Kamera und Koordinatensystem. **Eingeblendete Hochkant-Aufnahmen** (schwarze Seitenbalken,
+   auf YouTube häufig) werden erkannt; die Kamerageometrie sieht nur den Bildinhalt. Überbrückt werden nur
+   Einstellungen ohne Hand (z. B. schwarzer Vorspann) oder ganz ohne erkennbare Tischebene – nie alle.
 2. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D. Beide Hände
-   werden verfolgt; pro Einstellung wird die Hand genommen, **die mit dem Objekt hantiert** (am häufigsten an einer
-   Objekterkennung), nicht einfach die bewegteste. `--hand left|right` erzwingt eine.
+   werden verfolgt; pro Einstellung wird die Hand genommen, **die mit dem Objekt hantiert** (an einer Objekterkennung
+   *und* in Bewegung – eine ruhende Hand neben den Objekten zählt nicht); bei Gleichstand bleibt es über den Schnitt
+   dieselbe Hand. `--hand left|right` erzwingt eine.
 3. **Objekt finden und verfolgen** (`--object auto`, Standard):
    - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
      `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
@@ -125,7 +127,10 @@ Ablauf:
      nach dem Greifen leer und vor dem Ablegen frei, ein Ruheort muss einmal *ohne* Hand sichtbar sein, und das
      Farbprofil muss zum Objekt passen. Startobjekt = anfangs da, von der Hand angesteuert, am Ende verschwunden.
      In der Hand (verdeckt) folgt das Objekt der Hand. So wird z. B. eine liegend gegriffene und stehend
-     abgestellte Figur richtig verfolgt und nicht mit der danebenliegenden Maus verwechselt.
+     abgestellte Figur richtig verfolgt und nicht mit der danebenliegenden Maus verwechselt. Mindestdauern
+     verhindern Flackern (kein Augenblick „abgelegt“ zwischen zwei Tragephasen); über Schnitte: ruht ein Objekt,
+     beginnt die nächste Einstellung ruhend, und eine Hand hält auch nach der Verfeinerung der Zeitpunkte höchstens
+     ein Objekt.
    - **Zeitpunkte wie von Hand annotiert:** *Aufnahme* = Mitte der Ruhephase der Hand am Objekt vor dem Anheben
      (Hand kommt an, Finger schließen), *Ablage* = Moment, in dem sich die Hand vom abgestellten Objekt löst. Dazu
      wird lokal die Objektbewegung gemessen (ein kurzer Stups ohne Verschiebung zählt nicht) und die Bewegung des
@@ -152,6 +157,11 @@ Ablauf:
      X angehoben, wo sie es sonst streifen würde. Ein Bezug, der auf einem anderen Objekt läge (meist ein
      Schein-Bezug), wird nicht aufgestellt. Objekte, die die Erkennung gar nicht findet (falscher oder fehlender
      Prompt), fehlen auch in der Simulation.
+   - **Unterlagen mit gemessenen Maßen** („auf X“, X nie bewegt, z. B. eine flache Verpackung): Eine große Box unter dem
+     abgelegten Objekt gilt als mögliche Unterlage; ob wirklich *auf* abgelegt wurde, zeigt zusätzlich die Handbahn
+     (die Hand legt höher ab, als sie vom Tisch greift – nur innerhalb derselben Kamera verwertbar). X wird als Quader
+     aufgestellt: Grundfläche aus der Bildbox, Höhe aus der Handbahn (sonst 3 cm); die Bahn legt auf seiner Oberseite
+     ab.
 7. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
    `--preview` (Hand, Objektbox – gelb ruht, rot in der Hand – und Greifzustand), `--compare` (Video und
    Simulation nebeneinander; bei Neigung ≥ 60° mit der passenden Sim-Kamera `overhead`).
@@ -194,13 +204,16 @@ ausgeschlossen. Seit Einstellungen, die mit dem Objekt in der Hand beginnen, Abl
 gelingen Video_9/10/11. Offen: Video_12 (zweimal bewegtes Spielzeugauto, Ablegen nicht erkannt), Video_14 (vier
 Einstellungen, falscher Startort), Video_15.
 
-### Ungesehenes Testset T1–T19
+### Testset T1–T23 (seit 26.11. Abstimmungsdaten)
 
 ```powershell
 .venv\Scripts\python scripts\evaluate_videos.py --annotations Test_Videos\Test_Annotations.xml --out data\from_video_test
-.venv\Scripts\python scripts\run_multistep.py --tasks-dir data\from_video_test `
-    --policies data\experiments\20261125_195751\policies --no-standard
+.venv\Scripts\python scripts\run_multistep.py --tasks-dir data\from_video_test --policies <ordner>\policies --no-standard
 ```
+
+**Status:** T1–T19 (25.11.) und die Schnitt-Clips T20–T23 (26.11.) wurden zunächst ungesehen gemessen (Abschnitte
+unten). Seit „Verstehen 2.0“ (Abschnitt am Ende) wird gezielt an ihnen verbessert – sie sind damit
+**Abstimmungsdaten**. Ein neues ungesehenes Set B steht aus (siehe „Nächste Phasen“).
 
 19 neue Clips (`Test_Videos/`): Einzelschritt mit neuen Objekten (Kopfhörer, Tasse, Stift, Messer, weiße Box, Schere,
 Locher, Würfel auf Verpackung), neuen Tischen und Neigungen (≈ 24–62°), dazu Mehrschritt-Clips mit neuen Objekten
@@ -208,8 +221,8 @@ und Kombinationen (Tasse zweimal versetzen, drei Objekte ablegen, „neben X“ 
 dann ein drittes Objekt daneben). **Nichts wurde an diesen Clips eingestellt** – die Ergebnisse liegen getrennt in
 `data/from_video_test/` (die Phase-3-Datenmaschine liest nur `data/from_video/`), Bericht
 `data/eval/from_video_test_report_20261125_202358.md` (mit Bezugsobjekten in der Szene; erster Lauf ohne:
-`…_184959.md`). Schnitt-Clips enthält das Testset nicht; alle bisherigen
-Schnitt-Clips (Video_6_hard, 8–11, 14, 15) sind Abstimmungsdaten – ein ungesehener Schnitt-Test fehlt noch.
+`…_184959.md`). T1–T19 enthalten keine Schnitte; alle Schnitt-Clips aus `Trainings_Videos` (Video_6_hard, 8–11, 14,
+15) sind Abstimmungsdaten. Der ungesehene Schnitt-Test sind **T20–T23** (eigener Abschnitt unten).
 
 | | Einzelschritt (12 Clips) | Mehrschritt (7 Clips, 16 Schritte) | zum Vergleich: Abstimmungsclips |
 |---|---|---|---|
@@ -238,7 +251,10 @@ T17 (Maus; in beiden ist schon das bewegte Objekt falsch). Die Videobahnen gelin
 gescheitert**: Nach dem Ablegen 6,5 cm neben der Tasse fährt der Greifer offen und tief seitlich weg, ein Finger
 (±4 cm neben dem TCP) schiebt den Tassen-Würfel 5 cm weg. Der Freiraum um Bezugsobjekte (`clear_obstacles`) rechnet
 nur mit dem TCP, nicht mit den geöffneten Fingern, und Einzelobjekt-Bahnen heben nach dem Ablegen nicht senkrecht ab
-(Mehrschritt-Bahnen schon). Auf einem Testclip gefunden, daher **nicht behoben**. Ein anderer Fehler wurde beim Prüfen
+(Mehrschritt-Bahnen schon). **Entscheidung:** keine neue feste Regel in der Bahnumsetzung – die 1:1 kopierte
+menschliche Bewegung scheitert realistisch am größeren Greifer; die Anpassung an den eigenen Körper soll der Roboter
+aus den Folgen in der Simulation lernen (Leitprinzip, siehe „Nächste Phasen“). Gemessen wird deshalb auch die
+*Policy* in der nachgestellten Szene („Ausbeute je Video“). Ein anderer Fehler wurde beim Prüfen
 der Testausgaben gefunden und behoben, weil er nicht von Daten abhängt: Die Zielscheibe des Schritts selbst zählte
 als Hindernis, dadurch wurde jeder Bezug unter 7 cm Abstand verworfen (Regressionstest
 `test_reference_object_closer_than_near_min_is_placed_beside_release`).
@@ -278,6 +294,133 @@ strenger als die freie Zielscheibe von v1 – am schwersten ist das Ablegen dich
 verallgemeinert, das *Verstehen* auf neuen Videos (Ablegen, mehrere Objekte, „neben“) ist der Engpass – bei
 3 von 4 erkannten Mehrschritt-Aufgaben passte die verstandene Aufgabe nicht zur Annotation.
 
+**Schnitt-Clips T20–T23** (ungesehen, Bericht `data/eval/from_video_test_report_20261126_194342.md`): Wechsel
+zwischen einer Frontkamera (Person gegenüber, ≈ 35°) und einer Seitenkamera von der Tastatur aus (≈ 13–33°,
+Weitwinkel); Stapeln auf die Handyverpackung, Figur auf Würfel, Röhrchen neben Verpackung, Würfel auf Würfel. T22 hat
+laut Annotation zeitverzögerte Schnitte (die Seitenkamera zeigt das Ablegen auf der Verpackung ein zweites Mal).
+
+| | Ergebnis |
+|---|---|
+| Aufnahme | 5 erkannt, Median 0,31 s zu früh, 60 % innerhalb ±0,5 s |
+| Ablage | 5 erkannt, davon 2 genau (T21 #2, T23 #1); T21 #1 2,2 s zu spät, T23 #2 1,4 s zu früh, T22 14 s (alle drei Schritte zu einem verschmolzen) |
+| Schrittanzahl / Objekt je Schritt / Relation | 2 von 3 Videos / 4 von 5 / 2 von 5 (T21 „Figur auf Würfel“ richtig) |
+| Videobahn in ihrer Szene | T21, T22 gelingen; T23 scheitert; **T20 bricht ab** |
+
+Ursachen (diagnostiziert, nichts geändert):
+- **Kamera-Plausibilitätsprüfung verwirft 6 von 11 Einstellungen** (Ebenenanteil < 0,6, obwohl normale Tischansichten;
+  Rollwinkel alle ≈ 0°). T20: beide Einstellungen verworfen → keine Einstellung übrig → Abbruch. T22: die ganze
+  Seitenansicht mit Ablegen auf der Verpackung und dem Röhrchen-Schritt verworfen; T23: beide Frontansichten. Die
+  Prüfung wurde auf den Abstimmungsclips eingestellt (dort sortiert sie den Nahaufnahme-Einschub in Video_6_hard
+  aus) und ist für Schnitt-Videos zu streng; verwirft sie alle Einstellungen, sollte die beste verwendet werden statt
+  abzubrechen.
+- **Wiedererkennen ruhender Objekte nach einem Kamerawechsel:** T22 – das Röhrchen gilt direkt nach dem ersten
+  Schnitt als „in der Hand“ (5,5–18 s, obwohl die Hand gerade den Würfel trägt) und verschmilzt alle Schritte; T23 –
+  die beiden Würfel werden zu *einem* Objekt, das zwischen ihnen springt (Zeiten beider Schritte stimmen, Objekt und
+  „auf“ nicht).
+- **Ablegen kurz vor einem Schnitt** (T21 #1): Das Wegziehen der Hand ist nicht mehr zu sehen, die Ablage rutscht in
+  die nächste Einstellung (+2,2 s).
+- **Unterlage nicht im Prompt:** „auf Handyverpackung“ (T13, T18, T20–T22) ist nur erkennbar, wenn die Verpackung
+  verfolgt wird; als Kontext wird sie zu „book“ in 20 cm Abstand.
+
+**Verstehen 2.0** (gezielt an T20–T23 und den Beobachtungen aus den Vorschauvideos verbessert, Berichte
+`data/eval/report_20261126_214020.md` / `…_215223.md` für die Trainingsclips und
+`from_video_test_report_20261126_214622.md` / `…_215333.md` für T1–T23):
+
+| Ursache | Änderung |
+|---|---|
+| Kameraprüfung verwarf normale Ansichten und alle eingeblendeten Hochkant-Aufnahmen (MoGe sah die schwarzen Balken) | Balken erkennen und nur den Bildinhalt auswerten; verworfen wird nur ohne erkennbare Tischebene, nie alle Einstellungen |
+| ruhende Hand gewann am Schnitt (T23) | Hand muss an einem Objekt *und* in Bewegung sein; bei Gleichstand dieselbe Hand wie vor dem Schnitt |
+| Zustand flackerte im Einzelbildtakt (T23) | Mindestdauern für Trage- und Ruhephasen |
+| Röhrchen „gegriffen“, während die Hand den Würfel hielt; fehlendes Ablegen am Schnitt (T22) | Ereignisse genau am Schnitt erfasst; „eine Hand, ein Objekt“ auch nach der Verfeinerung der Zeitpunkte |
+| Prompt „rubics cube“ (Tippfehler, ein Begriff) bei manuellen Läufen | Prompt-Aufbereitung in der Pipeline statt nur in der Auswertung |
+| Unterlage (Verpackung) als „das Objekt selbst“ verworfen, nicht in der Szene | Unterlagen als Kandidaten, Ablegehöhe aus der Handbahn als Hinweis, Quader mit gemessenen Maßen in der Szene |
+
+| Schnitt-Clips T20–T23 | vorher | nachher |
+|---|---|---|
+| Aufnahme gefunden / Median | 5 von 8 / 0,31 s | **8 von 8** / 0,35 s |
+| Ablage gefunden / Median / innerhalb ±0,5 s | 5 von 8 / 1,36 s / 40 % | **8 von 8 / 0,15 s / 62 %** |
+| Zielrelation richtig | 2 von 8 | 4 von 8 |
+| Videobahn in ihrer Szene | 2 / 4 (T20 bricht ab) | 2 / 4 (T20, T21 gelingen) |
+
+- **T20** läuft durch (Greifen −0,39 s, Ablegen −0,09 s, Simulation gelingt). **T22**: alle drei Schritte mit den
+  richtigen Objekten (Würfel 2,7→7,2 s „auf Verpackung“, Röhrchen, Würfel 17,6→21,1 s; vorher zu einem Schritt
+  verschmolzen); die Verpackung wird als Quader 12 × 7 × 3,7 cm gemessen (Höhe aus der Handbahn), aber nicht
+  aufgestellt, weil dort der Stellvertreter des Röhrchens stünde – dessen Greifen ist geschätzt (YOLOE erkennt das
+  Röhrchen in der Seitenansicht kaum, Score 0,06). **T23**: aktive Hand bleibt über den Schnitt gewählt; die beiden
+  Würfel werden aber weiter zu einem Objekt verschmolzen (offen).
+- **T1–T19 und alle Trainingsclips: unverändert** (Zeiten, Relationen, Simulation identisch); Video_14 Schritt 1 wird
+  jetzt erkannt (Greifen −0,17 s, Ablegen +0,47 s).
+- Der Höhenhinweis wirkt nur, wenn Greifen und Ablegen in derselben Kamera liegen (über Schnitte hinweg ist die
+  Handhöhe nicht vergleichbar: T21 −5 cm, T23 +9,5 cm); bei T20/T21 zählt daher weiter nur das Bild.
+- T21 Schritt 1 (+2,2 s): In der Seitenansicht liegt die Hand bis ≈ 8,8 s am Würfel – annotiert ist 6,61 s aus der
+  Frontansicht (Abstellen statt Loslassen, oder auch dieser Schnitt ist zeitversetzt).
+
+**Ausbeute auf T1–T23** (Policy v4 in der nachgestellten Szene jedes Clips, `data/experiments/20261127_200107/`): im
+Mittel **71 %** über die 19 Clips mit Szene (14 davon ≥ 50 %); zählt man die 4 Clips ohne erkanntes Ablegen (T7, T9,
+T12, T13) als 0, sind es **58 %**. Gemessen wird, ob die Policy die *erkannte* Aufgabe löst – ob diese zur Annotation
+passt, zeigen die Tabellen oben. Bemerkenswert **T1**: Die 1:1 übertragene Videobahn schiebt den Tassen-Würfel weg, die
+gelernte Policy löst dieselbe Szene zu **90 %**. Schwach: T22 (8 %), T16 (2 %), T14 (20 %), T23 (28 %), T6 (35 %) –
+überwiegend Clips, deren Aufgabe schon falsch verstanden wurde.
+
+### Ungesehenes Set B (TT1–TT16)
+
+```powershell
+.venv\Scripts\python scripts\evaluate_videos.py --annotations Test_Videos_2\Test_Annotations_2.xml --out data\from_video_setb `
+    --goal-fix "TT6#1=auf Buch"
+.venv\Scripts\python scripts\run_multistep.py --tasks-dir data\from_video_setb `
+    --policies data\experiments\20261127_185012\policies --no-standard
+```
+
+16 neue Clips (29.11.), 12 davon mehrstufig, 15 mit Schnitten (1–4 je Clip), neue Objekte (Tasse, Taschenlampe,
+Messer, Flasche, Orange, Trinkglas, Sonnenbrille, Taschentücher, zwei Controller, Kopfhörer, Schwamm) und viele
+„auf X“-Ziele mit nie bewegten Unterlagen (Buch, Schneidebrett, Teller, Heft, Schwamm, Tasse). Ziele mit mehreren
+Relationen („neben Orange, auf Schneidebrett“) zählen als richtig, wenn eine davon erkannt wird; TT6 „aus Buch“ ist
+ein Tippfehler für „auf Buch“ (`--goal-fix`, die Annotation selbst bleibt unverändert). **Nichts wurde an Set B
+eingestellt** (Bericht `data/eval/from_video_setb_report_20261129_182259.md`, Ausbeute
+`data/experiments/20261129_182302/`). Set B bleibt eingefroren für eine zweite und letzte ungesehene Messung: ohne
+Labels, mit dem lokalen Bild-Sprach-Modell.
+
+| | Einzelschritt (4 Clips) | Mehrschritt (12 Clips, 26 Schritte) | zum Vergleich T1–T23 (Abstimmung) |
+|---|---|---|---|
+| Aufnahme: Median / innerhalb ±0,5 s | 1,75 s / 25 % | 6,3 s / 15 % (20 von 26 gefunden) | 0,41–0,83 s / 46–67 % |
+| Ablage: Median / innerhalb ±0,5 s | 3,4 s / 50 % (2 von 4 gefunden) | 6,3 s / 24 % (17 von 26) | 0,15–0,92 s |
+| Schrittanzahl richtig | 4 von 16 Videos | | |
+| Relation richtig | 1 von 4 | 4 von 26 | |
+| Videobahn in ihrer Szene | 1 / 4 | 4 / 12 | |
+| Ausbeute (Policy v4 in der Szene) | 58 % über 13 Clips mit Szene (8 ≥ 50 %), 47 % mit TT7/TT8/TT13 als 0 | | 58 % (T1–T23) |
+
+**Diagnose (nur beschrieben, noch nichts geändert):**
+- **Falsche Schnitte durch Belichtung und Schatten:** TT14 hat 9 erkannte Schnitte, 4 echte – die übrigen liegen in
+  derselben Draufsicht (Belichtungssprünge, großer Armschatten); die Kameragruppen-Erkennung ordnet sie sogar derselben
+  Kamera zu. Ebenso TT11 (4 statt 2), TT1, TT12, TT13 (je +1). Naheliegende Korrektur: direkt aufeinanderfolgende
+  Einstellungen derselben Kamera zusammenfassen.
+- **Das bewegte Objekt als eigener Bezug:** „Tasse neben cup“ (TT1, TT3, TT5, TT6, TT9) – Nebenwirkung von Verstehen
+  2.0: große Boxen unter dem Objekt dürfen als mögliche Unterlage den Filter „das Objekt selbst“ umgehen.
+- **Unterlagen:** „auf X“ fast nie erkannt; „cutting board“ und „sponge“ fehlen im Wortschatz der Kontext-Erkennung.
+- **Ähnliche Objekte:** zwei Controller (TT10, TT11, TT14) und zwei Würfel (TT15) werden verwechselt.
+- **Lange Clips mit vielen Schnitten** (TT14, 45 s, 3 Schritte): Die Kette reißt.
+
+**Zweite Messung ohne Labels** (lokales Bild-Sprach-Modell benennt die Objekte, `--no-labels`, Bericht
+`data/eval/from_video_setb_nolabels_report_20261129_193330.md`): Greifen ±0,5 s 18 % (mit Labels 17 %), Ablegen 36 %
+(26 %), Relation 4 (5), Videobahn 3 / 16 (5 / 16) – **ohne Labels ≈ mit Labels**. Qwen benennt die bewegten Objekte
+meist richtig (Messer, Taschenlampe/Tasse/Flasche, Orange, Taschentücher, Controller, Kopfhörer, Schwamm), Fehler: TT10
+Controller als „Würfel“, TT4 Flasche fehlt, TT16 „Taschentuchbox“ statt Würfel; Unterlagen nennt es oft richtig (Buch,
+Schwamm). Damit ist Set B zweimal ungesehen gemessen und ab jetzt **Abstimmungsmaterial**.
+
+**Verstehen 3.0** (29.11., an Set B): direkt aufeinanderfolgende Einstellungen derselben Kamera werden
+zusammengefasst (TT14: 5 statt 9 Schnitte, TT1/TT13 jetzt genau richtig; TT11/TT12 nicht – dort erkennt die
+Kameragruppierung die gleiche Kamera nicht); das bewegte Objekt zählt nicht mehr als eigener Bezug (Unterlage muss
+unter dem Objekt hervorragen und breiter sein, Begriffe des Objekts selbst sind ausgeschlossen); Unterlagen im
+Wortschatz der Kontext-Erkennung (Schneidebrett, Schwamm, …) plus die von Qwen je Clip genannten Unterlagen und Bezüge.
+Ergebnis: Set B Greifen ±0,5 s 17 → 21 %, Relation 5 → 6, Videobahn 5 → 4 von 16; T1–T23 und Trainingsclips
+unverändert. Der Hauptengpass von Set B liegt tiefer – in der Verfolgung mehrerer Objekte über lange Clips mit vielen
+Schnitten (falsche Schritte und Objekte, Zeitfehler 10–20 s in TT1, TT10, TT11, TT14, TT15).
+Getestet und verworfen: das größere Erkennungsmodell `yoloe-26l` (erkennt schwierige Objekte besser – Messer, schwarzer
+Controller, Schwamm –, Set B Videobahn 4 → 6 von 16, aber Trainingsclips 75 → 62 % und T1–T23 14 → 13 von 23; die
+Objektverfolgung ist auf `26s` abgestimmt). In TT14 gilt der Schwamm 21 s am Stück als „in der Hand“ und übernimmt auch
+die Tragephase des Controllers: „in der Hand, unsichtbar“ ist bei unsicheren Erkennungen zu billig und wird über Schnitte
+weitergereicht – das ist die nächste grundlegende Baustelle.
+
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
 
@@ -288,7 +431,10 @@ Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungs
 
 **Grenzen der aktuellen Version:** mehrere Objekte nur mit Prompt je Objekt (`"a / b / c"`); eine hantierende Hand pro Einstellung (kein Übergeben
 zwischen den Händen); Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
-durchgehend angenommen (Handposition vor = nach dem Schnitt); metrischer Maßstab aus der Handgröße
+durchgehend angenommen (Handposition vor = nach dem Schnitt; zeitversetzte Schnitte wie T22 werden nicht erkannt);
+zwei ähnliche Objekte werden nach einem Kamerawechsel nur über das Farbprofil wiedererkannt (T23: beide Würfel zu
+einem Objekt verschmolzen); ein in einer Einstellung nicht erkanntes Objekt (Röhrchen in T22, YOLOE-Score 0,06) wird
+dort nur geschätzt; metrischer Maßstab aus der Handgröße
 (MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
 um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
 in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
@@ -465,6 +611,34 @@ zwei ablegen 72 %. „Stapeln, dann daneben“ bleibt schwach: Der dritte Würfe
 werden, die Fähigkeit stößt ihn dabei meist um (von 709 „neben“-Versuchen der Datenmaschine verschoben 278 einen
 anderen Würfel und wurden verworfen).
 
+**Ausbeute: kann die Policy, was das Video zeigt?** (27.11., `run_multistep.py` Abschnitt „Ausbeute je Video“): Die
+Policy läuft in der *nachgestellten* Szene jedes Videos (je 20 leicht verrauschte Fassungen, ±1 cm, ±6°). Das ist die
+End-zu-End-Frage; die abgespielte Videobahn zeigt nur, ob Verstehen und Bahnumsetzung stimmen. Neue Standardaufgabe
+„dicht neben X“ (6,5 cm, wie T1).
+
+| Fähigkeitsdaten (3 Seeds) | 2er-Stapel | Turm | zwei ablegen | neben X | dicht neben X | stapeln, dann daneben | **Ausbeute** (Mittel / Videos ≥ 50 %) |
+|---|---|---|---|---|---|---|---|
+| v2 (25.11., alte Quellbahnen) | 77 % | 56 % | 73 % | 81 % | – | 21 % | – |
+| v3: neue Quellbahnen + Rückzug-Varianten (`…/20261126_215356`) | 77 % | 52 % | 73 % | 60 % | 34 % | 12 % | 47 % / 10 von 21 |
+| v3 ohne Varianten (Vergleich) | 80 % | 50 % | 69 % | 63 % | 41 % | 14 % | – |
+| **v4: + kurze Versätze** (`…/20261127_185012`, Standard) | 67 % | 37 % | 64 % | 58 % | 33 % | 16 % | **81 % / 17 von 21** |
+| v4 mit 3600 statt 2400 Episoden (`…/20261127_192819`) | 68 % | 43 % | 64 % | 63 % | 35 % | 15 % | 80 % / 17 von 21 |
+
+- **Rückzug-Varianten** (Datenmaschine probiert abgewandelte Rückzüge und behält nur, was ohne Verschieben gelingt):
+  nur 24 von 282 verschobenen „neben“-Szenen gerettet, kein messbarer Effekt – das Verschieben entsteht meist nicht
+  beim Rückzug. Standard daher aus (`--variants 3` schaltet sie ein).
+- **Neue Quellbahnen:** Seit Verstehen 2.0 werden die eingeblendeten Hochkant-Aufnahmen der Schnitt-Clips mit ihrer
+  eigenen Kamera rekonstruiert statt überbrückt. Das Verstehen wird besser, als Bewegungsquelle werden Video_9/10/11
+  aber schlechter (gelungene Übertragungen 132/134/152 → 72/107/110) – vermutlich unsaubere Übergänge am Schnitt.
+  Daher der Rückgang bei „neben X“ gegenüber v2 (offen).
+- **Kurze Versätze** (v4): In den Videos wird oft nur 4–8 cm versetzt, die Trainingsszenen legten Ziele aber immer
+  ≥ 12 cm entfernt an – in ihrer eigenen Szene gelang die Policy deshalb bei Video_13 zu 8 %, Video_30Grad 3 %,
+  Video_3 22 %. Mit der Hälfte der Ablage-Episoden auf 4–12 cm: alle drei 98–100 %, Ausbeute 47 → **81 %**. Dafür
+  sinken die zufälligen Szenen mit langen Wegen um ≈ 10 Punkte; 1,5-mal so viele Episoden ändern daran nichts.
+- **Offen:** „dicht neben X“ (T1-artig) bleibt bei ≈ 35 % – die gelernte Policy vermeidet das Wegschieben noch nicht
+  zuverlässig (Weg: RL mit Belohnung aus der TaskSpec, Meilenstein 3.4); Video_16 (20 %), Video_1_Figure (25 %),
+  Video_9 (33 %) und Video_18 (0 %, Videobahn scheitert schon) in ihrer eigenen Szene.
+
 - **H4 bestätigt (mit Abstand zur Obergrenze):** Aus den Videos entstehen neue Mehrschritt-Aufgaben – ohne
   Aufgabencode, ohne Mehrschritt-Demos und ohne neues Training; die Videobahn selbst passt nur zur Szene des Videos.
 - **Was nötig war** (gemessen auf 30 Szenen): Fähigkeitsdaten nur aus Pick-and-Place- und Stapel-Episoden mit zwei
@@ -477,8 +651,8 @@ anderen Würfel und wurden verworfen).
 
 **Grenzen (3.2):** Objekte brauchen einen eigenen Prompt; die Benennung zweier ähnlicher Würfel („bunt“ vs. „blau“)
 über die YOLOE-Klassen ist unzuverlässig (die Identität kommt aus Ort + Farbprofil, nicht aus dem Namen);
-Video_14/15/12 offen; Stellvertreter immer gleich große Würfel (eine flache Verpackung, auf die gestapelt wird, ist
-kein Würfel – die Stapelerkennung erwartet ähnlich große Objekte); Schein-Bezugsobjekte der Kontext-Erkennung
+Video_14/15/12 offen; Stellvertreter sind Würfel, nur Unterlagen werden als Quader mit gemessenen Maßen aufgestellt
+(die Stapelerkennung der Objektverfolgung erwartet weiter ähnlich große Objekte); Schein-Bezugsobjekte der Kontext-Erkennung
 („book“, „can“, „coaster“) werden ebenfalls als ruhende Würfel aufgestellt. Nächste Meilensteine: 3.3 bildbasierte Policy, 3.4 RL –
 Basislinie von Null vs. Feintuning mit Video-Vorwissen, 3.5 Latent-Action-Modell (Ausblick).
 
@@ -552,11 +726,52 @@ tests/                      pytest
 - In der Umgebung: Sollwert-Interpolation innerhalb des Steuerschritts + Geschwindigkeits-Feedforward
   (reduziert den Nachlauf der Positionsregler von ca. 4 cm auf ca. 1 mm).
 
-## Nächste Phasen
+## Nächste Phasen (Weg zum Ziel: Physical AI aus YouTube-Videos)
 
-1. **Neue, ungesehene Testclips** – Video_7–15 sind inzwischen Abstimmungsdaten; für Mehrschritt-Aufgaben auch
-   solche mit anderen Objekten/Perspektiven (ungesehene Stapel- und Ablagefolgen).
-2. **Phase 3.3 – bildbasierte Policy** (Front- + Handgelenkkamera), **3.4 – RL** (Basislinie von Null mit spärlicher
-   Belohnung vs. Feintuning mit Video-Vorwissen und Belohnung aus der TaskSpec), **3.5 – Latent-Action-Modell**.
-3. Evaluations-Set weiter ausbauen (YouTube, echter Mehrperspektiven-Clip); Objekt-Stellvertreter mit gemessenen
-   Maßen, metrischer Maßstab über bekannte Objektgröße, bewegte Kamera / Egoperspektive.
+**Leitprinzip:** Das System soll am Ende *intelligent* handeln – ohne fest einprogrammierte Verhaltensregeln (z. B.
+„erst den Arm anheben“). Was der Roboter wegen seines Körpers anders machen muss als die Hand im Video, soll er aus
+den Folgen in der Simulation lernen (Datenmaschine mit Varianten + Erfolgsfilter, RL mit Belohnung aus der TaskSpec).
+Bestehende Hilfen dieser Art (Sicherheitstrichter in der Bahnumsetzung, festes Abheben `LIFT_CLEAR` im Sequenzer)
+sind als „vorgeschrieben“ markiert und sollen durch Gelerntes ersetzt werden. Vorerst nur Simulation; später auf
+verschiedene echte Roboter übertragbar.
+
+**Leitkennzahl: Ausbeute** – Anteil der Clips, aus denen ohne Handarbeit eine richtige TaskSpec entsteht *und* die
+Policy die Aufgabe im nachgestellten Video-Szenario löst (`run_multistep.py`, Abschnitt „Ausbeute je Video“).
+
+1. **B1 Verstehen 2.0** (umgesetzt, siehe Testset-Abschnitt): Kameras bei Schnitten und Einblendungen, richtige Hand
+   über Schnitte, Objektverfolgung über Schnitte, Unterlagen mit Maßen, Prompt-Aufbereitung, Rückzug-Varianten in der
+   Datenmaschine, Ausbeute. **Offen:** ungesehenes **Set B** (≥ 10 neue eigene Clips: Schnitte inkl. zeitversetzt,
+   Unterlagen verschiedener Größe, „neben X“ dicht daneben, zwei sichtbare Hände, ≥ 3 neue Objekte, eine flache
+   Seitenansicht).
+2. **B2 Ohne Annotation, lokal mit Qwen-VL** (umgesetzt 29.11.): `--object-prompt auto` bzw. `evaluate_videos.py
+   --no-labels` – Qwen3.5-2B (Apache-2.0, lokal, 4,8 GB Grafikspeicher, 8–28 s je Clip) benennt die bewegten Objekte
+   samt Synonymen auf Schlüsselbildern. Nur lokal: Gewichte einmalig über `setup_assets.py`, danach `HF_HUB_OFFLINE=1`,
+   `local_files_only`, kein `trust_remote_code`; `tests/test_vlm.py` blockiert alle Netzverbindungen. Ergebnis: ohne
+   Labels ≈ mit Labels (Trainingsclips Simulation 75 / 75 %, T1–T23 13 / 14 von 23, Set B 3 / 5 von 16). Offen:
+   Unterlagen und Relationen von Qwen in die TaskSpec übernehmen (`check_relation` ist vorhanden).
+3. **B3 YouTube-Pilot:** 20–30 Clips mit Tisch-Manipulation, annotiert wie `Test_Annotations.xml`; Ausbeute messen.
+4. **B4 Meilenstein 3.4 – RL-Feintuning** mit Schritt-Belohnung aus der TaskSpec (Strafe für verschobene Objekte):
+   der Roboter lernt seine Körpergrenzen; vorgeschriebene Hilfen abschalten.
+   - *Selbstverbesserung* (`scripts/self_improve.py`, 29.11.): Die Policy handelt selbst, behalten wird, was gelingt,
+     ohne etwas zu verschieben, dann neu trainiert. **Verschlechtert** die Policy (Runde 0/1/2: 2er-Stapel 70/64/50 %,
+     Turm 43/38/17 %, zwei ablegen 68/50/33 %, „dicht neben X“ 30/26/21 %; `data/experiments/20261129_184226/`):
+     83 % der eigenen Episoden werden behalten, die Auswahl ist zu schwach, und die Policy imitiert ihr eigenes Rauschen
+     und Zögern. Nach Runde 2 abgebrochen.
+   - *Residual-RL* (`scripts/train_residual.py`, `vidlearn/learn/rl.py`): eine kleine Policy lernt mit PPO eine
+     Korrektur der TCP-Position zur festen Flow-Policy; Belohnung Schrittfortschritt + Erfolg, Strafe je verschobenem
+     Zentimeter eines anderen Objekts – lernt also auch aus Fehlschlägen. Erster Lauf (`data/experiments/20261129_191605/`,
+     460 000 Schritte in Einzelschritt-Szenen, ≈ 17 min auf 6 Kernen): „dicht neben X“ 30 → **44 %**, „neben X“ 55 → 61 %,
+     Ausbeute 82 → 85 % – genau das Belohnte (nicht wegschieben) wird gelernt; Mehrschritt-Aufgaben werden schlechter
+     (Turm 43 → 32 %, zwei ablegen 68 → 58 %, stapeln-dann-daneben 17 → 9 %), weil die Korrektur Zustände nach dem
+     Ablegen und am Schrittwechsel nie gesehen hat. Nächster Schritt: Training in Mehrschritt-Aufgaben (Sequenzer +
+     Korrektur, Belohnung je erreichtem Schritt), länger und mit Formung über den Abstand zum Ziel.
+   - *Mehrschritt-RL v1* (`--mode mix`, 920 000 Schritte, `data/experiments/20261129_202107/`): **schlechter** –
+     nur „dicht neben X“ 30 → 37 %, sonst Verluste (zwei ablegen 68 → 38 %, Ausbeute 82 → 73 %). Unter dem
+     Erkundungsrauschen (σ ≈ 0,3 × 1,5 cm) lernt die Korrektur eine Verschiebung, die ohne Rauschen schadet. v2: kleines
+     Rauschen, Strafe auf die Korrekturgröße, potentialbasierte Formung über den Abstand Objekt → Ziel
+     (`data/experiments/20261129_210433/`): überall leicht schlechter (zwei ablegen 68 → 52 %, „dicht neben X“ 30 → 24 %),
+     die Trainingskurve bleibt flach. **Fazit:** Residual-PPO mit ≈ 1 Mio. Schritten bringt hier keinen Gewinn; nötig wären
+     deutlich mehr Training oder ein anderer Ansatz (Flow-Policy direkt feintunen). Vorerst zurückgestellt.
+5. **B5 Meilenstein 3.3 – bildbasierte Policy** (Front- + Handgelenkkamera, Domain-Randomisierung).
+6. **B6 Übertragbarkeit:** zweiter Roboter aus Menagerie in der Simulation, aus denselben Videos trainiert.
+7. **B7 Meilenstein 3.5 – Latent-Action-Modell** (Ausblick, sobald B3 eine Videosammlung liefert).
