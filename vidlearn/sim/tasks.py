@@ -248,14 +248,15 @@ class SpecTask(Task):
                 taken.append(xy)
                 zxy.append(xy)
             pose = {}
-            for color in self.scene.cubes:
+            for i, color in enumerate(self.scene.cubes):
+                hz = self.half(i)[2]
                 if color in cubes:
                     x, y, yaw, *rest = cubes[color]
-                    pose[color] = (x, y, yaw, float(rest[0]) if rest else CUBE_HALF)
-                else:
-                    x, y = self._sample_xy(rng, taken, 0.12)
+                    pose[color] = (x, y, yaw, float(rest[0]) if rest else hz)
+                else:  # größere Objekte (Unterlagen) brauchen mehr Abstand
+                    x, y = self._sample_xy(rng, taken, max(0.12, 0.07 + float(np.hypot(*self.half(i)[:2]))))
                     taken.append(np.array([x, y]))
-                    pose[color] = (x, y, rng.uniform(-np.pi / 4, np.pi / 4), CUBE_HALF)
+                    pose[color] = (x, y, rng.uniform(-np.pi / 4, np.pi / 4), hz)
             if self._near_ok(pose, zxy) or not self.near or len(cubes) == len(self.scene.cubes):
                 break
         for i, xy in enumerate(zxy):
@@ -291,25 +292,51 @@ class SpecTask(Task):
         adr = self.cube_qadr[self.scene.cubes[i]]
         return data.qpos[adr : adr + 3].copy()
 
+    def half(self, i: int) -> np.ndarray:
+        """Halbe Kantenlängen (hx, hy, hz) von Objekt i (5-cm-Würfel, sofern nicht anders angegeben)."""
+        return np.asarray(self.scene.half(i), float)
+
+    def on_tolerance(self, obj: int, ref: int) -> np.ndarray:
+        """Erlaubte waagrechte Abweichung (dx, dy im Frame des Bezugsobjekts) für "obj auf ref": bei einem Würfel
+        on_tol, bei einer größeren Unterlage so viel, dass das Objekt mit mindestens halber Breite auf der Oberseite
+        steht."""
+        ho, hr = self.half(obj), self.half(ref)
+        return np.maximum(self.on_tol, hr[:2] - 0.5 * ho[:2])
+
+    def on_offset(self, data, obj: int, ref: int) -> np.ndarray:
+        """Lage von obj relativ zu ref im Frame von ref (waagrecht gedreht um dessen Gierwinkel)."""
+        adr = self.cube_qadr[self.scene.cubes[ref]]
+        w, x, y, z = data.qpos[adr + 3 : adr + 7]
+        yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        d = self.cube_xyz(data, obj)[:2] - self.cube_xyz(data, ref)[:2]
+        c, s = np.cos(yaw), np.sin(yaw)
+        return np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1]])
+
     def step_target(self, data, k: int) -> np.ndarray:
-        """Zielposition der Würfelmitte in Schritt k."""
-        _, kind, ref = self.steps[k]
+        """Zielposition der Objektmitte in Schritt k."""
+        obj, kind, ref = self.steps[k]
+        hz = self.half(obj)[2]
         if kind == "zone":
-            return np.array([*self.zones[ref][:2], CUBE_HALF])
+            return np.array([*self.zones[ref][:2], hz])
         if kind == "near":
             r = self.cube_xyz(data, ref)
             off = self.near[k][0]
-            return np.array([r[0] + off[0], r[1] + off[1], CUBE_HALF])
-        return self.cube_xyz(data, ref) + np.array([0.0, 0.0, 2 * CUBE_HALF])
+            return np.array([r[0] + off[0], r[1] + off[1], hz])
+        return self.cube_xyz(data, ref) + np.array([0.0, 0.0, self.half(ref)[2] + hz])
 
     def step_done(self, data, k: int) -> bool:
         obj, kind, ref = self.steps[k]
         p = self.cube_xyz(data, obj)
+        hz = self.half(obj)[2]
         if kind in ("zone", "near"):
             t = self.step_target(data, k)
-            return bool(np.linalg.norm(p[:2] - t[:2]) < self.zone_tol and p[2] < CUBE_HALF + 0.01)
+            return bool(np.linalg.norm(p[:2] - t[:2]) < self.zone_tol and p[2] < hz + 0.01)
         r = self.cube_xyz(data, ref)
-        return bool(np.linalg.norm(p[:2] - r[:2]) < self.on_tol and abs(p[2] - r[2] - 2 * CUBE_HALF) < 0.01)
+        if abs(p[2] - r[2] - self.half(ref)[2] - hz) >= 0.01:
+            return False
+        if np.allclose(self.half(ref), CUBE_HALF):  # Würfel auf Würfel: wie bisher kreisförmig
+            return bool(np.linalg.norm(p[:2] - r[:2]) < self.on_tol)
+        return bool((np.abs(self.on_offset(data, obj, ref)) < self.on_tolerance(obj, ref)).all())
 
     def update_progress(self, data) -> int:
         while self.progress < len(self.steps) and self.step_done(data, self.progress):
@@ -342,11 +369,21 @@ SPEC_COLORS = ("red", "blue", "yellow", "orange", "purple")
 NEAR_MIN, NEAR_MAX = 0.065, 0.15  # Abstand der Würfelmitten bei "near" [m] (5-cm-Würfel berühren sich nicht)
 
 
-def spec_task_desc(n_cubes: int, steps: list) -> dict:
+def spec_task_desc(n_cubes: int, steps: list, sizes: list | None = None) -> dict:
     """Beschreibung einer Mehrschritt-Aufgabe (JSON-tauglich, z. B. für Arbeitsprozesse). steps: je Schritt
     {"obj": i, "goal": "zone" | "on" | "near", "ref": j}; bei "zone" ist ref optional (Scheiben der Reihe nach), bei
     "near" gehört "offset": [dx, dy] dazu (Ziel relativ zum Bezugswürfel; Betrag auf NEAR_MIN…NEAR_MAX begrenzt,
-    damit sich die Würfel nicht überlappen)."""
+    damit sich die Würfel nicht überlappen). sizes: je Objekt halbe Kantenlängen [hx, hy, hz] oder None (= 5-cm-Würfel),
+    z. B. eine flache Unterlage, auf die gestellt wird."""
+    sizes_out = None
+    if sizes is not None and any(s for s in sizes):
+        if len(sizes) != n_cubes:
+            raise ValueError(f"sizes: {len(sizes)} Einträge für {n_cubes} Objekte")
+        sizes_out = []
+        for s in sizes:
+            if s and (len(s) != 3 or min(float(v) for v in s) <= 0):
+                raise ValueError(f"sizes: halbe Kantenlängen [hx, hy, hz] > 0 erwartet, nicht {s!r}")
+            sizes_out.append([round(float(v), 4) for v in s] if s else None)
     out, z = [], 0
     for s in steps:
         if s["goal"] == "zone":
@@ -365,7 +402,10 @@ def spec_task_desc(n_cubes: int, steps: list) -> dict:
             raise ValueError(f"Unbekanntes Schrittziel {s['goal']!r} (zone | on | near)")
     if not 1 <= n_cubes <= len(SPEC_COLORS):
         raise ValueError(f"1 bis {len(SPEC_COLORS)} Würfel möglich, nicht {n_cubes}")
-    return {"name": "spec", "cubes": int(n_cubes), "steps": out}
+    desc = {"name": "spec", "cubes": int(n_cubes), "steps": out}
+    if sizes_out is not None:
+        desc["sizes"] = sizes_out
+    return desc
 
 
 def make_task_class(task) -> type[Task]:
@@ -375,14 +415,15 @@ def make_task_class(task) -> type[Task]:
             raise ValueError(f"Unbekannte Aufgabe '{task}', verfügbar: {list(TASKS)} oder eine Mehrschritt-Beschreibung")
         return TASKS[task]
     if isinstance(task, dict) and task.get("name") == "spec":
-        desc = spec_task_desc(task["cubes"], task["steps"])
+        desc = spec_task_desc(task["cubes"], task["steps"], task.get("sizes"))
         steps = tuple((s["obj"], s["goal"], s["ref"]) for s in desc["steps"])
         zones = max([s[2] + 1 for s in steps if s[1] == "zone"], default=0)
         near = {}
         for k, s in enumerate(desc["steps"]):
             if s["goal"] == "near":
                 near[k] = (tuple(s["offset"]), zones + len(near))
-        scene = SceneConfig(cubes=SPEC_COLORS[: desc["cubes"]], zones=zones + len(near))
+        sizes = tuple(tuple(s) if s else () for s in desc.get("sizes") or ())
+        scene = SceneConfig(cubes=SPEC_COLORS[: desc["cubes"]], zones=zones + len(near), sizes=sizes)
         return type("SpecTaskInstance", (SpecTask,), {"scene": scene, "steps": steps, "near": near,
                                                       "horizon": 200 * len(steps)})  # fmt: skip
     raise ValueError(f"Aufgabe nicht erkannt: {task!r}")

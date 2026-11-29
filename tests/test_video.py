@@ -416,6 +416,24 @@ def test_table_rotation_matches_pitch_convention(pitch):
     assert pitch_roll(normal)[0] == pytest.approx(pitch, abs=1e-6)
 
 
+def test_content_box_finds_pillarboxed_insert():
+    """Eingeblendete Hochkant-Aufnahme: schwarze Seitenbalken (mit 5-px-Schnittartefakt am Rand) werden erkannt."""
+    from vidlearn.video.camera import content_box
+
+    rng = np.random.default_rng(0)
+    frames = []
+    for _ in range(5):
+        f = np.zeros((1080, 1920, 3), np.uint8)
+        f[:, 658:1262] = rng.integers(40, 255, (1080, 604, 3))
+        f[:, 1915:] = 140  # heller Streifen am rechten Rand
+        frames.append(f)
+    frames[0][:, :] = 120  # ein Bild vom Schnittrand (Vollbild) ändert nichts
+    assert content_box(frames) == (658, 0, 1262, 1080)
+    full = [rng.integers(0, 255, (720, 1280, 3)).astype(np.uint8) for _ in range(3)]
+    full[0][:, :20] = 0  # dunkler Rand, kein Balken
+    assert content_box(full) == (0, 0, 1280, 720)
+
+
 def test_fit_plane_with_outliers():
     from vidlearn.video.camera import fit_plane
 

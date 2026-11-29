@@ -58,6 +58,12 @@ STACK_RATIO = 1.4  # Turm: Box mindestens so viel höher als das Objekt allein
 STACK_MIN_TIME = 0.3  # Stapelort nur mit so viel Turm-Evidenz [s]
 C_UNSEEN_SWITCH = 3.0  # Greifen/Ablegen, während die Hand nicht erkannt wird (z. B. am Bildrand abgeschnitten)
 MIN_CARRY = 0.3  # bewegtes Objekt: mindestens eine so lange Tragephase [s]
+# Die rohen Zustandszeiten sind verzerrt (Greifen zu spät, Ablegen bis ≈ 1 s zu früh, siehe refine_events) – die Hand
+# gilt daher etwas länger als belegt, wenn das nächste Objekt gesucht wird (T22: Röhrchen "gegriffen", während die Hand
+# den Würfel noch hielt).
+BUSY_PAD = (0.3, 0.8)  # vor dem rohen Greifen / nach dem rohen Ablegen [s]
+SAME_OBJECT_GAP = 1.0  # Greifen so kurz nach einem Ablegen am selben Ort = dasselbe Objekt [s]
+MIN_DWELL = 0.2  # kürzere Ruhe zwischen zwei Tragephasen bzw. kürzeres "Greifen" am selben Ort ist Flackern [s]
 
 
 # ---------------------------------------------------------------------------------------------- Erkennungen
@@ -421,6 +427,10 @@ def track_object_states(
             D[0, K] = 10.0 + E[0, K]  # Objekt schon zu Beginn in der Hand: unwahrscheinlich, aber möglich
     else:
         D[0, K] = E[0, K]  # nach einem Schnitt: Objekt ist in der Hand
+        # … oder wurde genau am Schnitt abgelegt (T21: abgestellt 0,3 s vor dem Schnitt, die Hand löst sich erst in
+        # der nächsten Einstellung): ruhend beginnen wie nach einem Ablegen – nur an einem freien Ort, an dem die Hand ist
+        start_put = can_put[0] & (before[0] < 0.5) if K else np.zeros(0, bool)
+        D[0, :K] = np.where(start_put, enter + extra[0] + E[0, :K], INF)
     for t in range(1, n):
         prev = D[t - 1]
         # ruht an k: bleibt (0) oder wird abgelegt (Hand → k, nur wenn Hand dort)
@@ -443,6 +453,7 @@ def track_object_states(
     for t in range(n - 1, 0, -1):
         state[t - 1] = B[t, state[t]]
     state = np.where(state == K, -1, state)
+    state = min_dwell(state, max(1, int(round(MIN_DWELL / dt))))
 
     # --- Objektbahn: Ruhe = Ort, Hand = Greifpunkt + Versatz beim Aufnehmen (bzw. sichtbare Erkennung)
     boxes = np.zeros((n, 4))
@@ -477,6 +488,31 @@ def track_object_states(
     track = ObjectTrack(dets.t.copy(), hand.frame_idx.copy(), np.ones(n, bool), boxes, W_, H_, fps, meta, detected, state)
     free = (np.column_stack([p.frames for p in places]) & ~near) if places else np.zeros((n, 0), bool)
     return StateResult(track, places, k0, events, free, ref_hist, o, gain=gain)
+
+
+def min_dwell(state: np.ndarray, min_frames: int) -> np.ndarray:
+    """Physikalische Mindestdauern: Ein Objekt ruht nicht für einen Augenblick zwischen zwei Tragephasen (→ getragen),
+    und ein "Greifen", das nach einem Augenblick am selben Ort endet, ist kein Greifen (→ ruht). Ohne das flackerte der
+    Zustand bei schlecht erkannter Hand im Einzelbildtakt (T23: 30 Greif-/Ablegewechsel in 3 s)."""
+    st = np.asarray(state).copy()
+    n = len(st)
+    for _ in range(3):  # wenige Durchgänge genügen (Segmente verschmelzen paarweise)
+        changed = False
+        bounds = np.flatnonzero(np.diff(st)) + 1
+        starts, ends = np.r_[0, bounds], np.r_[bounds, n]
+        for a, b in zip(starts, ends):
+            if b - a >= min_frames or a == 0 or b == n:
+                continue
+            before, after = st[a - 1], st[b]
+            if st[a] >= 0 and before == -1 and after == -1:  # kurze Ruhe zwischen zwei Tragephasen
+                st[a:b] = -1
+                changed = True
+            elif st[a] == -1 and before >= 0 and before == after:  # kurzes "Greifen" am selben Ort
+                st[a:b] = before
+                changed = True
+        if not changed:
+            break
+    return st
 
 
 # ---------------------------------------------------------------------------------------------- mehrere Einstellungen
@@ -565,6 +601,14 @@ def track_object_states_shots(
                 state[i], boxes[i] = state[j], boxes[j]
             else:
                 state[i] = -1
+    # Wechsel genau am Schnitt (Einstellung endet "in der Hand", nächste beginnt ruhend – abgelegt, während die andere
+    # Kamera lief) als Ereignis festhalten; sonst fehlte dem Objekt das Ablegen (T22: Röhrchen)
+    for a, _, _ in good[1:]:
+        if a > 0 and state[a - 1] == -1 and state[a] >= 0 and not any(abs(te - dets.t[a]) < 1e-6 for _, te, _ in events):
+            events.append(("loslassen", float(dets.t[a]), int(state[a])))
+        elif a > 0 and state[a - 1] >= 0 and state[a] == -1 and not any(abs(te - dets.t[a]) < 1e-6 for _, te, _ in events):
+            events.append(("greifen", float(dets.t[a]), int(state[a - 1])))
+    events.sort(key=lambda e: e[1])
     first = good[0][2]
     meta = {"method": "prompt", "places": len(places), "start_place": int(first.start_place), "events": events,
             "shots": [[a, b] for a, b, _ in parts], "start": dets.meta.get("start"), "end": dets.meta.get("end"),
@@ -591,6 +635,39 @@ def _first_grasp(res: StateResult) -> float:
     return next((te for kind, te, _ in res.events if kind == "greifen"), np.inf)
 
 
+def _padded(mask: np.ndarray, t: np.ndarray, pad: tuple[float, float]) -> np.ndarray:
+    """Tragephasen (True-Läufe) um pad = (davor, danach) Sekunden verlängert."""
+    from vidlearn.video.retarget import _runs
+
+    out = mask.copy()
+    for a, b in _runs(mask):
+        out[(t >= t[a] - pad[0]) & (t <= t[b - 1] + pad[1])] = True
+    return out
+
+
+def _regrasps_released(r: StateResult, chosen: list[StateResult], ranges, gap: float = SAME_OBJECT_GAP) -> bool:
+    """Beginnt Objekt r damit, dass es kurz nach dem Ablegen eines schon gewählten Objekts am selben Ort gegriffen wird?
+    Dann ist es dasselbe Objekt (T23: Hand + abgelegter Würfel als zweites Objekt erkannt)."""
+    g = next(((te, k) for kind, te, k in r.events if kind == "greifen"), None)
+    if g is None:
+        return False
+    tg, kg = g
+    box_g = r.places[kg].box if kg >= 0 else None
+    if box_g is None:
+        return False
+    shot = lambda te: next((i for i, (a, b) in enumerate(ranges) if r.track.t[a] <= te <= r.track.t[b - 1]), -1)  # noqa: E731
+    for c in chosen:
+        for kind, te, k in c.events:
+            if kind != "loslassen" or k < 0 or not (0 <= tg - te <= gap) or shot(te) != shot(tg):
+                continue
+            bc = c.places[k].box
+            size = np.sqrt(bc[2] * bc[3])
+            d = np.linalg.norm((np.asarray(box_g[:2]) + np.asarray(box_g[2:]) / 2) - (np.asarray(bc[:2]) + np.asarray(bc[2:]) / 2))
+            if d <= size:
+                return True
+    return False
+
+
 def track_objects(
     dets: FrameDetections,
     hand: HandTrack,
@@ -609,7 +686,11 @@ def track_objects(
 
     n = len(dets.t)
     ranges = list(ranges) if ranges else [(0, n)]
-    a, b = next(((a, b) for a, b in ranges if hand.valid[a:b].sum() >= 3), ranges[0])
+    # Kandidaten aus der ersten *ausreichend langen* Einstellung mit Hand (Set B TT14: die erste "Einstellung" war ein
+    # 0,9 s langer, überbelichteter Schnipsel – dort war kaum ein Objekt sicher zu sehen)
+    longest = max(b - a for a, b in ranges)
+    a, b = next(((a, b) for a, b in ranges if hand.valid[a:b].sum() >= 3 and b - a >= min(2.0 * fps, 0.5 * longest)),
+                next(((a, b) for a, b in ranges if hand.valid[a:b].sum() >= 3), ranges[0]))  # fmt: skip
     sd, sh = _slice_dets(dets, a, b), _slice_hand(hand, a, b)
     places = build_places(sd, b - a, max_size=MAX_SIZE_HANDS * hand_size(sh))
     early = sd.t <= sd.t[0] + 0.3 * max(sd.t[-1] - sd.t[0], 0.1)
@@ -625,14 +706,14 @@ def track_objects(
                 continue
             r = track_object_states_shots(dets, hand, video_size, fps, ranges, start_box=p.box, busy=busy, multi=True,
                                           blocked=blocked)  # fmt: skip
-            if r is None or not _complete(r):
+            if r is None or not _complete(r) or _regrasps_released(r, chosen, ranges):
                 continue
             if best is None or r.gain > best.gain:
                 best = r
         if best is None or best.gain < min_gain:
             break
         chosen.append(best)
-        busy |= best.track.state == -1
+        busy |= _padded(best.track.state == -1, dets.t, BUSY_PAD)
         st = best.track.state
         t_g = _first_grasp(best)
         k0 = best.start_place
@@ -692,6 +773,52 @@ def _support(results: list[StateResult], i: int, k: int, te: float, level: list[
         return max(hits, key=lambda j: level[j]) if hits else -1
     hits = [j for j in others if resting(j)[0] and _sits_on(box_i, _box_at(results[j], te, after=False))]
     return max(hits, key=lambda j: level[j]) if hits else None
+
+
+def _carries(res: StateResult) -> list[list]:
+    """Tragephasen aus den Ereignissen: [i_greifen, t_greifen, i_loslassen, t_loslassen] (Indizes in res.events,
+    fehlende Seite None)."""
+    out, open_ = [], None
+    for j, (kind, te, _) in enumerate(res.events):
+        if kind == "greifen":
+            open_ = [j, te, None, None]
+            out.append(open_)
+        elif open_ is not None:
+            open_[2], open_[3] = j, te
+            open_ = None
+    return out
+
+
+def enforce_one_hand(results: list[StateResult], gap: float = 0.1) -> int:
+    """Nach der Verfeinerung der Zeitpunkte: Eine Hand hält höchstens ein Objekt. Überlappt eine Tragephase die eines
+    Objekts mit stärkerem Beleg (gain), weicht das schwächere aus – sein Greifen rückt hinter das Ablegen des anderen
+    bzw. sein Ablegen vor dessen Greifen; dazwischen ruht es am bisherigen Ort. (T22: Das Röhrchen ist in der
+    Seitenansicht kaum erkannt; sein geschätztes Greifen fiel in die Zeit, in der die Hand den Würfel hielt.)
+    Gibt die Zahl der Korrekturen zurück. Ändert events und track.state."""
+    order = sorted(range(len(results)), key=lambda i: -results[i].gain)
+    fixed = 0
+    for rank, i in enumerate(order):
+        r = results[i]
+        t, st = r.track.t, r.track.state
+        for c in _carries(r):
+            jg, tg, jr, tr = c
+            for jj in order[:rank]:  # stärkere Objekte
+                for _, ga, _, ra in _carries(results[jj]):
+                    ra = ra if ra is not None else t[-1]
+                    end = tr if tr is not None else t[-1]
+                    if ga <= tg < ra and ra + gap < end - 0.2:  # Greifen während das andere getragen wird
+                        k = r.events[jg][2]
+                        st[(t >= tg) & (t < ra + gap)] = k
+                        r.events[jg] = ("greifen", float(ra + gap), k)
+                        c[1] = tg = ra + gap
+                        fixed += 1
+                    elif tr is not None and ga < tr <= ra and tg < ga - gap - 0.2:  # Ablegen während das andere getragen wird
+                        k = r.events[jr][2]
+                        st[(t > ga - gap) & (t <= tr)] = k
+                        r.events[jr] = ("loslassen", float(ga - gap), k)
+                        c[3] = tr = ga - gap
+                        fixed += 1
+    return fixed
 
 
 def object_steps(results: list[StateResult]) -> list[dict]:
@@ -888,35 +1015,54 @@ def refine_events(
 
 
 # ---------------------------------------------------------------------------------------------- Hand wählen
-def choose_interacting_hand(track: HandTrack, dets: FrameDetections, ranges: list[tuple[int, int]], near_factor: float = 0.3):
-    """Pro Einstellung die Hand wählen, die mit dem Objekt hantiert: die Hand, die öfter an einer Objekterkennung ist
-    (sind beide Hände im Bild, ruht die andere oft – "meiste Bewegung" allein reicht nicht, z. B. an Schnitten).
+def choose_interacting_hand(track: HandTrack, dets: FrameDetections, ranges: list[tuple[int, int]], near_factor: float = 0.3,
+                            move_hands: float = 0.5, window_s: float = 0.5):  # fmt: skip
+    """Pro Einstellung die Hand wählen, die mit dem Objekt hantiert: gezählt werden Frames, in denen die Hand an einer
+    Objekterkennung ist *und* sich bewegt (Handteller in ±window_s um mehr als move_hands Handgrößen versetzt) – eine
+    ruhende Hand neben den Objekten zählt nicht (T23: sie lag neben dem Turm und gewann am Schnitt). Bei Gleichstand
+    bleibt es dieselbe physische Hand wie in der vorigen Einstellung (links/rechts aus meta["hands_per_shot"]).
     Gibt (HandTrack mit ggf. vertauschter Haupthand, Wahl je Einstellung) zurück."""
     if track.alt_valid is None:
         return track, ["haupt"] * len(ranges)
     out, choice = track, []
     size = np.sqrt(dets.box[:, 2] * dets.box[:, 3]) if len(dets.box) else np.zeros(0)
-    for a, b in ranges:
+    labels = track.meta.get("hands_per_shot") or []
+    win = max(1, int(round(window_s * track.fps)))
+    prev_label = None
+    for s_i, (a, b) in enumerate(ranges):
         scores = []
         for alt in (False, True):
             lm = (track.alt_image_lm if alt else track.image_lm)[:, :, :2] * [track.width, track.height]
             va = track.alt_valid if alt else track.valid
+            palm = lm[:, [WRIST, 5, MIDDLE_MCP, 13, 17]].mean(axis=1)
             pts_v = lm[a:b][va[a:b]]
             hsz = float(np.median(np.linalg.norm(pts_v[:, MIDDLE_MCP] - pts_v[:, WRIST], axis=1))) if len(pts_v) else 100.0
-            count = 0
+            moving = near = 0
             for i in range(a, b):
                 if not va[i]:
                     continue
                 for m in np.flatnonzero(dets.frame == i):
                     if size[m] <= MAX_SIZE_HANDS * hsz and _box_distance(lm[i], dets.box[m]) <= near_factor * size[m]:
-                        count += 1
+                        near += 1
+                        j0, j1 = max(a, i - win), min(b, i + win + 1)
+                        P = palm[j0:j1][va[j0:j1]]
+                        moving += bool(len(P) > 1 and np.linalg.norm(P.max(axis=0) - P.min(axis=0)) > move_hands * hsz)
                         break
-            scores.append(count)
-        if scores[1] > scores[0]:
+            scores.append((moving, near))
+        main_label = labels[s_i] if s_i < len(labels) else None
+        other_label = {"left": "right", "right": "left"}.get(main_label)
+        if scores[1] > scores[0] and scores[1][0] > scores[0][0]:
+            use_alt = True
+        elif scores[1][0] == scores[0][0] and prev_label is not None and other_label == prev_label:
+            use_alt = True  # Gleichstand bei der Bewegung: dieselbe physische Hand wie zuvor
+        else:
+            use_alt = scores[1][0] == scores[0][0] and scores[1][1] > scores[0][1] and prev_label is None
+        if use_alt:
             out = out.swapped(a, b)
             choice.append("andere")
         else:
             choice.append("haupt")
+        prev_label = (other_label if use_alt else main_label) or prev_label
     return out, choice
 
 

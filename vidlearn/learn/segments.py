@@ -109,16 +109,20 @@ def source_from_trajectory(traj: Trajectory, name: str | None = None) -> SourceD
     if desc is not None:  # Mehrschritt-Szene (tasks.SpecTask): nur Videos mit genau einem Schritt sind Quellen
         if len(desc["steps"]) != 1 or desc["steps"][0]["obj"] != 0:
             raise ValueError(f"Mehrschritt-Videobahn ({len(desc['steps'])} Schritte) – keine Einzelschritt-Quelle")
+        sizes = desc.get("sizes") or []
+        hz = lambda i: float(sizes[i][2]) if i < len(sizes) and sizes[i] else CUBE_HALF  # noqa: E731  halbe Höhe
+        obj = [rx, ry, hz(0)]
         st = desc["steps"][0]
         if st["goal"] == "zone":
             zx, zy = scene["zones"][st["ref"]][:2]
-            place = [zx, zy, CUBE_HALF]
+            place = [zx, zy, hz(0)]
         elif st["goal"] == "near":  # neben einem ruhenden Bezugswürfel: Ablagepunkt = Bezug + Versatz
             cx, cy = list(scene["cubes"].values())[st["ref"]][:2]
-            place = [cx + st["offset"][0], cy + st["offset"][1], CUBE_HALF]
-        else:
-            cx, cy = list(scene["cubes"].values())[st["ref"]][:2]
-            place = [cx, cy, 3 * CUBE_HALF]
+            place = [cx + st["offset"][0], cy + st["offset"][1], hz(0)]
+        else:  # auf einem Würfel bzw. einer Unterlage (Mitte + halbe Höhen)
+            ref = list(scene["cubes"].values())[st["ref"]]
+            cz = float(ref[3]) if len(ref) > 3 else hz(st["ref"])
+            place = [ref[0], ref[1], cz + hz(st["ref"]) + hz(0)]
     elif "goal" in scene:
         place = [scene["goal"][0], scene["goal"][1], CUBE_HALF]
     else:  # stack: Ablage auf dem blauen Würfel
@@ -192,11 +196,31 @@ def retime(pos, yaw, grip, dt: float, v_min: float = V_MIN, v_max: float = V_MAX
     return p, np.interp(t_new, t_old, yaw), grip[idx], float(t_old[-1] / ((n - 1) * dt))
 
 
+def vary_retreat(pos: np.ndarray, k_release: int, dt: float, turn: float = 0.0, lift: float = 0.0) -> np.ndarray:
+    """Rückzug nach dem Loslassen abwandeln: waagrecht um `turn` [rad] um den Ablagepunkt gedreht, zusätzlich bis zu
+    `lift` [m] angehoben (weich, erst nachdem der Greifer geöffnet hat). Keine Regel – die Datenmaschine probiert
+    solche Varianten aus und behält nur, was in der Simulation gelingt, ohne andere Objekte zu verschieben; was zum
+    Greifer passt, entscheiden so die Folgen und nicht eine Vorgabe."""
+    out = np.array(pos, float)
+    if k_release >= len(out):
+        return out
+    rel = out[max(k_release - 1, 0)]
+    if turn:
+        c, s = np.cos(turn), np.sin(turn)
+        out[k_release:, :2] = rel[:2] + (out[k_release:, :2] - rel[:2]) @ np.array([[c, s], [-s, c]])
+    if lift:
+        k0 = k_release + int(round(KEEP_AFTER_GRIP / dt))
+        ramp = np.clip((np.arange(len(out)) - k0) / max(1, int(round(0.4 / dt))), 0.0, 1.0)
+        out[:, 2] += lift * ramp * ramp * (3 - 2 * ramp)
+    return out
+
+
 def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_quat, dt: float | None = None,
              near: float = NEAR_RADIUS, margin: float = BLEND_MARGIN, retreat_s: float = RETREAT_S,
-             compress: bool = True) -> Transferred:  # fmt: skip
+             compress: bool = True, variant: dict | None = None) -> Transferred:  # fmt: skip
     """Quelle auf eine neue Szene umrechnen (Objekt bei obj_pos/obj_quat, Ablage der Objektmitte bei place_pos).
-    compress=False: menschliches Verweilen nicht kürzen (nur zu schnelle Abschnitte strecken)."""
+    compress=False: menschliches Verweilen nicht kürzen (nur zu schnelle Abschnitte strecken).
+    variant: {"turn": rad, "lift": m} – abgewandelter Rückzug (vary_retreat), sonst wie im Video."""
     dt = dt or src.dt
     obj_pos, place_pos = np.asarray(obj_pos, float), np.asarray(place_pos, float)
     ig, ir = src.i_grasp, src.i_release
@@ -228,6 +252,8 @@ def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_qua
         carry_mode = "blend"
         wc = _blend_weight(src.pos[ig:ic], margin)
         pos[ig - i0 : ic - i0] = src.pos[ig:ic] @ R.T + (1 - wc)[:, None] * d_obj + wc[:, None] * d_goal
+    if variant:
+        pos = vary_retreat(pos, ic - i0, src.dt, float(variant.get("turn", 0.0)), float(variant.get("lift", 0.0)))
     yaw = src.yaw[i0:i_end] + dpsi
     grip = src.grip[i0:i_end].copy()
     # 2) Zeitlicher Ablauf: Verweilen kürzen, zu schnelle Abschnitte (längerer Tragweg als im Video) strecken
@@ -248,6 +274,6 @@ def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_qua
         traj = traj.resample(dt)
         yaw = np.interp(np.arange(len(traj)) * dt, np.arange(len(yaw)) * src.dt, yaw)
     info = {"rotation_deg": float(np.degrees(dpsi)), "time_ratio": f, "connect_steps": n_c, "cropped_from": int(i0),
-            "carry_mode": carry_mode,
+            "carry_mode": carry_mode, "variant": dict(variant or {}),
             "carry_extra_m": float(np.linalg.norm((d_goal - d_obj)[:2]))}  # fmt: skip
     return Transferred(traj, yaw, info)

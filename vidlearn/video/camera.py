@@ -9,6 +9,9 @@ Ablauf:
    Normale = "oben", Abstand der Kamera zur Ebene = Kamerahöhe [m].
 3. Drehung Kamera → Tisch: z = Normale, x = Richtung "von der Person weg" (Unterarm Handgelenk → Fingeransatz,
    auf die Tischebene projiziert), y = z × x. So steht die Person – wie bisher – beim Roboterfuß.
+
+Eingeblendete Hochkant- oder Breitbild-Aufnahmen (schwarze Seiten- bzw. Ober-/Unterbalken, auf YouTube häufig) werden
+erkannt; MoGe sieht nur den Bildinhalt, die Intrinsik wird auf das Vollbild zurückgerechnet (Hauptpunkt verschoben).
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from vidlearn.video.objects import _read_frame, hand_arm_mask
 
 DEFAULT_GEOMETRY_MODEL = "Ruicheng/moge-2-vits-normal"
 INFER_WIDTH = 640  # Arbeitsauflösung für MoGe
+BAR_LEVEL = 24  # Grauwert, unter dem eine Bildspalte/-zeile als schwarzer Balken gilt (95-%-Perzentil der Spalte)
+BAR_MIN = 0.04  # Balken erst ab diesem Anteil der Bildbreite/-höhe abschneiden
 
 
 def geometry_available() -> bool:
@@ -50,6 +55,7 @@ class CameraEstimate:
     fov_deg: float  # Bildwinkel entlang der längeren Bildseite
     frames: list  # verwendete Zeitpunkte [s]
     inlier_ratio: float
+    content: list | None = None  # Bildinhalt ohne schwarze Balken (x0, y0, x1, y1) [px]; None = ganzes Bild
 
     @property
     def K(self) -> Intrinsics:
@@ -130,17 +136,55 @@ def table_rotation(normal: np.ndarray, forward: np.ndarray) -> np.ndarray:
     return np.vstack([x, y, z])
 
 
-def plane_from_image(estimator: GeometryEstimator, rgb: np.ndarray, box, hand_lm: np.ndarray | None = None):
+def content_box(frames: list[np.ndarray], level: float = BAR_LEVEL, min_frac: float = BAR_MIN) -> tuple[int, int, int, int]:
+    """Bildinhalt ohne schwarze Balken (eingeblendete Hochkant-/Breitbild-Aufnahme): (x0, y0, x1, y1) [px].
+    Eine Spalte/Zeile gilt als Balken, wenn sie im Median der Bilder dunkel ist (95-%-Perzentil < level) – ein
+    einzelnes Bild am Schnittrand ändert nichts."""
+    H, W = frames[0].shape[:2]
+    cols, rows = [], []
+    for rgb in frames:
+        g = rgb.mean(axis=2) if rgb.ndim == 3 else rgb.astype(float)
+        cols.append(np.percentile(g, 95, axis=0))
+        rows.append(np.percentile(g, 95, axis=1))
+    dark_c, dark_r = np.median(cols, axis=0) < level, np.median(rows, axis=0) < level
+
+    def span(dark: np.ndarray) -> tuple[int, int]:
+        """Längster zusammenhängender heller Bereich (schmale helle Streifen am Rand – Schnittartefakte – zählen nicht;
+        dunkle Lücken unter 2 % der Länge innerhalb des Bildinhalts werden überbrückt)."""
+        lit = np.flatnonzero(~dark)
+        if len(lit) == 0:
+            return 0, len(dark)
+        breaks = np.flatnonzero(np.diff(lit) > max(2, int(0.02 * len(dark))))
+        starts = np.r_[lit[0], lit[breaks + 1]]
+        ends = np.r_[lit[breaks], lit[-1]] + 1
+        k = int(np.argmax(ends - starts))
+        a, b = int(starts[k]), int(ends[k])
+        if a < min_frac * len(dark) and len(dark) - b < min_frac * len(dark):
+            return 0, len(dark)  # nur ein dunkler Rand, kein Balken
+        return a, b
+
+    (x0, x1), (y0, y1) = span(dark_c), span(dark_r)
+    return x0, y0, x1, y1
+
+
+def plane_from_image(estimator: GeometryEstimator, rgb: np.ndarray, box, hand_lm: np.ndarray | None = None,
+                     content: tuple[int, int, int, int] | None = None):  # fmt: skip
     """Tischebene aus einem Bild: RANSAC durch die Punkte in einem Ring um die Objektbox (ohne Objekt, Hand, Arm).
-    Gibt (Normale, Abstand c, Inlier-Anteil, Intrinsik 3×3) oder None."""
-    pts, valid, K = estimator.infer(rgb)
+    content = Bildinhalt ohne Balken (x0, y0, x1, y1); nur er geht an MoGe. Box und Landmarks in Vollbild-Koordinaten.
+    Gibt (Normale, Abstand c, Inlier-Anteil, Intrinsik 3×3 im Vollbild) oder None."""
     H, W = rgb.shape[:2]
+    x0, y0, x1, y1 = content if content is not None else (0, 0, W, H)
+    pts, valid, K = estimator.infer(np.ascontiguousarray(rgb[y0:y1, x0:x1]))
+    K = K.copy()
+    K[0, 2] += x0  # Hauptpunkt zurück ins Vollbild
+    K[1, 2] += y0
     h, w = pts.shape[:2]
-    sx, sy = w / W, h / H
+    sx, sy = w / (x1 - x0), h / (y1 - y0)
     if box is None:  # kein ruhendes Objekt bekannt: dominante Ebene im ganzen Bild (ohne Hand/Arm)
         ring = np.full((h, w), 255, np.uint8)
     else:
         x, y, bw, bh = box
+        x, y = x - x0, y - y0
         size = np.sqrt(bw * bh)
         ring = np.zeros((h, w), np.uint8)
         cv2.rectangle(ring, (int((x - 1.5 * size) * sx), int((y - 1.5 * size) * sy)),
@@ -148,7 +192,8 @@ def plane_from_image(estimator: GeometryEstimator, rgb: np.ndarray, box, hand_lm
         cv2.rectangle(ring, (int((x - 0.15 * size) * sx), int((y - 0.15 * size) * sy)),
                       (int((x + bw + 0.15 * size) * sx), int((y + bh + 0.15 * size) * sy)), 0, -1)  # fmt: skip
     if hand_lm is not None:
-        ring[cv2.resize(hand_arm_mask(hand_lm, W, H), (w, h), interpolation=cv2.INTER_NEAREST) > 0] = 0
+        arm = hand_arm_mask(hand_lm, W, H)[y0:y1, x0:x1]
+        ring[cv2.resize(arm, (w, h), interpolation=cv2.INTER_NEAREST) > 0] = 0
     sel = (ring > 0) & valid
     if sel.sum() < 200:
         return None
@@ -204,13 +249,18 @@ def estimate_camera(
         samples = [(float(hand.t[i]), None) for i in idx]
     if not samples:
         return None
+    images = [(t, box, _read_frame(video, t)) for t, box in samples]
+    images = [(t, box, rgb) for t, box, rgb in images if rgb is not None]
+    if not images:
+        return None
+    # Balken aus Bildern im Inneren der Einstellung (nicht am Schnitt)
+    inner = np.linspace(a + 0.15 * (b - a), b - 1 - 0.15 * (b - a), 5).astype(int) if b - a > 10 else []
+    probe = [f for f in (_read_frame(video, float(hand.t[i])) for i in inner) if f is not None]
+    content = content_box(probe or [rgb for _, _, rgb in images])
     normals, heights, inl, Ks = [], [], [], []
-    for t, box in samples:
-        rgb = _read_frame(video, t)
-        if rgb is None:
-            continue
+    for t, box, rgb in images:
         i = int(np.argmin(np.abs(hand.t - t)))
-        res = plane_from_image(estimator, rgb, box, hand.image_lm[i] if hand.valid[i] else None)
+        res = plane_from_image(estimator, rgb, box, hand.image_lm[i] if hand.valid[i] else None, content)
         if res is None:
             continue
         n, c, r, K = res
@@ -234,7 +284,8 @@ def estimate_camera(
     R = table_rotation(n, forward)
 
     pitch, roll = pitch_roll(n)
-    W_, H_ = hand.width, hand.height
+    W_, H_ = content[2] - content[0], content[3] - content[1]  # Bildwinkel des Inhalts (ohne Balken)
     fov = float(np.degrees(2 * np.arctan(max(W_, H_) / 2 / (intr.fx if W_ >= H_ else intr.fy))))
+    full = content == (0, 0, hand.width, hand.height)
     return CameraEstimate(intr.fx, intr.fy, intr.cx, intr.cy, n.tolist(), height, R.tolist(), pitch, roll, fov,
-                          [s[0] for s in samples], float(np.mean(inl)))  # fmt: skip
+                          [s[0] for s in images], float(np.mean(inl)), None if full else list(content))  # fmt: skip

@@ -1,7 +1,7 @@
 """Lädt externe Assets:
 - Franka-Panda-Modell aus MuJoCo Menagerie (Sparse-Checkout, nur benötigter Ordner)
 - MediaPipe-Handmodell (hand_landmarker.task) für die Video-Pipeline
-- optional: YOLOE-26 (Objekterkennung) und MoGe-2 (Kamerageometrie), falls installiert
+- optional: YOLOE-26 (Objekterkennung), MoGe-2 (Kamerageometrie) und Qwen3.5 (Bild-Sprach-Modell), falls installiert
 
 Aufruf:  python scripts/setup_assets.py
 """
@@ -81,11 +81,30 @@ def setup_geometry() -> bool:
     return True
 
 
+def setup_vlm() -> bool:
+    """Gewichte des lokalen Bild-Sprach-Modells (Qwen3.5) einmalig laden – nur wenn transformers installiert ist.
+    Danach arbeitet vidlearn.video.vlm vollständig offline."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import transformers  # noqa: F401
+    except ImportError:
+        print("Bild-Sprach-Modell (transformers) nicht installiert (optional) – übersprungen.")
+        return True
+    from vidlearn.video.vlm import DEFAULT_VLM, download_model, vlm_available
+
+    if not vlm_available():
+        print(f"Lade {DEFAULT_VLM} (einmalig, nur Download) ...")
+        download_model()
+    print(f"Bild-Sprach-Modell OK ({DEFAULT_VLM}, lokal)")
+    return True
+
+
 def main() -> int:
     ok = setup_menagerie()
     ok = setup_hand_model() and ok
     ok = setup_detector() and ok
     ok = setup_geometry() and ok
+    ok = setup_vlm() and ok
     return 0 if ok else 1
 
 

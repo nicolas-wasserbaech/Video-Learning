@@ -26,21 +26,38 @@ RELEASE_NAMES = ("ablage", "ablegen", "loslassen", "release", "place")
 PROMPT_NAMES = ("prompt", "label", "objekt", "object")
 GOAL_NAMES = ("ziel", "relation", "goal")
 CUT_NAMES = ("schnitt", "schnitte", "cuts", "perspektivwechsel")
+REMARK_NAMES = ("besonderheiten", "besonderheit", "bemerkung", "anmerkung", "notes", "remarks")
 
 
 def parse_goal(text) -> str | None:
-    """'frei' → free, 'neben Maus' → next_to, 'auf blauer Würfel' → on; leer → None."""
+    """'frei' → free, 'neben Maus' / 'vor bzw. neben X' → next_to, 'auf blauer Würfel' → on; leer → None.
+    Lageangaben wie vor/hinter/links/rechts zählen als "neben" (die TaskSpec kennt nur frei / neben / auf)."""
     s = str(text or "").strip().lower()
     if not s:
         return None
     first = s.split()[0]
     if first in ("frei", "free", "-", "keins", "keine"):
         return "free"
-    if first in ("neben", "next", "next_to", "bei", "an"):
+    if first in ("neben", "next", "next_to", "bei", "an", "vor", "hinter", "links", "rechts", "beside", "near"):
         return "next_to"
     if first in ("auf", "on", "oben"):
         return "on"
     raise ValueError(f"Zielrelation nicht lesbar: {text!r} (erwartet: frei | neben <Objekt> | auf <Objekt>)")
+
+
+def parse_goals(text) -> set[str] | None:
+    """Alle Relationen eines Ziels, mit "," getrennt: "neben Orange, auf Schneidebrett" → {next_to, on} (jede davon
+    zählt als richtig); Teile ohne Relationswort ("neben Schwamm, Küchenschwamm") gehören zum vorigen. None, wenn leer
+    oder kein Teil lesbar ist (unbekannt – wird nicht bewertet)."""
+    out = set()
+    for part in str(text or "").split(","):
+        try:
+            g = parse_goal(part)
+        except ValueError:
+            continue
+        if g is not None:
+            out.add(g)
+    return out or None
 
 
 @dataclass
@@ -52,7 +69,13 @@ class AnnStep:
 
     @property
     def goal_type(self) -> str | None:
-        return parse_goal(self.goal)
+        """Relation für Anzeige/Zusammenfassung (bei mehreren: auf vor neben vor frei); alle erlaubten: goal_types."""
+        g = parse_goals(self.goal)
+        return None if not g else next(r for r in ("on", "next_to", "free") if r in g)
+
+    @property
+    def goal_types(self) -> set[str] | None:
+        return parse_goals(self.goal)
 
 
 @dataclass
@@ -64,10 +87,16 @@ class Annotation:
     goal: str | None = None
     steps: list[AnnStep] = field(default_factory=list)  # alle Schritte (mindestens der erste)
     cuts: int | None = None  # annotierte Anzahl Schnitte / Perspektivwechsel
+    remark: str | None = None  # Spalte "Besonderheiten" (Freitext, z. B. "Schnitte zeitverzögert")
 
     @property
     def goal_type(self) -> str | None:
-        return parse_goal(self.goal)
+        g = parse_goals(self.goal)
+        return None if not g else next(r for r in ("on", "next_to", "free") if r in g)
+
+    @property
+    def goal_types(self) -> set[str] | None:
+        return parse_goals(self.goal)
 
     @property
     def objects(self) -> list[str]:
@@ -145,6 +174,7 @@ def load_annotations(path: str | Path) -> dict[str, Annotation]:
         return [parts[k] if k < len(parts) else None for k in range(n)]
 
     cg, cr, cp, cz, cc = col(GRASP_NAMES), col(RELEASE_NAMES), col(PROMPT_NAMES), col(GOAL_NAMES), col(CUT_NAMES)
+    cb = col(REMARK_NAMES)
     if cg is None or cr is None:
         raise ValueError(f"Spalten 'Aufnahme' und 'Ablage' nicht gefunden (Kopfzeile: {rows[0]})")
     out: dict[str, Annotation] = {}
@@ -159,15 +189,17 @@ def load_annotations(path: str | Path) -> dict[str, Annotation]:
             raise ValueError(f"{name}: {len(tg)} Aufnahme- aber {len(tr)} Ablagezeiten")
         goals, labels = per_step(get(cz), len(tg)), per_step(prompt, len(tg))
         for g in goals:
-            parse_goal(g)  # früh melden, wenn unlesbar
+            if g and parse_goals(g) is None:  # nicht abbrechen: unbekannt, wird nicht bewertet
+                print(f"  Hinweis: Ziel '{g}' von {name} nicht lesbar (frei | neben X | auf X) – nicht bewertet")
         cut_text = (get(cc) or "").strip()
         cuts = int(float(cut_text)) if re.fullmatch(r"\d+(\.0*)?", cut_text) else None
+        remark = " ".join((get(cb) or "").split()) or None
         steps = [AnnStep(a, b, goals[k], labels[k]) for k, (a, b) in enumerate(zip(tg, tr))]
         if name in out:  # weitere Zeile desselben Videos = weitere Schritte
             out[name].steps += steps
             out[name].prompt = out[name].prompt or prompt
         else:
-            out[name] = Annotation(name, steps[0].grasp, steps[0].release, prompt, steps[0].goal, steps, cuts)
+            out[name] = Annotation(name, steps[0].grasp, steps[0].release, prompt, steps[0].goal, steps, cuts, remark)
     return out
 
 
@@ -186,8 +218,8 @@ class EvalRow:
 
     @property
     def goal_correct(self) -> bool | None:
-        a = self.annotation.goal_type
-        return None if a is None or self.goal_detected is None else a == self.goal_detected
+        a = self.annotation.goal_types  # mehrere Relationen ("neben Orange, auf Schneidebrett"): jede zählt
+        return None if not a or self.goal_detected is None else self.goal_detected in a
 
     @property
     def err_grasp(self) -> float | None:

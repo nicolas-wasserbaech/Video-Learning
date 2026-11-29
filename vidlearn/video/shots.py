@@ -47,6 +47,21 @@ def shot_ranges(shots: list[tuple[float, float]], t: np.ndarray) -> list[tuple[i
     return ranges or [(0, len(t))]
 
 
+def merge_same_camera(shots: list[tuple[float, float]], groups: list[int]) -> tuple[list, list[int], int]:
+    """Direkt aufeinanderfolgende Einstellungen derselben Kamera zu einer zusammenfassen: Dort war kein Schnitt, sondern
+    ein Belichtungssprung oder ein großer Armschatten (Set B TT14: 9 erkannte Schnitte, 4 echte). Gibt (Einstellungen,
+    Gruppen in Reihenfolge des ersten Auftretens, Anzahl zusammengefasster Schnitte) zurück."""
+    out, gout = [], []
+    for (a, b), g in zip(shots, groups):
+        if out and gout[-1] == g:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+            gout.append(g)
+    order = {g: i for i, g in enumerate(dict.fromkeys(gout))}
+    return out, [order[g] for g in gout], len(shots) - len(out)
+
+
 def camera_groups(video, ranges: list[tuple[int, int]], hand=None, similarity: float = 0.7) -> list[int]:
     """Einstellungen derselben Kamera gruppieren (z. B. Hauptkamera → Nahaufnahme → zurück zur Hauptkamera).
 

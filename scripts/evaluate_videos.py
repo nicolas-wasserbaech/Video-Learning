@@ -26,7 +26,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from vidlearn.paths import DATA_DIR, ROOT, VIDEO_OUT_DIR
-from vidlearn.video.detector import DEFAULT_PROMPT
+from vidlearn.video.detector import normalize_prompt
 from vidlearn.video.evaluation import Annotation, EvalRow, format_markdown, load_annotations, summarize
 from vidlearn.video.pipeline import PipelineOptions, run_video
 
@@ -34,21 +34,9 @@ VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 
 
 def object_prompt(label: str | None) -> str:
-    """Prompt aus dem Label der Annotation (Objekte mit "/" getrennt, Umschreibungen mit ","). Das erste Würfel-Objekt
-    nutzt den bewährten Würfel-Prompt (mehrere Umschreibungen; ein einzelner Begriff wie "cube" wird von oben kaum
-    erkannt), weitere Würfel ihre eigene Beschreibung (z. B. "blue rubik's cube") – unterschieden werden die Objekte
-    ohnehin über ihr Farbprofil."""
-    groups = []
-    have_cube = False
-    for part in (label or "").split("/"):
-        terms = [" ".join(t.split()).replace("rubics", "rubik's") for t in part.split(",") if t.strip()]
-        if not terms:
-            continue
-        if any("cube" in t.lower() for t in terms):
-            terms = DEFAULT_PROMPT.split(",") if not have_cube else terms
-            have_cube = True
-        groups.append(",".join(terms))
-    return " / ".join(groups) if groups else DEFAULT_PROMPT
+    """Prompt aus dem Label der Annotation (Objekte mit "/" getrennt, Umschreibungen mit ","), aufbereitet wie in der
+    Pipeline (detector.normalize_prompt)."""
+    return normalize_prompt(label)
 
 
 def find_video(folder: Path, name: str) -> Path | None:
@@ -72,12 +60,25 @@ def main() -> int:
                     help="Ordner für Zwischenergebnisse, Bahnen und TaskSpecs (Standard: data/from_video – die "
                          "Phase-3-Datenmaschine liest dort ihre Quellen; ein Testset daher getrennt ablegen, z. B. "
                          "data/from_video_test)")
+    ap.add_argument("--goal-fix", action="append", default=[], metavar="VIDEO#SCHRITT=ZIEL",
+                    help="Ziel eines Schritts für die Auswertung ersetzen, ohne die Annotationsdatei zu ändern, "
+                         "z. B. \"TT6#1=auf Buch\" (Tippfehler in der Annotation)")
+    ap.add_argument("--no-labels", action="store_true",
+                    help="Objekte nicht aus der Label-Spalte, sondern vom lokalen Bild-Sprach-Modell benennen lassen "
+                         "(--object-prompt auto; wie bei YouTube-Videos ohne Annotation)")
     ap.add_argument("--redetect", action="store_true", help="Zwischenergebnisse neu berechnen")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
     anns = load_annotations(args.annotations)
+    for fix in args.goal_fix:  # z. B. "TT6#1=auf Buch"
+        key, text = fix.split("=", 1)
+        name, _, k = key.partition("#")
+        steps = anns[name.strip()].steps
+        steps[int(k or 1) - 1].goal = text.strip()
+        anns[name.strip()].goal = steps[0].goal
+        print(f"  Ziel korrigiert: {name.strip()} Schritt {int(k or 1)} = '{text.strip()}'")
     folder = args.videos or args.annotations.parent
     prompts = dict(p.split("=", 1) for p in args.prompt)
     names = [n for n in anns if not args.only or n in args.only]
@@ -90,7 +91,7 @@ def main() -> int:
         if video is None:
             print(f"  {name}: Video nicht gefunden – übersprungen")
             continue
-        prompt = prompts.get(name) or object_prompt(ann.prompt)
+        prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(ann.prompt))
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect)
         t0 = time.time()
         log = io.StringIO()
@@ -102,6 +103,14 @@ def main() -> int:
                     result = run_video(video, args.out / f"{name}.npz", opts)
             rep = result.retarget.report
             note = f"{rep['n_grasps']} Greifphasen" if rep["n_grasps"] != 1 else ""
+            if ann.cuts or (result.ranges and len(result.ranges) > 1):  # Schnitte: erkannt vs. annotiert
+                n_cut = max(len(result.ranges or []) - 1, 0)
+                cut = f"Schnitte {n_cut} (annotiert {ann.cuts if ann.cuts is not None else '?'})"
+                if result.skip:
+                    cut += f", {len(result.skip)} Einstellung(en) übersprungen"
+                note = "; ".join(x for x in (note, cut) if x)
+            if ann.remark:
+                note = "; ".join(x for x in (note, ann.remark) if x)
             det = result.spec.steps if result.spec is not None else []
             n_complete = sum(st.t_release is not None for st in det)  # nur Schritte mit erkanntem Ablegen zählen
             trk = (result.sim.tracking_err_max or 0) * 1000

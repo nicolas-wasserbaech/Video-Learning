@@ -79,7 +79,8 @@ def main() -> int:
     g.add_argument("--object", default="auto", choices=["auto", "prompt", "change", "mark", "none"], help="siehe oben")
     g.add_argument("--object-prompt", default=DEFAULT_PROMPT,
                    help=f"Objektbegriff(e), englisch, kommagetrennt; mehrere Objekte mit '/' trennen, z. B. "
-                        f"\"toy cube,rubik's cube / blue rubik's cube\" (Standard: {DEFAULT_PROMPT})")
+                        f"\"toy cube,rubik's cube / blue rubik's cube\" (Standard: {DEFAULT_PROMPT}); 'auto' = das "
+                        f"lokale Bild-Sprach-Modell (Qwen3.5, offline) benennt die bewegten Objekte selbst")
     g.add_argument("--objects", default="auto",
                    help="Anzahl bewegter Objekte: auto (Standard; mehrere auch bei einem Prompt, z. B. zwei gleichartige "
                         "Würfel – nur übernommen, wenn mindestens zwei bewegt werden), 1 (genau ein Objekt) oder eine Zahl")
