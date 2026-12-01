@@ -99,12 +99,35 @@ def setup_vlm() -> bool:
     return True
 
 
+def setup_segment() -> bool:
+    """Gewichte für die greifzentrierte Objektverfolgung einmalig laden: SAM 2.1 (Segmentierung im Video) und
+    DINOv2-small (Aussehen), beide Apache-2.0 – nur wenn transformers installiert ist. Danach offline."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import transformers  # noqa: F401
+    except ImportError:
+        print("Segmentierung (transformers) nicht installiert (optional) – übersprungen.")
+        return True
+    from vidlearn.video.appearance import DEFAULT_ENCODER, download_encoder, encoder_available
+    from vidlearn.video.segment import DEFAULT_SEGMENTER, download_segmenter, segmenter_available
+
+    if not segmenter_available():
+        print(f"Lade {DEFAULT_SEGMENTER} (einmalig, nur Download) ...")
+        download_segmenter()
+    if not encoder_available():
+        print(f"Lade {DEFAULT_ENCODER} (einmalig, nur Download) ...")
+        download_encoder()
+    print(f"Segmentierung OK ({DEFAULT_SEGMENTER}, {DEFAULT_ENCODER}, lokal)")
+    return True
+
+
 def main() -> int:
     ok = setup_menagerie()
     ok = setup_hand_model() and ok
     ok = setup_detector() and ok
     ok = setup_geometry() and ok
     ok = setup_vlm() and ok
+    ok = setup_segment() and ok
     return 0 if ok else 1
 
 

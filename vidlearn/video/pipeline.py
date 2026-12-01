@@ -44,9 +44,10 @@ from vidlearn.video.shots import camera_groups, detect_shots, merge_same_camera,
 # Rangfolge innerhalb einer Kameragruppe. Früher: ≥ 0,6 und |Rollwinkel| ≤ 45° – das verwarf alle eingeblendeten
 # Hochkant-Aufnahmen (MoGe sah die schwarzen Balken) und normale Schräg-/Seitenansichten (T20 komplett).
 MIN_PLANE_INLIERS = 0.2
-CAMERA_VERSION = 2  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken abgeschnitten)
+CAMERA_VERSION = 3  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken abgeschnitten; 3: plausible Ebene)
 
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
+CARRIES_VERSION = 9  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
 OBJECT_CACHE_VERSION = 16  # 14: Handwahl, Mindestdauern, Hand-Puffer, gleiches Objekt; 15: Ereignisse am Schnitt, eine Hand; 16: Ablegen am Schnitt
 REF_CLEARANCE = 0.07  # Bezugsobjekt (Würfel) nur aufstellen, wenn es so weit von anderen Würfeln/Zielscheiben entfernt ist
 
@@ -66,6 +67,12 @@ class PipelineOptions:
     detector_model: str = DEFAULT_MODEL
     object_box: str | None = None
     object_time: float | None = None
+    # "greifen" = greifzentriert (Standard seit 01.12.; carries: Tragephasen aus der Hand, SAM 2, gemeinsame
+    # Zuordnung – braucht das Extra segment, sonst automatisch der Zustands-Tracker); "zustaende" = Zustands-Tracker
+    # (object_states: genannte Objekte, Viterbi)
+    tracker: str = "greifen"
+    # nie bewegte Objekte (Tasse, Maus, Buch …) am Clipanfang erkennen und als ruhende Würfel in die Szene stellen
+    static_objects: bool = False
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -154,7 +161,8 @@ def load_or_detect(video: Path, det, cache: Path, opts) -> FrameDetections:
     return dets
 
 
-def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=None) -> tuple[ObjectTrack | None, HandTrack]:
+def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=None,
+                         groups=None) -> tuple[ObjectTrack | None, HandTrack]:  # fmt: skip
     """Objekt bestimmen und verfolgen; Ergebnis zwischenspeichern. Gibt (Objektspur, Handspur) zurück – die
     Handspur ggf. mit der Hand, die mit dem Objekt hantiert (pro Einstellung gewählt).
 
@@ -169,11 +177,20 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
     wanted = {"object": opts.object, "prompt": opts.object_prompt, "model": opts.detector_model,
               "max_objects": str(opts.max_objects),
               "version": OBJECT_CACHE_VERSION, "shots": [list(r) for r in (ranges or [(0, len(track))])]}  # fmt: skip
+    if opts.tracker != "zustaende":  # (nur dann im Schlüssel – bestehende Zwischenergebnisse bleiben gültig)
+        wanted.update(tracker=opts.tracker, carries_version=CARRIES_VERSION, groups=list(groups) if groups else None)
     manual = bool(opts.object_box) or opts.object == "mark"
-    if not manual and cache.exists() and not opts.redetect:
+    # greifzentriert: Objektspur immer aus den (zwischengespeicherten) Tragephasen neu ableiten – billig, und
+    # Änderungen an Zuordnung/Handspur wirken ohne neuen SAM-Lauf
+    if not manual and cache.exists() and not opts.redetect and opts.tracker != "greifen":
         obj = ObjectTrack.load(cache)
         if _same_range(obj.meta, opts) and len(obj) == len(track) and all(obj.meta.get(k) == v for k, v in wanted.items()):
             print(f"Objektverfolgung aus Cache: {cache} ({obj.meta.get('method')})")
+            hc = cache.with_name(f"{out.stem}_hands_carries.npz")
+            if obj.meta.get("method") == "Tragephasen" and hc.exists():  # greifzentriert: Hand an der Objektmaske
+                h2 = HandTrack.load(hc)
+                if len(h2) == len(track):
+                    return obj, h2
             return obj, apply_hand_choice(track, ranges, obj.meta.get("hand_choice", []))
 
     det = make_detector(opts)
@@ -191,6 +208,29 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
         dets = load_or_detect(video, det, out.with_name(f"{out.stem}_detections.npz"), opts)
         width, height, fps, _ = video_info(video)
         hand_track, choice = choose_interacting_hand(track, dets, ranges)
+        if opts.tracker == "greifen" and not found:
+            from vidlearn.video.carries import track_objects_by_carries
+            from vidlearn.video.segment import segmenter_available
+
+            if segmenter_available():
+                print("Greifzentrierte Objektverfolgung (Tragephasen aus der Hand, SAM 2) ...")
+                ckey = {"version": CARRIES_VERSION, "shots": [list(r) for r in ranges], "n": len(track),
+                        "hand_version": HAND_TRACK_VERSION, "prompt": opts.object_prompt, "model": opts.detector_model}
+                cfile = out.with_name(f"{out.stem}_carries.pkl")
+                if opts.redetect and cfile.exists():
+                    cfile.unlink()
+                obj, hand2, choice2, _ = track_objects_by_carries(video, dets, hand_track, ranges, groups, cache=cfile,
+                                                                  key=ckey)  # fmt: skip
+                if obj is not None:
+                    # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
+                    final = ["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
+                    obj.meta.update(wanted, hand_choice=final)
+                    obj.save(cache)
+                    hand2.save(cache.with_name(f"{out.stem}_hands_carries.npz"))  # Hand am Objekt (Retargeting)
+                    return obj, hand2
+                print("  Keine Tragephase gefunden – Zustands-Tracker.")
+            else:
+                print("WARNUNG: SAM 2 nicht installiert (python scripts/setup_assets.py) – Zustands-Tracker.")
         if "andere" in choice:
             print("Hantierende Hand je Einstellung: " + ", ".join(choice))
         n_max = MAX_OBJECTS if str(opts.max_objects) == "auto" else int(opts.max_objects)
@@ -267,7 +307,7 @@ def obj_signature(obj) -> list | None:
 
 
 def camera_reliable(cam) -> bool:
-    return cam is not None and cam.inlier_ratio >= MIN_PLANE_INLIERS
+    return cam is not None and cam.inlier_ratio >= MIN_PLANE_INLIERS and getattr(cam, "plausible", True)
 
 
 def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, opts, ranges, groups=None) -> list[CameraEstimate | None]:
@@ -298,13 +338,14 @@ def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, opts
             print(f"  Einstellung {i + 1}: keine geeigneten Bilder – Neigung 30° angenommen (mit --pitch angeben).")
         else:
             print(f"  Einstellung {i + 1} ({track.t[r[0]]:.1f}–{track.t[r[1] - 1]:.1f} s): Neigung {cam.pitch_deg:.1f}°, "
-                  f"Rollen {cam.roll_deg:.1f}°, Bildwinkel {cam.fov_deg:.1f}° ({cam.inlier_ratio * 100:.0f} % Ebenenpunkte)")  # fmt: skip
+                  f"Rollen {cam.roll_deg:.1f}°, Bildwinkel {cam.fov_deg:.1f}° ({cam.inlier_ratio * 100:.0f} % Ebenenpunkte)"
+                  + ("" if cam.plausible else " – UNPLAUSIBEL (Kamera kopfüber/gekippt)"))  # fmt: skip
         cams.append(cam)
     # gleiche Kamera → beste Schätzung der Gruppe für alle Einstellungen der Gruppe
     for gid in set(groups):
         members = [i for i, g in enumerate(groups) if g == gid and cams[i] is not None]
         if len(members) > 1:
-            best = max(members, key=lambda i: (camera_reliable(cams[i]), cams[i].inlier_ratio))
+            best = max(members, key=lambda i: (cams[i].plausible, camera_reliable(cams[i]), cams[i].inlier_ratio))
             for i in members:
                 cams[i] = cams[best]
     cache.write_text(json.dumps({**key, "cameras": [c.to_dict() if c else None for c in cams]}, indent=1), encoding="utf-8")
@@ -330,7 +371,8 @@ def process_track(
             bad = [i for i in bad if i != keep]
         for i in bad:
             skip.add(i)
-            print(f"  Einstellung {i + 1}: keine Tischebene gefunden – wird überbrückt.")
+            why = "unplausible Tischebene (Kamera kopfüber/gekippt)" if cameras[i] is not None and not cameras[i].plausible                 else "keine Tischebene gefunden"
+            print(f"  Einstellung {i + 1}: {why} – wird überbrückt.")
     usable = [c for i, c in enumerate(cameras or []) if c is not None and i not in skip]
     camera = usable[0] if usable else None
     closed, source = None, "Daumen-Zeigefinger-Abstand"
@@ -367,6 +409,8 @@ def simulate(traj, task: str = "pick_place", record_camera: str | None = None):
 
 PLATFORM_H_DEFAULT = 0.03  # Höhe einer Unterlage, wenn sie sich aus der Handbahn nicht messen lässt [m]
 PLATFORM_H_RANGE = (0.01, 0.08)  # plausible gemessene Höhen [m]
+PLATFORM_MAX_SHIFT = 0.05  # liegt der Ablagepunkt weiter neben der gemessenen Unterlage, gilt "auf" als unplausibel [m]
+STATIC_MAX_SHIFT = 0.05  # nie bewegtes Objekt höchstens so weit verschieben, um Platz für die Finger zu lassen [m]
 
 
 def _platform(result: PipelineResult, st, release_xy, name: str, notes: list[str]):
@@ -404,6 +448,12 @@ def _platform(result: PipelineResult, st, release_xy, name: str, notes: list[str
     local = rot.T @ (np.asarray(release_xy, float) - center)
     lim = np.array([hx, hy]) - 0.03  # Objektmitte mindestens 3 cm innerhalb der Kante
     shift = local - np.clip(local, -lim, lim)
+    if np.linalg.norm(shift) > PLATFORM_MAX_SHIFT:
+        # der Ablagepunkt liegt deutlich neben der gemessenen Unterlage – "auf" passt nicht zur Bahn (TT1: Tasse
+        # "neben Buch" als "auf" erkannt, das Buch wäre 19 cm unter die Tasse geschoben worden)
+        notes.append(f"'{name}': Ablagepunkt {np.linalg.norm(shift) * 100:.0f} cm neben der gemessenen Unterlage – "
+                     "'auf' unplausibel, als 'neben' behandelt.")  # fmt: skip
+        return "neben"
     center = center + rot @ shift
     note = (f"Unterlage '{name}' als Quader {2 * hx * 100:.0f} x {2 * hy * 100:.0f} x {h * 100:.1f} cm "
             + ("(Höhe aus der Handbahn)" if measured else "(Höhe angenommen)"))  # fmt: skip
@@ -469,14 +519,23 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
         # per Definition neben bzw. auf X
         other_zones = [zones[st2["ref"]] for j, st2 in enumerate(steps) if st2["goal"] == "zone" and placed[j] not in wanted]
         if st in on_steps:
-            if ref not in cube_of_ref:
-                if len(cubes) >= len(SPEC_COLORS):
-                    notes.append("Zu viele Objekte für die Szene – Unterlage ausgelassen.")
-                    continue
+            if ref in cube_of_ref:  # schon aufgestellt: als Unterlage ("da") oder als Würfel neben dem Ablagepunkt
+                pf = "da" if sizes[cube_of_ref[ref]] is not None else "neben"
+            elif len(cubes) >= len(SPEC_COLORS):
+                notes.append("Zu viele Objekte für die Szene – Unterlage ausgelassen.")
+                continue
+            else:
                 pf = _platform(result, st, release, name, notes)
-                if pf is None:
-                    notes.append(f"Unterlage '{name}' nicht messbar – Ablage frei.")
-                    continue
+            if pf is None:
+                notes.append(f"Unterlage '{name}' nicht messbar – Ablage frei.")
+                continue
+            if pf == "neben" and st.goal.get("ref_xy") is None:
+                notes.append(f"Lage von '{name}' nicht bestimmbar – Ablage frei.")
+                continue
+        if st in on_steps and pf == "neben":  # "auf" unplausibel: weiter wie "neben X" (Lage aus dem Video)
+            st.goal["type"] = "next_to"
+        elif st in on_steps:
+            if pf != "da":
                 center, yaw, hx, hy, h = pf
                 c, s = np.cos(yaw), np.sin(yaw)
                 inside = lambda p: (np.abs(np.array([[c, s], [-s, c]]) @ (np.asarray(p[:2], float) - center))  # noqa: E731
@@ -494,6 +553,18 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
             continue
         off = release - np.asarray(st.goal["ref_xy"], float)
         d = float(np.linalg.norm(off))
+        if d > NEAR_MAX + 0.01:
+            # weiter als die Sim-Aufgabe "neben" erlaubt (großes Bezugsobjekt: Mitte weit von der Kante, TT1-Buch 24 cm):
+            # X bleibt an seiner gemessenen Lage stehen, die Ablage wird ein freies Ziel am Ablagepunkt ("neben" bleibt
+            # in der TaskSpec) – statt X an den Ablagepunkt heranzurücken
+            xy = np.asarray(st.goal["ref_xy"], float)
+            if ref not in cube_of_ref and len(cubes) < len(SPEC_COLORS) and not any(
+                    np.linalg.norm(np.asarray(cu[:2]) - xy) < REF_CLEARANCE for cu in cubes + zones):  # fmt: skip
+                cube_of_ref[ref] = len(cubes)
+                cubes.append([float(xy[0]), float(xy[1]), 0.0])
+                sizes.append(None)
+                notes.append(f"'{name}': {d * 100:.0f} cm vom Ablagepunkt – an seiner Lage aufgestellt, Ablage als freies Ziel.")
+            continue
         off = off / max(d, 1e-6) * float(np.clip(d, NEAR_MIN, NEAR_MAX))
         if abs(d - float(np.linalg.norm(off))) > 0.01:
             notes.append(f"'{name}': Abstand {d * 100:.0f} cm auf {np.linalg.norm(off) * 100:.0f} cm "
@@ -547,6 +618,64 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
         if lift > 0.005:
             notes.append(f"Bahn über Bezugsobjekten angehoben (max. {lift * 100:.0f} cm).")
     meta["scene"] = {"cubes": {SPEC_COLORS[i]: cu for i, cu in enumerate(cubes)}, "zones": new_zones}
+    return notes
+
+
+def add_static_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
+    """Nie bewegte Objekte der TaskSpec (role "static", am Clipanfang erkannt) als ruhende Würfel an ihrer Lage aus
+    dem Video in die Szene stellen (z. B. die zweite Tasse in TT1). Wo gegriffen oder abgelegt wird und an den
+    übrigen Würfeln brauchen die Finger Platz (retarget.SCENE_MIN_DIST): Ein Objekt wird dafür höchstens
+    STATIC_MAX_SHIFT verschoben, sonst ausgelassen. Die Bahn wird darüber angehoben (clear_obstacles). Ändert
+    meta["scene"]/["task_desc"] und die Bahn; gibt Hinweise zurück."""
+    from vidlearn.sim.tasks import SPEC_COLORS, spec_task_desc
+    from vidlearn.video.retarget import SCENE_MIN_DIST, WS_HI, WS_LO, _keep_clear, clear_obstacles
+
+    statics = [o for o in spec.objects if o.role == "static" and o.xy is not None]
+    if not statics:
+        return []
+    traj = result.retarget.trajectory
+    meta, scene, acts = traj.meta, dict(traj.meta.get("scene") or {}), traj.actions
+    if meta.get("task_desc"):
+        desc = meta["task_desc"]
+        steps = [dict(x) for x in desc["steps"]]
+        cubes = [list(v) for v in scene["cubes"].values()]
+        zones = [list(z) for z in scene.get("zones", [])]
+        sizes = list(desc.get("sizes") or [None] * len(cubes))
+    elif scene.get("goal") is not None and "red" in scene.get("cubes", {}):  # Pick-and-Place-Szene umwandeln
+        cubes, zones, sizes = [list(scene["cubes"]["red"])], [list(scene["goal"][:2])], [None]
+        steps = [{"obj": 0, "goal": "zone", "ref": 0}]
+    else:
+        return []
+    grip = acts[:, 7] > 0.5
+    events = np.flatnonzero(np.diff(grip.astype(int)) != 0) + 1  # Greifen/Loslassen
+    avoid = [np.asarray(c[:2], float) for c in cubes] + [np.asarray(z[:2], float) for z in zones]
+    avoid += [acts[i, :2].copy() for i in events]
+    notes, placed = [], []
+    for o in statics:
+        if len(cubes) >= len(SPEC_COLORS):
+            notes.append("Zu viele Objekte für die Szene – weitere nie bewegte Objekte ausgelassen.")
+            break
+        xy = np.asarray(o.xy, float)
+        if not ((xy >= WS_LO) & (xy <= WS_HI)).all():
+            continue  # außerhalb des Arbeitsraums: für den Roboter ohne Belang
+        p = _keep_clear(xy, avoid, SCENE_MIN_DIST)
+        if np.linalg.norm(p - xy) > STATIC_MAX_SHIFT:
+            notes.append(f"Nie bewegtes Objekt '{o.name}' stünde dort, wo gegriffen oder abgelegt wird – ausgelassen.")
+            continue
+        cubes.append([float(p[0]), float(p[1]), 0.0])
+        sizes.append(None)
+        avoid.append(p)
+        placed.append(p)
+        o.xy = [round(float(v), 3) for v in p]
+        notes.append(f"Nie bewegtes Objekt '{o.name}' als ruhender Würfel bei ({p[0]:.2f}, {p[1]:.2f}) m.")
+    if not placed:
+        return notes
+    meta["task_desc"] = spec_task_desc(len(cubes), steps, sizes)
+    meta["task"] = "spec"
+    meta["scene"] = {"cubes": {SPEC_COLORS[i]: cu for i, cu in enumerate(cubes)}, "zones": zones}
+    traj.actions, lift = clear_obstacles(traj.actions, placed, traj.dt)
+    if lift > 0.005:
+        notes.append(f"Bahn über nie bewegten Objekten angehoben (max. {lift * 100:.0f} cm).")
     return notes
 
 
@@ -622,7 +751,7 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
         opts = replace(opts, object_prompt=normalize_prompt(prompt))
     obj = None
     if opts.object != "none" or opts.object_box:
-        obj, track = load_or_track_object(video, track, out, opts, ranges)
+        obj, track = load_or_track_object(video, track, out, opts, ranges, groups)
     if len(set(groups)) < len(groups):
         print("Kameragruppen je Einstellung: " + ", ".join(str(g + 1) for g in groups) + " (gleiche Nummer = gleiche Kamera)")
     cameras = load_or_estimate_cameras(video, track, obj, out, opts, ranges, groups) if opts.pitch is None else None
@@ -634,6 +763,8 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
     result.vlm = vlm
     result.spec = make_spec(result, video, out, opts)
     notes = add_reference_objects(result, result.spec)  # Bezugsobjekte ("neben X") an ihrer Lage aus dem Video
+    if opts.static_objects:  # nie bewegte Objekte (Option)
+        notes += add_static_objects(result, result.spec)
     if notes:
         for n in notes:
             print("  " + n)
@@ -658,7 +789,7 @@ def make_spec(result: PipelineResult, video: Path | None, out: Path | None, opts
     extra = []  # Unterlagen und Bezüge, die das Bild-Sprach-Modell genannt hat (z. B. "cutting board")
     for e in ((result.vlm or {}).get("supports") or []) + ((result.vlm or {}).get("references") or []):
         extra += [e["name"], *e.get("synonyms", [])[:2]]
-    spec = spec_from_result(result, video, det, opts.object_prompt, context_extra=extra)
+    spec = spec_from_result(result, video, det, opts.object_prompt, context_extra=extra, static=opts.static_objects)
     if out is not None:
         spec.save(Path(out).with_name(f"{Path(out).stem}_task.json"))
     return spec

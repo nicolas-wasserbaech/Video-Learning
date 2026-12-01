@@ -81,6 +81,13 @@ def main() -> int:
                    help=f"Objektbegriff(e), englisch, kommagetrennt; mehrere Objekte mit '/' trennen, z. B. "
                         f"\"toy cube,rubik's cube / blue rubik's cube\" (Standard: {DEFAULT_PROMPT}); 'auto' = das "
                         f"lokale Bild-Sprach-Modell (Qwen3.5, offline) benennt die bewegten Objekte selbst")
+    g.add_argument("--tracker", default="greifen", choices=["greifen", "zustaende"],
+                   help="Objektverfolgung: greifen = greifzentriert (Standard) – Tragephasen aus der Hand, Objekt per "
+                        "SAM 2 an der Greifstelle (ohne SAM 2 automatisch zustaende); zustaende = genannte Objekte + "
+                        "Zustandsfolge (bisheriger Tracker)")
+    g.add_argument("--static-objects", action="store_true",
+                   help="nie bewegte Objekte (zweite Tasse, Maus …) am Clipanfang erkennen und als ruhende Würfel in die "
+                        "Szene stellen (wo gegriffen oder abgelegt wird, nur mit Platz für die Finger)")
     g.add_argument("--objects", default="auto",
                    help="Anzahl bewegter Objekte: auto (Standard; mehrere auch bei einem Prompt, z. B. zwei gleichartige "
                         "Würfel – nur übernommen, wenn mindestens zwei bewegt werden), 1 (genau ein Objekt) oder eine Zahl")
@@ -112,6 +119,8 @@ def main() -> int:
     opts = PipelineOptions(
         hand=args.hand, start=args.start, end=args.end, stride=args.stride, redetect=args.redetect,
         object=args.object, object_prompt=args.object_prompt, max_objects=args.objects, detector_model=args.detector_model,
+        tracker=args.tracker,
+        static_objects=args.static_objects,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

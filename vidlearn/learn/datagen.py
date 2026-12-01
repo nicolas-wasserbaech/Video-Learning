@@ -31,7 +31,7 @@ from vidlearn.task.spec import TaskSpec
 
 HOLD_STEPS = 20  # nach der Bahn noch 1 s halten (Policy lernt, ruhig zu bleiben)
 NOISE_CORR = 0.9  # Korrelation des Bahnrauschens von Schritt zu Schritt
-CACHE_SUFFIXES = ("_hands", "_detections", "_object", "_preview", "_compare")
+CACHE_SUFFIXES = ("_hands", "_detections", "_object", "_preview", "_compare", "_hands_carries")
 
 
 def find_video_sources(folder: str | Path, names=None) -> list[tuple[str, Path]]:

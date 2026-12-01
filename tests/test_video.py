@@ -545,3 +545,25 @@ def test_shot_detection_finds_cut(tmp_path):
     imageio.mimwrite(path, frames, fps=30, macro_block_size=1)
     shots = detect_shots(path)
     assert len(shots) == 2 and abs(shots[1][0] * 30 - 30) <= 1
+
+
+def test_scene_relaxation_keeps_finger_clearance():
+    """Mehrschritt-Szene: Stellvertreter-Würfel stehen mindestens SCENE_MIN_DIST auseinander (offene Finger dürfen den
+    Nachbarn nicht treffen – T14: Tasse, Verpackung und Würfel lagen 2–3 cm auseinander); minimal verschoben, gestapelte
+    Objekte bleiben, wo sie sind; Ablagen werden nur von ruhenden Objekten weggeschoben."""
+    from vidlearn.video.retarget import SCENE_MIN_DIST, _keep_clear, _relax_layout
+
+    start = {0: np.array([0.47, 0.03]), 1: np.array([0.49, 0.04]), 2: np.array([0.48, 0.06]), 3: np.array([0.30, -0.25])}
+    out = _relax_layout(start, SCENE_MIN_DIST, skip={3})
+    keys = [0, 1, 2]
+    for i in keys:
+        for j in keys:
+            if i < j:
+                assert np.linalg.norm(out[i] - out[j]) >= SCENE_MIN_DIST - 1e-3
+    assert np.allclose(out[3], start[3])  # (liegt auf etwas – unverändert)
+    centroid0 = np.mean([start[k] for k in keys], axis=0)
+    assert np.linalg.norm(np.mean([out[k] for k in keys], axis=0) - centroid0) < 0.01  # symmetrisch auseinander
+    far = {0: np.array([0.40, 0.0]), 1: np.array([0.55, 0.0])}
+    assert all(np.allclose(_relax_layout(far, SCENE_MIN_DIST)[k], far[k]) for k in far)  # genug Platz: unverändert
+    p = _keep_clear(np.array([0.50, 0.01]), [np.array([0.50, 0.0])], SCENE_MIN_DIST)
+    assert abs(np.linalg.norm(p - [0.50, 0.0]) - SCENE_MIN_DIST) < 1e-6 and p[1] > 0  # weg vom ruhenden Objekt
