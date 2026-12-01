@@ -67,6 +67,10 @@ def main() -> int:
                     help="Objekte nicht aus der Label-Spalte, sondern vom lokalen Bild-Sprach-Modell benennen lassen "
                          "(--object-prompt auto; wie bei YouTube-Videos ohne Annotation)")
     ap.add_argument("--redetect", action="store_true", help="Zwischenergebnisse neu berechnen")
+    ap.add_argument("--tracker", default="greifen", choices=["greifen", "zustaende"],
+                    help="Objektverfolgung (siehe video_to_trajectory.py --tracker)")
+    ap.add_argument("--static-objects", action="store_true",
+                    help="nie bewegte Objekte in die Szene stellen (siehe video_to_trajectory.py --static-objects)")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 
@@ -92,7 +96,8 @@ def main() -> int:
             print(f"  {name}: Video nicht gefunden – übersprungen")
             continue
         prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(ann.prompt))
-        opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect)
+        opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
+                               static_objects=args.static_objects)
         t0 = time.time()
         log = io.StringIO()
         try:

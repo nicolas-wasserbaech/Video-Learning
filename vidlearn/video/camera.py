@@ -30,6 +30,11 @@ DEFAULT_GEOMETRY_MODEL = "Ruicheng/moge-2-vits-normal"
 INFER_WIDTH = 640  # Arbeitsauflösung für MoGe
 BAR_LEVEL = 24  # Grauwert, unter dem eine Bildspalte/-zeile als schwarzer Balken gilt (95-%-Perzentil der Spalte)
 BAR_MIN = 0.04  # Balken erst ab diesem Anteil der Bildbreite/-höhe abschneiden
+# Plausibilität: Eine aufrechte Kamera sieht den Tisch von oben – Tisch-"oben" zeigt im Bild nach oben (y-Anteil der
+# Normale ≤ UP_MAX_Y, Bild-y zeigt nach unten) und die Kamera ist höchstens MAX_ROLL_DEG gekippt. TT1 lieferte eine
+# Ebene mit Rollwinkel 167° (Kamera kopfüber) – Szene links/rechts gespiegelt.
+UP_MAX_Y = 0.05
+MAX_ROLL_DEG = 60.0
 
 
 def geometry_available() -> bool:
@@ -56,6 +61,7 @@ class CameraEstimate:
     frames: list  # verwendete Zeitpunkte [s]
     inlier_ratio: float
     content: list | None = None  # Bildinhalt ohne schwarze Balken (x0, y0, x1, y1) [px]; None = ganzes Bild
+    plausible: bool = True  # aufrechte Kamera über dem Tisch (plausible_normal); False = nur mangels Alternative
 
     @property
     def K(self) -> Intrinsics:
@@ -209,6 +215,16 @@ def pitch_roll(normal: np.ndarray) -> tuple[float, float]:
     return pitch, roll
 
 
+def plausible_normal(normal) -> bool:
+    """Passt die Tischnormale zu einer aufrechten Kamera über dem Tisch? (Tisch-"oben" im Bild nach oben, Rollwinkel
+    höchstens MAX_ROLL_DEG – bei fast senkrechtem Blick ist der Rollwinkel unbestimmt und zählt nicht.)"""
+    n = np.asarray(normal, float)
+    if n[1] > UP_MAX_Y:
+        return False
+    _, roll = pitch_roll(n)
+    return not (np.hypot(n[0], n[1]) > 0.2 and abs(roll) > MAX_ROLL_DEG)
+
+
 # ---------------------------------------------------------------------------------------------- Hauptfunktion
 def _rest_times(obj, hand: HandTrack, n_frames: int, frame_range=None) -> list[tuple[float, np.ndarray]]:
     """Zeitpunkte, an denen das Objekt ruht und frei sichtbar ist (Hand nicht daran) – je mit Objektbox."""
@@ -219,9 +235,10 @@ def _rest_times(obj, hand: HandTrack, n_frames: int, frame_range=None) -> list[t
     pts = hand.image_lm[:, :, :2] * [hand.width, hand.height]
     ok = []
     a, b = frame_range if frame_range is not None else (0, len(obj))
+    measured = obj.detected if obj.meta.get("rest_box_measured_only") and obj.detected is not None else None
     for i in range(a, b):
-        if state[i] < 0:
-            continue
+        if state[i] < 0 or (measured is not None and not measured[i]):
+            continue  # (greifzentriert: Box in dieser Einstellung nicht gemessen – andere Kamera)
         x, y, w, h = obj.boxes[i]
         if hand.valid[i]:
             m = 0.3 * max(w, h)
@@ -257,19 +274,26 @@ def estimate_camera(
     inner = np.linspace(a + 0.15 * (b - a), b - 1 - 0.15 * (b - a), 5).astype(int) if b - a > 10 else []
     probe = [f for f in (_read_frame(video, float(hand.t[i])) for i in inner) if f is not None]
     content = content_box(probe or [rgb for _, _, rgb in images])
-    normals, heights, inl, Ks = [], [], [], []
+    fits = []  # (Normale, Abstand, Inlier-Anteil, K)
     for t, box, rgb in images:
         i = int(np.argmin(np.abs(hand.t - t)))
         res = plane_from_image(estimator, rgb, box, hand.image_lm[i] if hand.valid[i] else None, content)
-        if res is None:
-            continue
-        n, c, r, K = res
-        normals.append(n)
-        heights.append(c)
-        inl.append(r)
-        Ks.append(K)
-    if not normals:
+        if res is not None:
+            fits.append(res)
+    good = [f for f in fits if plausible_normal(f[0])]
+    if not good and any(box is not None for _, box, _ in images):
+        # Ring um das Objekt lieferte keine plausible Tischebene (z. B. Objekt am Bildrand, Pullover dahinter):
+        # dominante Ebene im ganzen Bild (ohne Hand/Arm) versuchen
+        for t, _, rgb in images:
+            i = int(np.argmin(np.abs(hand.t - t)))
+            res = plane_from_image(estimator, rgb, None, hand.image_lm[i] if hand.valid[i] else None, content)
+            if res is not None and plausible_normal(res[0]):
+                good.append(res)
+    plausible = bool(good)
+    fits = good or fits  # ohne plausible Ebene: die unplausible behalten (verliert in der Gruppe, siehe Pipeline)
+    if not fits:
         return None
+    normals, heights, inl, Ks = (list(x) for x in zip(*fits))
     n = np.mean(normals, axis=0)
     n /= np.linalg.norm(n)
     height = float(np.median(heights))
@@ -288,4 +312,5 @@ def estimate_camera(
     fov = float(np.degrees(2 * np.arctan(max(W_, H_) / 2 / (intr.fx if W_ >= H_ else intr.fy))))
     full = content == (0, 0, hand.width, hand.height)
     return CameraEstimate(intr.fx, intr.fy, intr.cx, intr.cy, n.tolist(), height, R.tolist(), pitch, roll, fov,
-                          [s[0] for s in images], float(np.mean(inl)), None if full else list(content))  # fmt: skip
+                          [s[0] for s in images], float(np.mean(inl)), None if full else list(content),
+                          plausible and plausible_normal(n))  # fmt: skip

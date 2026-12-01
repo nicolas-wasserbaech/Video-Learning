@@ -36,12 +36,14 @@ REF_MAX_HANDS = 2.5  # größere Boxen (Laptop, Tisch, Person) sind keine Bezugs
 RAISED_MIN, LEVEL_MAX = 0.015, 0.008  # Ablegehöhe über der Greifhöhe [m]: ab RAISED_MIN "erhöht", |h| bis LEVEL_MAX "Tisch"
 SUPPORT_MIN_SIZE = 1.3  # Unterlage: Box mindestens so viel größer als das Objekt (sonst: das Objekt selbst)
 SUPPORT_MIN_SCORE = 0.15  # Mindest-Score einer Unterlage, wenn die Ablegehöhe "erhöht" sagt
+SAME_CAMERA_WINDOW = 10.0  # Bezug suchen: so viele Sekunden Bildmaterial derselben Kamera nach dem Ablegen [s]
+STATIC_MAX = 3  # höchstens so viele nie bewegte Objekte (die Szene fasst höchstens 5 Würfel)
 
 
 @dataclass
 class SpecObject:
     name: str
-    role: str = "moved"  # "moved" (wird bewegt) | "reference" (Bezugsobjekt am Ziel)
+    role: str = "moved"  # "moved" (wird bewegt) | "reference" (Bezugsobjekt am Ziel) | "static" (nie bewegt, sonst)
     size_m: float | None = None  # grob geschätzt über die Handgröße
     color_rgb: list | None = None  # mittlere Farbe (0–255), z. B. für Stellvertreter in der Simulation
     box: list | None = None  # Bildbox beim Ablegen [px] (Nachvollziehbarkeit)
@@ -228,10 +230,21 @@ def _rest_box_after(obj, t_rel: float, window: float = 1.0):
     return np.median(obj.boxes[m], axis=0)
 
 
-def _hand_away_times(track, box, t_rel: float, t_end: float, n: int = 3) -> list[float]:
-    """Bis zu n Zeitpunkte nach dem Ablegen, an denen die Hand nicht mehr am Objekt ist (freie Sicht)."""
+def _hand_away_times(track, box, t_rel: float, t_end: float, n: int = 3, ok_time=None) -> list[float]:
+    """Bis zu n Zeitpunkte nach dem Ablegen, an denen die Hand nicht mehr am Objekt ist (freie Sicht). ok_time(t):
+    nur Bilder derselben Kamera wie das Ablegen (Bildboxen und Projektion sind nur dort vergleichbar – TT1: die Tasse
+    wurde 0,4 s vor einem Schnitt abgelegt, das Buch wurde in der Nahaufnahme gemessen und landete 24 cm daneben);
+    dann die ersten SAME_CAMERA_WINDOW s dieser Kamera, auch in einer späteren Einstellung derselben Kamera (nach einem
+    Ablegen kurz vor dem Schnitt ist die Hand in den ersten Sekunden oft noch am Objekt)."""
     x, y, w, h = box
-    cand = np.linspace(t_rel + 0.3, min(t_end, t_rel + 3.0), 12)
+    if ok_time is None:
+        cand = np.linspace(t_rel + 0.3, min(t_end, t_rel + 3.0), 12)
+    else:
+        ts = track.t[(track.t >= t_rel + 0.3) & (track.t <= t_end)]
+        ts = np.array([t for t in ts if ok_time(float(t))])
+        dt = float(np.median(np.diff(track.t))) if len(track.t) > 1 else 1 / 30
+        ts = ts[: max(1, int(round(SAME_CAMERA_WINDOW / dt)))]
+        cand = ts[np.linspace(0, len(ts) - 1, min(12, len(ts))).astype(int)] if len(ts) else []
     out = []
     for t in cand:
         i = min(int(np.searchsorted(track.t, t)), len(track) - 1)
@@ -271,6 +284,29 @@ def _project(res, t: float, box) -> list | None:
     return None if xy is None else [round(float(v), 3) for v in xy]
 
 
+def _project_footprint(res, t: float, box) -> list | None:
+    """Mitte der Standfläche eines ruhenden Objekts aus seiner Bildbox: Unterkante = vorderer Fußpunkt auf dem Tisch,
+    die Mitte liegt um die halbe Breite dahinter (rund/quadratisch angenommen). Bei flacher Kamera liegt die Boxmitte
+    eines hohen Objekts weit über dem Tisch – ihre Projektion verrutscht (TT1-Tasse: 6 cm)."""
+    from vidlearn.video.retarget import image_to_robot
+
+    frame = getattr(res.retarget, "frame", None)
+    if frame is None or box is None:
+        return None
+    i = min(int(np.searchsorted(res.track.t, t)), len(res.track) - 1)
+    x, y, w, h = box
+    pts = [image_to_robot(frame, i, uv, 0.0) for uv in ((x, y + h), (x + w, y + h), (x + w / 2, y + h),
+                                                        (x + w / 2, y + h - max(2.0, 0.05 * h)))]  # fmt: skip
+    if any(p is None for p in pts):
+        return None
+    bl, br, bc, up = (np.asarray(p, float) for p in pts)
+    away = up - bc
+    if np.linalg.norm(away) < 1e-9:
+        return None
+    c = bc + away / np.linalg.norm(away) * 0.5 * float(np.linalg.norm(br - bl))
+    return [round(float(v), 3) for v in c]
+
+
 def _mean_color(video, t: float, box) -> list | None:
     from vidlearn.video.objects import _read_frame
 
@@ -282,8 +318,53 @@ def _mean_color(video, t: float, box) -> list | None:
     return [int(v) for v in np.median(crop.reshape(-1, 3), axis=0)] if crop.size else None
 
 
+def _static_objects(res, video, detector, tracks, objects: list) -> list:
+    """Nie bewegte Objekte im Anfangszustand der Szene: Kontext-Erkennung auf bis zu 3 Bildern der ersten Einstellung
+    ohne Hand; ohne die bewegten Objekte (Begriffe, Boxen), zu große (Tastatur, Person) und zu kleine Boxen, Boxen um
+    ein bewegtes Objekt (flache Unterlagen lassen sich nicht als Würfel darstellen) und schon bekannte Bezugsobjekte."""
+    from vidlearn.video.object_states import hand_size
+    from vidlearn.video.objects import _read_frame
+
+    tr = res.track
+    a, b = (getattr(res, "ranges", None) or [(0, len(tr))])[0]
+    free = [i for i in range(a, b) if not tr.valid[i]]
+    idx = [free[int(round(k))] for k in np.linspace(0, len(free) - 1, min(3, len(free)))] if free else [a]
+    hs = hand_size(tr)
+    cands = []
+    for i in idx:
+        t0 = float(tr.t[i])
+        rgb = _read_frame(video, t0)
+        if rgb is None:
+            continue
+        moved = [trk.boxes[min(i, len(trk) - 1)] for trk in tracks if trk is not None]
+        for d in detector.detect(rgb):
+            box = [float(v) for v in d.box]
+            sz = float(np.sqrt(box[2] * box[3]))
+            # (gleicher Begriff wie ein bewegtes Objekt ist erlaubt – TT1: zweite Tasse; ausgeschlossen wird über die Lage)
+            if d.score < REF_MIN_SCORE or not (0.3 * hs <= sz <= REF_MAX_HANDS * hs):
+                continue
+            if any(_iou(box, mb) > 0.2 or _supports(box, mb) for mb in moved):
+                continue
+            cands.append((float(d.score), d.label, box, t0))
+    keep: list = []
+    for c in sorted(cands, key=lambda c: -c[0]):
+        if not any(_iou(c[2], k[2]) > 0.4 for k in keep):
+            keep.append(c)
+    known = [np.asarray(o.xy, float) for o in objects if o.xy is not None]  # bewegte (Startlage) und Bezugsobjekte
+    out = []
+    for _, label, box, t0 in keep:
+        xy = _project_footprint(res, t0, box)
+        if xy is None or any(np.linalg.norm(np.asarray(xy) - k) < 0.05 for k in known):
+            continue
+        out.append(SpecObject(name=label, role="static", box=[round(v, 1) for v in box], xy=xy))
+        known.append(np.asarray(xy, float))
+        if len(out) >= STATIC_MAX:
+            break
+    return out
+
+
 def spec_from_result(res, video: str | Path | None = None, detector=None, prompt: str | None = None,
-                     context_extra=None) -> TaskSpec:  # fmt: skip
+                     context_extra=None, static: bool = False) -> TaskSpec:  # fmt: skip
     """TaskSpec aus einem PipelineResult. Mit `video` + `detector` (OpenVocabDetector) werden Bezugsobjekte am
     Ablageort gesucht, sonst gilt jede Ablage als 'frei'. Der Detektor bekommt dabei das Kontext-Vokabular, erweitert um
     `context_extra` (z. B. Unterlagen und Bezüge, die das lokale Bild-Sprach-Modell genannt hat)."""
@@ -338,6 +419,21 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
         g = (obj.meta["objects"][i].get("group") if multi and i < len(obj.meta.get("objects", [])) else 0) if obj else 0
         terms = set(groups_p[g]) if g is not None and 0 <= g < len(groups_p) else set()
         return {t.lower() for t in terms} | {objects[i].name.lower()}
+    def same_camera(t_ref: float):
+        """Zeitfilter: Einstellungen derselben Kamera(gruppe) wie t_ref, nicht übersprungen (None: ohne Schnitte)."""
+        ranges = getattr(res, "ranges", None)
+        if not ranges or len(ranges) < 2:
+            return None
+        groups = getattr(res, "groups", None) or list(range(len(ranges)))
+        skip = getattr(res, "skip", None) or set()
+        starts = np.array([float(res.track.t[a]) for a, _ in ranges])
+
+        def shot(t):
+            return max(0, int(np.searchsorted(starts, t, side="right")) - 1)
+
+        g = groups[shot(t_ref)]
+        return lambda t: groups[shot(t)] == g and shot(t) not in skip
+
     steps = []
     for s, e in runs:
         tg = float(st[s]) if st is not None and np.isfinite(st[s]) else None
@@ -358,7 +454,7 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
             continue
         if use_context and tr is not None:
             box = _rest_box_after(tracks[oi], tr)
-            times = _hand_away_times(res.track, box, tr, t_end)
+            times = _hand_away_times(res.track, box, tr, t_end, ok_time=same_camera(tr))
             if times:
                 from vidlearn.video.object_states import hand_size
                 from vidlearn.video.objects import _read_frame
@@ -405,6 +501,8 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
         steps.append(SpecStep(oi, tg, tr, goal, [int(s), int(e) if e < len(acts) else None], disp))
     if not use_context:
         notes.append("Ohne Kontext-Erkennung (kein Video/Detektor) – Ablage als 'frei' angenommen.")
+    elif static:  # nie bewegte Objekte im Anfangszustand (für die Szene)
+        objects += _static_objects(res, video, detector, tracks, objects)
     meta = {"task_hint": res.cfg.task, "sim_success": bool(res.sim.success) if res.sim is not None else None,
             "notes": notes, "prompt": prompt, "moved_objects": n_moved,
             "object_groups": [o.get("group") for o in obj.meta["objects"]] if multi else None}  # fmt: skip

@@ -24,11 +24,11 @@ if ($Locked) { & $py -m pip install -r requirements-lock.txt --extra-index-url $
 if ($NoDetect) {
     & $py -m pip install -e ".[dev]" -q
 } else {
-    # PyTorch zuerst aus dem passenden Index (RTX 50xx / Blackwell braucht CUDA 12.8), dann Ultralytics (YOLOE-26)
-    # und MoGe-2 (Kamerageometrie)
+    # PyTorch zuerst aus dem passenden Index (RTX 50xx / Blackwell braucht CUDA 12.8), dann Ultralytics (YOLOE-26),
+    # MoGe-2 (Kamerageometrie) und transformers (SAM 2.1 + DINOv2 für die greifzentrierte Objektverfolgung)
     & $py -m pip install torch torchvision --index-url $TorchIndex -q
     if ($LASTEXITCODE -ne 0) { throw "PyTorch-Installation fehlgeschlagen" }
-    & $py -m pip install -e ".[dev,detect,geometry]" -q
+    & $py -m pip install -e ".[dev,detect,geometry,segment]" -q
     # Ultralytics zieht opencv-python nach, MoGe opencv-python-headless – beide überschreiben die Contrib-Variante
     # (mit CSRT-Tracker, von MediaPipe genutzt); alle teilen sich das Modul cv2. Daher entfernen und Contrib reparieren.
     & $py -m pip uninstall -y opencv-python opencv-python-headless -q 2>$null

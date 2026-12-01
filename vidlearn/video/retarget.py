@@ -41,6 +41,8 @@ CLEAR_P0, CLEAR_P1 = 0.05, 0.065
 # beim Tragen ragt der Würfel unter den TCP und seitlich über die Finger hinaus: mehr Abstand zu anderen Objekten
 CLEAR_C0, CLEAR_C1, CARRY_EXTRA_Z = 0.065, 0.085, 0.015
 FINAL_RETREAT = 1.0  # Mehrschritt: nach dem letzten Ablegen nur noch so lange (nach oben) zurückziehen [s]
+SCENE_MIN_DIST = 0.09  # Mehrschritt: Mittenabstand der Stellvertreter-Würfel mindestens – offene Finger ±4 cm + Fingerbreite + halbe Kante des Nachbarn [m]
+SETTLE_SPEED = 0.25  # springt die Bahn an einem Greiferwechsel (Schnitt), so viel länger warten: Sprung / Tempo [m/s]
 V_VERTICAL = 0.15  # Mehrschritt: senkrechtes Absenken vor dem Greifen / Hochziehen nach dem Ablegen [m/s]
 LIFT_H = 0.04  # Mehrschritt: getragenes Objekt nach dem Greifen so weit senkrecht anheben (vor dem Ablegen absenken)
 CARRY_GUARD = 0.4  # so lange nach dem Greifen / vor dem Ablegen gilt der Tragezuschlag noch nicht [s]
@@ -258,6 +260,50 @@ def object_timelines(r: np.ndarray, grasp_runs: list[tuple[int, int]], run_obj: 
     return out
 
 
+def _relax_layout(pos: dict, d_min: float, skip=(), iters: int = 60) -> dict:
+    """Lagen (Objekt → xy) minimal auseinanderschieben, bis alle Paare mindestens d_min Abstand haben (je Paar beide
+    um die Hälfte der Überlappung entlang der Verbindungslinie, wiederholt für Gruppen). `skip`: Objekte, die auf einem
+    anderen liegen (teilen dessen Lage) – bleiben unverändert und zählen nicht."""
+    keys = [k for k in pos if k not in skip]
+    p = {k: np.asarray(pos[k], float).copy() for k in pos}
+    for _ in range(iters):
+        moved = False
+        for i, a in enumerate(keys):
+            for b in keys[i + 1 :]:
+                d = p[b] - p[a]
+                n = float(np.linalg.norm(d))
+                if n >= d_min - 1e-6:
+                    continue
+                u = d / n if n > 1e-6 else np.array([0.0, 1.0])
+                shift = 0.5 * (d_min - n) * u
+                p[a] -= shift
+                p[b] += shift
+                moved = True
+        for k in keys:
+            p[k] = np.clip(p[k], WS_LO, WS_HI)
+        if not moved:
+            break
+    return p
+
+
+def _keep_clear(xy: np.ndarray, others, d_min: float, iters: int = 10) -> np.ndarray:
+    """Ablagepunkt von ruhenden Objekten (xy-Liste) auf mindestens d_min wegschieben (nur der Punkt bewegt sich)."""
+    p = np.asarray(xy, float).copy()
+    for _ in range(iters):
+        moved = False
+        for q in others:
+            d = p - np.asarray(q, float)
+            n = float(np.linalg.norm(d))
+            if n < d_min - 1e-6:
+                u = d / n if n > 1e-6 else np.array([0.0, 1.0])
+                p = np.asarray(q, float) + u * d_min
+                moved = True
+        p = np.clip(p, WS_LO, WS_HI)
+        if not moved:
+            break
+    return p
+
+
 def _line_at(ts: np.ndarray, xs: np.ndarray, t: float) -> np.ndarray:
     """Ausgleichsgerade durch (ts, xs) – (N,) und (N, D) – ausgewertet bei t."""
     if len(ts) < 2:
@@ -322,6 +368,7 @@ def retarget(
     lifted = None
     prev_tail = None  # (Zeiten, Rohpositionen) am Ende der vorigen Einstellung – für die Verbindung am Schnitt
     prev_si = None  # zuletzt verarbeitete Einstellung (nur direkt anschließende werden extrapoliert verbunden)
+    prev_join = None  # (Bereich, Zeiten, Index in shot_frames) der vorigen Einstellung, falls frei angeschlossen
     group_offset: dict[int, np.ndarray] = {}  # Versatz je Kameragruppe (gleiche Kamera = gleiches Koordinatensystem)
     skip = skip or set()
     for si, ((a, b), cam) in enumerate(zip(shots, cameras)):
@@ -370,8 +417,21 @@ def retarget(
         # Nahaufnahme → zurück); sonst stetig an die vorige Einstellung anschließen.
         gid = groups[si] if groups is not None else si
         offset = np.zeros(3)
-        if gid in group_offset:
+        reused = gid in group_offset
+        if reused:
             offset = group_offset[gid]
+            # Rückkehr zu einer bekannten Kamera direkt nach einer frei angeschlossenen Einstellung (z. B. Nahaufnahme
+            # zwischen zwei Einstellungen der Hauptkamera): Auch hier ändert der Schnitt die Handposition nicht. Der
+            # Versatz am Schnitt (Maßstabsfehler der eingeschobenen Einstellung) wird linear über sie verteilt – sonst
+            # springt die Bahn am Schnitt (Video_8_Keys/Video_10: 30–45 cm, mit dem Würfel in der Hand)
+            if prev_join is not None and prev_si == si - 1:
+                loc_p, ts_p, k_p = prev_join
+                tc = 0.5 * (prev_tail[0][-1] + ts[0])
+                head = ts <= ts[0] + CUT_FIT
+                gap = _line_at(ts[head], raw[head] + offset, tc) - _line_at(prev_tail[0], prev_tail[1], tc)
+                w = (ts_p - ts_p[0]) / max(ts_p[-1] - ts_p[0], 1e-6)
+                p[loc_p] += w[:, None] * gap
+                shot_frames[k_p]["ramp"] = np.asarray(gap, float).copy()
         elif prev_tail is not None:
             if prev_si == si - 1:  # direkt anschließend: beidseitig auf den Schnittzeitpunkt extrapolieren
                 tc = 0.5 * (prev_tail[0][-1] + ts[0])
@@ -379,6 +439,7 @@ def retarget(
                 offset = _line_at(prev_tail[0], prev_tail[1], tc) - _line_at(ts[head], raw[head], tc)
             else:  # dazwischen ausgelassene Einstellung: ohne Extrapolation an die letzte bekannte Position
                 offset = prev_tail[1][-1] - raw[0]
+        prev_join = (loc, ts, len(shot_frames)) if not reused and prev_tail is not None else None
         group_offset.setdefault(gid, offset)
         ps += offset
         shot_frames.append({"a": int(a2), "b": int(b2), "K": (float(K.fx), float(K.fy), float(K.cx), float(K.cy)),
@@ -470,12 +531,26 @@ def retarget(
     # Greifen eines Objekts → dort, wo es zuletzt abgelegt wurde. Die Korrektur wird zwischen den Ereignissen linear
     # verteilt (wie die Höhenkorrektur).
     if multi and cfg.contact_fix:
+        # Szene entzerren: Die Stellvertreter-Würfel (5 cm) brauchen Platz für die Greiferfinger. Reale Objekte stehen
+        # oft dicht (Tasse vor Verpackung, Würfel dahinter – T14) und der Maßstab aus der Handgröße fällt eher zu klein
+        # aus; ohne Abstand stecken die Würfel ineinander oder der Sicherheitstrichter hebt Griff und Ablage über den
+        # Nachbarn (T14, T17, T22, TT5). Startlagen werden minimal auseinandergeschoben, freie Ablagen von gerade
+        # ruhenden Objekten weg; die Bahn folgt über die Lagekorrektur.
+        start: dict[int, np.ndarray] = {}
+        stacked: set[int] = set()  # liegt anfangs auf einem anderen Objekt (gleiche Lage wie dieses)
+        for k, ((s, _), o) in enumerate(zip(grasp_runs, run_obj)):
+            if o not in start:
+                start[o] = r[s, :2].copy()
+                if run_levels[k][0] > 0:
+                    stacked.add(o)
+        start = _relax_layout(start, SCENE_MIN_DIST, skip=stacked)
         pos_of: dict[int, np.ndarray] = {}
         idx, corr = [], []
         for (s, e), o, on in zip(grasp_runs, run_obj, run_on):
             idx.append(s)
-            corr.append(pos_of[o] - r[s, :2] if o in pos_of else np.zeros(2))
-            pos_of.setdefault(o, r[s, :2].copy())
+            at = pos_of[o] if o in pos_of else start[o]  # (nicht "target" – das ist die Verankerung)
+            corr.append(at - r[s, :2])
+            pos_of[o] = at.copy()
             if e >= len(r):
                 break
             idx.append(e)
@@ -483,8 +558,10 @@ def retarget(
                 corr.append(pos_of[on] - r[e, :2])
                 pos_of[o] = pos_of[on].copy()
             else:
-                corr.append(np.zeros(2))
-                pos_of[o] = r[e, :2].copy()
+                resting = [pos_of.get(j, start[j]) for j in start if j != o]
+                place = _keep_clear(r[e, :2].copy(), resting, SCENE_MIN_DIST)
+                corr.append(place - r[e, :2])
+                pos_of[o] = place
         corr = np.array(corr)
         big = np.linalg.norm(corr, axis=1).max() if len(corr) else 0.0
         r[:, :2] += np.stack([np.interp(np.arange(len(r)), idx, corr[:, j]) for j in (0, 1)], axis=1)
@@ -536,6 +613,15 @@ def retarget(
     yaw_g = np.interp(tg, t_rel, yaw)
     closed_g = np.interp(tg, t_rel, closed.astype(float)) >= 0.5
     src_g = t[0] + tg / cfg.time_scale
+    # Über einen Schnitt nicht interpolieren: Beide Seiten stammen aus verschiedenen Kamera-Anpassungen und liegen
+    # oft Zentimeter auseinander. Ein Takt zwischen den letzten Bild davor und dem ersten danach gehört zur neuen
+    # Einstellung – sonst landete ein Greiferwechsel genau am Schnitt (Ablegen beim Kamerawechsel, Video_8_Keys,
+    # T22) auf dem Mittelpunkt zwischen beiden Systemen.
+    for a, _ in shots:
+        k = a - first
+        if 0 < k < len(t_rel):
+            m = (tg > t_rel[k - 1]) & (tg < t_rel[k])
+            pos_g[m], yaw_g[m], closed_g[m] = r[k], yaw[k], closed[k]
 
     # --- Sicherheitstrichter um das ruhende Objekt: Eine menschliche Hand darf sich seitlich und tief nähern,
     # ein Parallelgreifer würde das Objekt dabei wegschieben. Außerhalb der Tragephasen muss der TCP daher über der
@@ -637,7 +723,10 @@ def retarget(
     rows, src = [], []
     for k in range(n):
         if k > 0 and closed_g[k] != closed_g[k - 1]:
-            for state, count in ((closed_g[k - 1], n_settle), (closed_g[k], n_pause)):
+            # Der Arm muss den Greifpunkt erreicht haben: springt die Bahn hier (Schnitt), länger warten
+            jump = float(np.linalg.norm(pos_g[k] - pos_g[k - 1]))
+            n_wait = n_settle + int(np.ceil(jump / (SETTLE_SPEED * cfg.dt)))
+            for state, count in ((closed_g[k - 1], n_wait), (closed_g[k], n_pause)):
                 for _ in range(count):
                     rows.append((pos_g[k], yaw_g[k], state))
                     src.append(src_g[k])
@@ -795,7 +884,10 @@ def image_to_robot(frame: dict, frame_index: int, uv, height: float = CUBE_HALF)
     d_cam = np.array([(uv[0] - cx) / fx, (uv[1] - cy) / fy, 1.0])
     sf = frame["scale"] * frame["scale_fit"]
     d_r = (np.asarray(shot["R"]) @ d_cam) * sf
-    o_r = (np.asarray(shot["offset"]) - frame["anchor"]) * frame["scale_fit"] + frame["target"]
+    off = np.asarray(shot["offset"], float)
+    if shot.get("ramp") is not None:  # über die Einstellung verteilter Versatz zum Anschluss an die nächste
+        off = off + np.asarray(shot["ramp"], float) * np.clip((frame_index - shot["a"]) / max(shot["b"] - 1 - shot["a"], 1), 0, 1)
+    o_r = (off - frame["anchor"]) * frame["scale_fit"] + frame["target"]
     i = frame_index - frame["first"]
     drift = float(np.interp(i, frame["contact_idx"], frame["contact_off"])) if frame["contact_idx"] else 0.0
     z_plane = height - drift  # vor der Höhenkorrektur lag der Tisch um `drift` verschoben

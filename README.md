@@ -27,13 +27,16 @@ Oder manuell:
 ```powershell
 py -3.13 -m venv .venv
 .venv\Scripts\python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-.venv\Scripts\python -m pip install -e ".[dev,detect]"
+.venv\Scripts\python -m pip install -e ".[dev,detect,geometry,segment]"
 .venv\Scripts\python scripts\setup_assets.py     # lädt Panda-Modell + Hand- und Objekterkennungsmodell nach third_party/
 .venv\Scripts\python -m pytest -q                # alle Tests sollten grün sein
 ```
 
 Lizenzhinweise: Kamerageometrie über [MoGe-2](https://github.com/microsoft/moge) (MIT), Schnitterkennung über
-[PySceneDetect](https://www.scenedetect.com/) (BSD-3). Die Objekterkennung nutzt [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOE-26),
+[PySceneDetect](https://www.scenedetect.com/) (BSD-3), greifzentrierte Objektverfolgung über
+[SAM 2.1](https://github.com/facebookresearch/sam2) (hiera-small) und [DINOv2](https://github.com/facebookresearch/dinov2)
+(small), beide Apache-2.0, über `transformers` (Extra `segment`); `setup_assets.py` lädt sie einmal nach
+`third_party/models/`, danach laufen sie strikt offline. Die Objekterkennung nutzt [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOE-26),
 das unter **AGPL-3.0** steht – für private Forschung unproblematisch, bei Veröffentlichung/Weitergabe beachten.
 
 Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivieren: `.venv\Scripts\activate`).
@@ -72,6 +75,7 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/play_trajectory.py <datei> --headless --episodes 20` | Erfolgsquote über viele Szenen |
 | `python scripts/play_trajectory.py <datei> --headless --record out.mp4 --camera side` | Video aufnehmen |
 | `python scripts/demo_scripted.py --task stack --episodes 50 --headless --save --with-images` | Datensatz mit Kamerabildern (front + wrist) erzeugen |
+| `python scripts/inspect_objects.py --png` | Schritte der letzten Auswertung gegen die Annotation: Greif-/Trage-Recall, Präzision, Zeitleiste (`data/eval/carries_*`; `--annotations … --dir …` für andere Sets) |
 
 **Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
 Doppelklick = Objekt wählen, Strg + rechte Maus = gewähltes Objekt schieben,
@@ -107,6 +111,23 @@ Ablauf:
    *und* in Bewegung – eine ruhende Hand neben den Objekten zählt nicht); bei Gleichstand bleibt es über den Schnitt
    dieselbe Hand. `--hand left|right` erzwingt eine.
 3. **Objekt finden und verfolgen** (`--object auto`, Standard):
+   - **Greifzentriert (Standard seit 01.12., `--tracker greifen`):** Die Hand bestimmt, welches Objekt relevant ist –
+     nicht der Name. Je Einstellung werden Greif-Kandidaten gesucht (die Hand verweilt und zieht danach weg; dazu
+     Orte der Objekterkennung, die nach Handkontakt leer werden; zu Beginn jeder Einstellung nach einem Schnitt das
+     Objekt in der Hand). Im letzten freien Bild *vor* dem Greifen markiert **SAM 2.1** das Objekt an der späteren
+     Greifstelle (Hand-Landmarks als Gegenpunkte) und verfolgt die Maske vorwärts. Unter SAMs Maskenvorschlägen (Teil
+     / Fläche / ganzes Objekt) wählt eine Box der Objekterkennung an der Greifstelle die passende Größe – sonst nähme
+     SAM beim Zauberwürfel ein einzelnes Farbfeld. Eine **Tragephase** zählt nur, wenn sich die Maske deutlich mit
+     einer Hand daran bewegt (Objekt-Evidenz an der Hand); Masken auf Hand, Arm oder Tisch, nur verdeckte oder kurz
+     angestupste Objekte und Bewegungen unter 0,5 s (Arm verdeckt einen Gegenstand im Hintergrund) werden verworfen.
+     **Abgelegt** ist das Objekt, wenn eine Hand es sichtbar zur Ruhe bringt und sich dann löst (nicht, wenn es nur
+     still in einer unsichtbaren Hand hängt oder teils aus dem Bild ragt). Über einen Schnitt gilt „in der Hand“ nur
+     weiter, wenn in der nächsten Einstellung eine Maske an der Hand mitläuft. Danach werden **alle Tragephasen
+     gemeinsam Objekten zugeordnet** (Strahlsuche): Ort bei gleicher Kamera, Aussehen (**DINOv2**-Einbettung der
+     freien Ansichten, auch über Kamerawechsel), Begriffsgruppe der Objekterkennung. Ausgabe im Format des bisherigen
+     Trackers (Schritte, Stapel, Namen), dazu die Handspur „Hand am Objekt“ fürs Retargeting. Die teuren Tragephasen
+     werden als `<name>_carries.pkl` zwischengespeichert; ohne SAM (Extra `segment` fehlt) gilt automatisch der
+     Zustands-Tracker. Prüfwerkzeug: `scripts\inspect_objects.py` (erkannte gegen annotierte Tragephasen, Zeitleiste).
    - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
      `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
      wichtig: „cube“ allein erkennt den bunten Würfel von oben kaum.
@@ -122,7 +143,8 @@ Ablauf:
      `data/from_video/`, aus dem die Phase-3-Datenmaschine liest; andere Videos: `data/from_video_test/`).
      `scripts/evaluate_videos.py --only <Video>` (bzw. mit `--annotations … --out …`) stellt die Fassung mit dem
      Label der Annotation wieder her.
-   - **Zustandsfolge mit physikalischen Regeln** (Viterbi über den ganzen Clip): Pro Frame ruht das Objekt an
+   - **Bisheriger Zustands-Tracker** (`--tracker zustaende`, Rückfall ohne SAM) – **Zustandsfolge mit physikalischen
+     Regeln** (Viterbi über den ganzen Clip): Pro Frame ruht das Objekt an
      einem Ort oder ist in der Hand. Es bewegt sich nur mit der Hand, springt nie zwischen Ruheorten, ein Ort ist
      nach dem Greifen leer und vor dem Ablegen frei, ein Ruheort muss einmal *ohne* Hand sichtbar sein, und das
      Farbprofil muss zum Objekt passen. Startobjekt = anfangs da, von der Hand angesteuert, am Ende verschwunden.
@@ -139,13 +161,23 @@ Ablauf:
      `--object-box x,y,w,h --object-time s`. Ohne Objekt (`--object none`): Daumen-Zeigefinger-Abstand.
 4. **Kamerageometrie automatisch** (MoGe-2, pro Einstellung): Bildwinkel und Tischebene (RANSAC in der
    3D-Punktwolke um das ruhende Objekt) → Neigung und Rollen; „vorwärts“ = Richtung des Unterarms (die Person
-   steht beim Roboterfuß). `--pitch`/`--fov` übersteuern die Schätzung.
+   steht beim Roboterfuß). Eine aufrecht gehaltene Kamera sieht den Tisch von oben: Schätzungen, bei denen
+   Tisch-„oben“ im Bild nach unten zeigt oder die Kamera um mehr als 60° gerollt wäre, verlieren gegen plausible
+   (sonst andere Bilder bzw. die dominante Ebene des ganzen Bildes) – MoGe hatte die TT1-Hauptkamera auf den Kopf
+   gestellt, links und rechts waren in der Simulation vertauscht. `--pitch`/`--fov` übersteuern die Schätzung.
 5. **3D-Rekonstruktion:** Aus 2D-Bildpunkten und metrischer Handform wird pro Frame die Position der Hand
    im Kameraraum bestimmt (lineares Ausgleichsproblem). Greifpunkt = Mitte zwischen Daumen- und
    Zeigefingerspitze. Ist die Hand am Bildrand abgeschnitten, wird die Tiefe aus den Nachbarframes interpoliert.
 6. **Retargeting:** Kamera → Tischkoordinaten, an Schnitten stetig verbunden; erster Greifpunkt →
-   Würfelposition, letzter Ablegepunkt → Zielzone (Szene wird nachgestellt und gespeichert). Anpassungen an den Roboter:
+   Würfelposition, letzter Ablegepunkt → Zielzone (Szene wird nachgestellt und gespeichert). Kehrt das Video nach einer
+   eingeschobenen Einstellung (z. B. Nahaufnahme) zu einer bekannten Kamera zurück, wird auch dort Stetigkeit
+   hergestellt: Der Versatz am Schnitt wird linear über die eingeschobene Einstellung verteilt (vorher sprang die
+   Bahn um 30–45 cm, mit dem Würfel in der Hand). Über einen Schnitt wird nicht interpoliert, ein Greiferwechsel genau
+   am Schnitt gehört zur neuen Einstellung, und nach einem Sprung wartet der Greifer, bis der Arm angekommen ist.
+   Anpassungen an den Roboter:
    - Höhenkorrektur an allen Greif-/Ablegepunkten; beim Tragen nie unter Greifhöhe (Objekt kann nicht in den Tisch)
+   - **Mehrschritt-Szenen entzerrt:** Stellvertreter-Würfel stehen mindestens 9 cm auseinander (offene Finger dürfen
+     den Nachbarn nicht treffen); Startlagen und freie Ablagen werden dazu minimal verschoben, die Bahn folgt
    - **Sicherheitstrichter:** außerhalb der Tragephasen bleibt der Greifer über der Objektoberkante, solange er
      nicht über dem Objekt zentriert ist (eine Hand darf sich seitlich nähern, ein Parallelgreifer würde schieben)
    - vor jedem Greifereignis kurz beruhigen, danach Greifer schalten und halten; Anfahrt aus der Home-Pose
@@ -154,14 +186,24 @@ Ablauf:
      mit derselben Kamera, Verankerung und demselben Maßstab wie die Handbahn (`retarget.image_to_robot`) – und als
      ruhender Würfel aufgestellt; „neben X“ wird zu einem eigenen Ziel neben dem Würfel von X (Versatz aus dem
      Video, Mittenabstand 6,5–15 cm, damit sich die Würfel-Stellvertreter nicht überlappen), und die Bahn wird über
-     X angehoben, wo sie es sonst streifen würde. Ein Bezug, der auf einem anderen Objekt läge (meist ein
-     Schein-Bezug), wird nicht aufgestellt. Objekte, die die Erkennung gar nicht findet (falscher oder fehlender
-     Prompt), fehlen auch in der Simulation.
+     X angehoben, wo sie es sonst streifen würde. Bezüge werden nur in Bildern derselben Kamera wie das Ablegen
+     gemessen (auch in einer späteren Einstellung derselben Kamera – vorher landete in TT1 das Buch, in einer
+     Nahaufnahme gemessen, 24 cm daneben). Liegt X weiter als 15 cm vom Ablagepunkt (großes Objekt, Mitte weit von
+     der Kante), bleibt es an seiner Lage stehen und die Ablage wird ein freies Ziel – statt X heranzurücken. Ein
+     Bezug, der auf einem anderen Objekt läge (meist ein Schein-Bezug), wird nicht aufgestellt. Objekte, die die
+     Erkennung gar nicht findet (falscher oder fehlender Prompt), fehlen auch in der Simulation.
    - **Unterlagen mit gemessenen Maßen** („auf X“, X nie bewegt, z. B. eine flache Verpackung): Eine große Box unter dem
      abgelegten Objekt gilt als mögliche Unterlage; ob wirklich *auf* abgelegt wurde, zeigt zusätzlich die Handbahn
      (die Hand legt höher ab, als sie vom Tisch greift – nur innerhalb derselben Kamera verwertbar). X wird als Quader
      aufgestellt: Grundfläche aus der Bildbox, Höhe aus der Handbahn (sonst 3 cm); die Bahn legt auf seiner Oberseite
-     ab.
+     ab. Liegt der Ablagepunkt mehr als 5 cm neben der gemessenen Unterlage, passt „auf“ nicht zur Bahn – der Schritt
+     wird „neben X“ (vorher wurde die Unterlage bis zu 19 cm unter den Ablagepunkt geschoben).
+   - **Nie bewegte Objekte** (Option `--static-objects`, noch nicht Standard): Die Kontext-Erkennung sucht im
+     Anfangszustand (handfreie Bilder der ersten Einstellung) weitere Objekte – zweite Tasse, Maus, Buch – und stellt
+     sie als ruhende Würfel an ihren Fußpunkt (Unterkante der Box auf dem Tisch plus halbe Breite; die Boxmitte
+     eines hohen Objekts liegt bei flacher Kamera weit über dem Tisch). Wo gegriffen oder abgelegt wird, bleibt Platz
+     für die Finger; ein Objekt wird dafür höchstens 5 cm verschoben, sonst ausgelassen; die Bahn wird darüber
+     angehoben.
 7. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
    `--preview` (Hand, Objektbox – gelb ruht, rot in der Hand – und Greifzustand), `--compare` (Video und
    Simulation nebeneinander; bei Neigung ≥ 60° mit der passenden Sim-Kamera `overhead`).
@@ -421,6 +463,57 @@ Objektverfolgung ist auf `26s` abgestimmt). In TT14 gilt der Schwamm 21 s am St�
 die Tragephase des Controllers: „in der Hand, unsichtbar“ ist bei unsicheren Erkennungen zu billig und wird über Schnitte
 weitergereicht – das ist die nächste grundlegende Baustelle.
 
+**Verfolgung 2.0 – greifzentriert** (30.11./01.12., Standard seit 01.12.; Ablauf siehe Phase 2, Schritt 3): Die Hand
+bestimmt das relevante Objekt (SAM 2.1 an der Greifstelle, Objekt-Evidenz an der Hand, gemeinsame Zuordnung über
+Ort und DINOv2-Aussehen). Dazu kamen Korrekturen, die beiden Trackern helfen: Kamera-Plausibilität (TT1 stand auf dem
+Kopf) und Stetigkeit an Schnitten im Retargeting. Vergleich auf identischem Code (alt = `--tracker zustaende`):
+
+| Set | Schritte richtig | Videobahn | Greifen ±0,5 s | Ablegen ±0,5 s | Objekt je Schritt |
+|---|---|---|---|---|---|
+| Trainingsclips | 19 → **20** / 22 | 19 → **20** / 22 | 68 → **78** % | 65 → 65 % | 10/11 → 13/13 |
+| T1–T23 | 14 → **20** / 23 | 14 → **15** / 23 | 58 → **76** % | 43 → **61** % | 12/18 → 14/14 |
+| Set B | 4 → **8** / 16 | 5 → 5 / 16 | 21 → **44** % | 26 → 24 % | 9/17 → 12/15 |
+
+Berichte: alt `data/eval/report_20261201_125553.md`, `from_video_test_report_20261201_125826.md`,
+`from_video_setb_report_20261201_130257.md`; neu `train_report_20261201_140505.md`, `test_report_20261201_141633.md`,
+`setb_report_20261201_143148.md` (Ausgaben `data/eval_greifen/`); mit dem neuen Standard ohne `--tracker` identisch reproduziert in den Standardordnern (`report_20261201_144640.md`, `from_video_test_report_20261201_145929.md`, `from_video_setb_report_20261201_151738.md`). Die Schnitt-Korrekturen allein hoben den alten
+Tracker auf den Trainingsclips von 17 auf 19 Videobahnen (Video_6_hard, Video_8/10 mit Nahaufnahme). Neu gelöst u. a.:
+TT1 (Tasse und Taschenlampe über zwei Schnitte), TT14 (alle drei Griffe), Video_18 (3-Turm), T7/T9/T13 (Ablegen
+gefunden), T16, Video_12. Offen bzw. schlechter: Relationen auf Set B (6 → 5); T17 – Verstehen jetzt vollständig
+richtig (Verpackung frei, Locher auf Verpackung, Tasse neben Maus), die Videobahn scheitert aber an der Szene (große
+Verpackung als 5-cm-Würfel, Locher und Tasse stehen 5 cm auseinander); T21 (zweiter Griff 5 s zu früh), Video_14 (vier
+wechselnde Einstellungen, zweites Ablegen fehlt), TT4 (drei Tragephasen demselben Objekt zugeordnet), TT16 („auf“ als
+„neben“ erkannt); TT8/TT13 ohne Tragephase (Hand perspektivisch verkürzt bzw. in der zweiten Einstellung nicht
+erkannt).
+
+**Szene entzerren (B2a, 01.12.):** Bei Clips mit richtigen Zeiten, deren Videobahn trotzdem scheiterte (T14, T17,
+T22, TT5, TT16), standen die 5-cm-Stellvertreter 1–7 cm auseinander – reale Objekte stehen dicht (T14: Tasse direkt
+vor der Verpackung, Würfel dahinter), und der Maßstab aus der Handgröße fällt eher zu klein aus (T14: Tassenweg 15 statt
+rund 23 cm). Auch die aus den Masken projizierten Objektmitten liegen so dicht (T14: 2–4 cm), eine bloße „Lage aus
+den Masken“ hilft also nicht. Dann trifft ein offener Greiferfinger den Nachbarwürfel (T14: 6,9 cm in
+Öffnungsrichtung), oder der Sicherheitstrichter hebt Griff und Ablage über den Nachbarn. Jetzt werden in
+Mehrschritt-Szenen die Startlagen minimal auseinandergeschoben, bis alle Würfel mindestens 9 cm Mittenabstand haben
+(Finger ±4 cm + Fingerbreite + halbe Würfelkante), freie Ablagen ebenso von gerade ruhenden Objekten weg; die Bahn
+folgt über die Lagekorrektur. Videobahn: Trainingsclips 20 → 20 / 22, **T1–T23 15 → 18 / 23** (T14, T22, T23),
+**Set B 5 → 8 / 16** (TT5, TT6, TT16), kein Rückschritt (Berichte `data/eval/train_report_20261201_154256.md`,
+`test_report_20261201_154538.md`, `setb_report_20261201_155012.md`). T17 scheitert jetzt erst beim Wegfahren nach
+dem letzten Ablegen (der Greifer streift den kleinen Turm) – eine Eigenheit der abgespielten Bahn wie bei T1, bewusst
+nicht im Retargeting korrigiert.
+
+**Bezüge und Unterlagen treuer, nie bewegte Objekte (B2b/B2c, 01.12.):** „auf X“ nur noch, wenn der Ablagepunkt
+höchstens 5 cm neben der gemessenen Unterlage liegt (sonst „neben X“); Bezüge nur in Bildern derselben Kamera wie das
+Ablegen gemessen (Suchfenster 10 s dieser Kamera); weit entfernte Bezüge bleiben an ihrer Lage. Kennzahlen unverändert
+(Videobahn 20/22, 18/23, 8/16; Relationen 26/32, 18/33, 5/27) – einzelne Treffer, die an einem falschen, in einer
+anderen Einstellung gemessenen Bezug hingen (T23: „auf bottle“), fallen weg, andere kommen hinzu (T23 Schritt 1).
+Nie bewegte Objekte (`--static-objects`): in 44 von 61 Clips 66 Objekte aufgestellt, Videobahn Set B 8 → 9 / 16
+(TT3), sonst unverändert (Berichte ohne/mit: `data/eval/train_report_20261201_164551.md` / `…_165731.md`,
+`test_report_20261201_164840.md` / `…_170041.md`, `setb_report_20261201_165334.md` / `…_170544.md`). Noch nicht
+Standard: Darunter sind Doppelte (zweimal „computer mouse“ in T6), sehr große Objekte (Tastatur, Laptop) und vermutlich
+bewegte Objekte, deren Startlage anders projiziert wurde (T23 „rubik“, Video_20 „cube“); die Wirkung auf die
+Datenmaschine und die Ausbeute (die Policy kennt Szenen mit bis zu 3 Würfeln) ist ungemessen. Offen: In TT1 erkennt
+die Kontext-Erkennung das Buch in der Hauptkamera, „neben Buch“ wird aber abgelehnt – die Handbahn hält die Tasse für
+9 cm höher abgelegt (flache Kamera: weiter hinten abgelegt wirkt höher) und verlangt dann eine Unterlage.
+
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
 
@@ -429,12 +522,14 @@ Objekt sollte etwas Struktur haben (auf einer völlig einfarbigen Fläche fehlen
 vom Objekt wegziehen. Normale Rückkamera verwenden; Selfie-Aufnahmen sind oft gespiegelt (`--mirror`).
 Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungsbedingungen und Urheberrecht beachten).
 
-**Grenzen der aktuellen Version:** mehrere Objekte nur mit Prompt je Objekt (`"a / b / c"`); eine hantierende Hand pro Einstellung (kein Übergeben
+**Grenzen der aktuellen Version:** Welche Objekte bewegt werden, findet die greifzentrierte Verfolgung selbst; Namen
+(und die Maskengröße an der Greifstelle) kommen weiterhin aus der Objekterkennung, also aus dem Prompt bzw. von Qwen;
+eine hantierende Hand pro Einstellung (kein Übergeben
 zwischen den Händen); Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
 durchgehend angenommen (Handposition vor = nach dem Schnitt; zeitversetzte Schnitte wie T22 werden nicht erkannt);
-zwei ähnliche Objekte werden nach einem Kamerawechsel nur über das Farbprofil wiedererkannt (T23: beide Würfel zu
-einem Objekt verschmolzen); ein in einer Einstellung nicht erkanntes Objekt (Röhrchen in T22, YOLOE-Score 0,06) wird
-dort nur geschätzt; metrischer Maßstab aus der Handgröße
+ähnliche Objekte werden über Ort und Aussehen (DINOv2) zugeordnet, nach einem Kamerawechsel nur über das Aussehen
+(TT4: drei Tragephasen einem Objekt zugeordnet); ohne erkannte Hand gibt es keine Tragephase (TT13); metrischer
+Maßstab aus der Handgröße
 (MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
 um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
 in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
@@ -695,6 +790,9 @@ vidlearn/sim/viz.py         Bahnmarker im Viewer
 vidlearn/video/hands.py     Handerkennung (MediaPipe) → HandTrack, Videozugriff
 vidlearn/video/detector.py  Open-Vocabulary-Objekterkennung per Text-Prompt (YOLOE-26)
 vidlearn/video/objects.py   ObjectTrack, Veränderungserkennung, Markierung, CSRT-Verfolgung
+vidlearn/video/carries.py   Greifzentrierte Verfolgung (Standard): Tragephasen aus der Hand, Masken, gemeinsame Zuordnung, Handspur am Objekt
+vidlearn/video/segment.py   SAM 2.1 lokal (Maskenvorschläge, Videoverfolgung einer Maske)
+vidlearn/video/appearance.py  DINOv2-Einbettungen der Objektausschnitte (Wiedererkennen über Kamerawechsel)
 vidlearn/video/object_states.py  Objektzustände (ruht / in der Hand) per Viterbi mit physikalischen Regeln; mehrere Objekte, Stapel
 vidlearn/video/camera.py    Kamerageometrie (MoGe-2): Bildwinkel, Tischebene, Neigung, Drehung Kamera → Tisch
 vidlearn/video/shots.py     Schnitterkennung (PySceneDetect), Kameragruppen (gleiche Kamera wiedererkennen)
