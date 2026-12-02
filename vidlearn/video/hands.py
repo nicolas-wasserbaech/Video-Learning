@@ -166,32 +166,78 @@ def iter_frames(path: str | Path, start: float = 0.0, end: float | None = None, 
         cap.release()
 
 
-HAND_TRACK_VERSION = 4  # Cache-Version (4: beide Hände getrennt nach Nähe verfolgt, Neuanfang an Schnitten)
+def hand_sizes_px(image_lm: np.ndarray, world_lm: np.ndarray | None, width: int, height: int) -> np.ndarray:
+    """Handgröße je Bild [px] = Abstand Handgelenk–Mittelfinger-Grundgelenk, robust gegen perspektivische Verkürzung:
+    Zeigt die Hand zur Kamera, schrumpft diese Strecke im Bild (TT8: 76 px, der Würfel daneben galt als "zu groß"; TT1:
+    das Buch fiel als Bezug heraus). Die Handbreite (Zeige- bis Kleinfinger-Grundgelenk) steht quer dazu und wird
+    über das metrische Verhältnis beider Strecken (3D-Landmarks) umgerechnet; es gilt der größere Wert.
+    image_lm (N, 21, ≥2) normiert, world_lm (N, 21, 3) metrisch oder None (dann nur die Längsstrecke)."""
+    px = np.asarray(image_lm)[:, :, :2] * [width, height]
+    along = np.linalg.norm(px[:, MIDDLE_MCP] - px[:, WRIST], axis=1)
+    if world_lm is None:
+        return along
+    w = np.asarray(world_lm)
+    across = np.linalg.norm(px[:, INDEX_MCP] - px[:, PINKY_MCP], axis=1)
+    ratio = np.linalg.norm(w[:, MIDDLE_MCP] - w[:, WRIST], axis=1) / np.maximum(
+        np.linalg.norm(w[:, INDEX_MCP] - w[:, PINKY_MCP], axis=1), 1e-6)  # fmt: skip
+    ratio = np.where(np.isfinite(ratio), np.clip(ratio, 0.8, 2.0), 1.0)
+    return np.maximum(along, across * ratio)
 
 
-def _follow(candidates: list[list[tuple]], times: np.ndarray, a: int, b: int, label: str,
-            radius: float = 0.15, grow: float = 0.5) -> list:
-    """Eine Hand innerhalb [a, b) verfolgen: Start bei der ersten Erkennung mit `label`, danach immer die Erkennung,
-    die der letzten Position am nächsten liegt – aber nur innerhalb eines Umkreises, der mit der Dauer einer Lücke
-    wächst (radius + grow · Lückendauer, normierte Bildkoordinaten). Liegt keine Erkennung im Umkreis, gilt die Hand
-    als verloren, statt zur anderen Hand zu springen."""
-    out: list = [None] * (b - a)
-    prev, t_prev = None, None
+HAND_TRACK_VERSION = 6  # Cache-Version (5: beide Hände gemeinsam verfolgt – keine übernimmt die andere nach einer Lücke;
+#   6: andere Hand auch ohne sichtbare Haupthand)
+
+
+def _wrist_dist(c, prev) -> float:
+    return float(np.linalg.norm(c[1][WRIST, :2] - prev[WRIST, :2]))
+
+
+def _follow_both(candidates: list[list[tuple]], times: np.ndarray, a: int, b: int, labels=("left", "right"),
+                 radius: float = 0.15, grow: float = 0.5) -> dict[str, list]:  # fmt: skip
+    """Beide Hände innerhalb [a, b) verfolgen: je Hand Start bei der ersten Erkennung mit ihrem Label, danach immer
+    die Erkennung, die der letzten Position am nächsten liegt – aber nur innerhalb eines Umkreises, der mit der Dauer
+    einer Lücke wächst (radius + grow · Lückendauer, normierte Bildkoordinaten). Liegt keine Erkennung im Umkreis,
+    gilt die Hand als verloren. Wollen beide dieselbe Erkennung, waren zuletzt aber an verschiedenen Stellen (zwei
+    Hände), bekommt sie die nähere; die andere nimmt die nächste übrige im Umkreis oder gilt als verloren (TT4: die
+    greifende Hand verließ das Bild, ihre Spur sprang nach der Lücke auf die ruhende Hand). Folgen beide derselben Hand
+    (Label wechselt bei nur einer Hand), teilen sie sich die Erkennung wie bisher."""
+    out = {lab: [None] * (b - a) for lab in labels}
+    state = {lab: (None, None) for lab in labels}  # letzte Landmarks, Zeit
     for i in range(a, b):
         cands = candidates[i]
         if not cands:
             continue
-        if prev is None:
-            same = [c for c in cands if c[0] == label]
-            pick = max(same, key=lambda c: c[3]) if same else None
-        else:
-            d = [float(np.linalg.norm(c[1][WRIST, :2] - prev[WRIST, :2])) for c in cands]
-            k = int(np.argmin(d))
-            pick = cands[k] if d[k] <= radius + grow * (times[i] - t_prev) else None
-        if pick is not None:
-            out[i - a] = pick
-            prev, t_prev = pick[1], times[i]
+        picks = {}
+        for lab in labels:
+            prev, t_prev = state[lab]
+            if prev is None:
+                same = [c for c in cands if c[0] == lab]
+                picks[lab] = (max(same, key=lambda c: c[3]), 0.0) if same else None
+                continue
+            gate = radius + grow * (times[i] - t_prev)
+            near = sorted((d, k) for k, c in enumerate(cands) if (d := _wrist_dist(c, prev)) <= gate)
+            picks[lab] = (cands[near[0][1]], near[0][0], [cands[k] for _, k in near[1:]]) if near else None
+        if len(labels) == 2:
+            l0, l1 = labels
+            p0, p1 = picks[l0], picks[l1]
+            s0, s1 = state[l0][0], state[l1][0]
+            if (p0 and p1 and p0[0] is p1[0] and s0 is not None and s1 is not None
+                    and _wrist_dist((None, s0), s1) > radius):  # fmt: skip
+                loser = l0 if p0[1] > p1[1] else l1
+                rest = picks[loser][2]
+                picks[loser] = (rest[0], None) if rest else None
+        for lab in labels:
+            if picks[lab] is not None:
+                out[lab][i - a] = picks[lab][0]
+                state[lab] = (picks[lab][0][1], times[i])
     return out
+
+
+def _follow(candidates: list[list[tuple]], times: np.ndarray, a: int, b: int, label: str,
+            radius: float = 0.15, grow: float = 0.5) -> list:
+    """Eine Hand verfolgen (gemeinsam mit der anderen, siehe _follow_both)."""
+    other = "right" if label == "left" else "left"
+    return _follow_both(candidates, times, a, b, (label, other), radius, grow)[label]
 
 
 def _motion(chosen: list[tuple | None], a: int = 0, b: int | None = None) -> float:
@@ -250,14 +296,16 @@ def extract_hand_track(
     per_shot = []
     for a, b in zip(bounds[:-1], bounds[1:]):
         # je Einstellung beide Hände getrennt verfolgen; Haupthand = gewünschte bzw. die mit der meisten Bewegung
-        follow = {lab: _follow(candidates, t_arr, a, b, lab) for lab in ("left", "right")}
+        follow = _follow_both(candidates, t_arr, a, b)
         main = hand if hand != "auto" else max(("left", "right"), key=lambda lab: _motion(follow[lab]))
         per_shot.append(main)
+        other = "left" if main == "right" else "right"
         for i in range(a, b):
             c = follow[main][i - a]
-            # andere Hand: die beste Erkennung, die nicht die Haupthand ist
+            # andere Hand: die beste Erkennung, die nicht die Haupthand ist; ist die Haupthand nicht zu sehen (aus
+            # dem Bild), die Spur der anderen – sonst fehlte dort auch die ruhende Hand (Beleg für freien Blick)
             others = [o for o in candidates[i] if c is None or o is not c]
-            o = max(others, key=lambda x: x[3]) if (c is not None and others) else None
+            o = max(others, key=lambda x: x[3]) if (c is not None and others) else follow[other][i - a]
             for key, cc in (("main", c), ("alt", o)):
                 if cc is not None:
                     il, wl, sc, va = arrays[key]

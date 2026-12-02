@@ -158,3 +158,126 @@ def test_segmenter_runs_offline(monkeypatch):
     seg.close()
     m = out[0][0]
     assert m[120, 160] and not m[10, 10]
+
+
+def _replayed_track(delay_s: float | None):
+    """Synthetisches Pick-and-Place mit Schnitt bei 85 % des Clips (nach dem Ablegen); mit delay_s wiederholt die zweite Einstellung die
+    letzten delay_s Sekunden vor dem Schnitt (zeitverzögerter Schnitt), sonst geht sie zeitlich durch."""
+    from vidlearn.video.hands import HandTrack
+
+    tr, truth = make_synthetic_track()
+    n = len(tr)
+    cut = int(0.85 * n)
+    if delay_s is None:
+        idx = np.arange(n)
+    else:
+        k = int(round(delay_s * tr.fps))
+        idx = np.concatenate([np.arange(cut), np.arange(cut - k, n)])  # Wiederholung, danach weiter
+    m = len(idx)
+    t = np.arange(m) / tr.fps
+    h = HandTrack(t, np.arange(m), tr.valid[idx], tr.image_lm[idx], tr.world_lm[idx], tr.score[idx], tr.width, tr.height,
+                  tr.fps, {})  # fmt: skip
+    return h, [(0, cut), (cut, m)], truth, cut
+
+
+def test_replay_detected_after_delayed_cut():
+    """TT2-Muster: vor dem Schnitt abgelegt und zur Ruhe gekommen, nach dem Schnitt dasselbe Objekt wieder in der Hand
+    und erneut zur Ruhe – mit gleicher Handbewegung: Wiederholung von d Sekunden, die Einstellung wird geteilt."""
+    from vidlearn.video.replay import detect_replays, split_for_replays
+
+    h, ranges, truth, cut = _replayed_track(delay_s=None)
+    t_cut = float(h.t[cut])
+    tr = truth["t_release"]
+    assert tr < t_cut  # (Ablegen liegt vor dem Schnitt)
+    d = t_cut - truth["t_grasp"] + 0.5  # Wiederholung beginnt kurz vor dem Greifen
+    h, ranges, _, cut = _replayed_track(delay_s=d)
+    a = _carry(0, truth["t_grasp"], tr, [100, 100, 50, 50], [300, 100, 50, 50])
+    a.t_stop = tr - 0.3
+    b = _carry(1, None, tr + d, None, [320, 110, 50, 50])
+    b.t_stop = tr - 0.3 + d
+    reps = detect_replays(h, ranges, [a, b], [0, 0])
+    assert len(reps) == 1 and abs(reps[0].delay - d) < 0.3, reps
+    r2, g2, skip = split_for_replays(ranges, [0, 1], h.t, reps)
+    assert len(r2) == 3 and skip == {1} and g2 == [0, 1, 1]
+    assert abs(h.t[r2[1][1]] - (t_cut + reps[0].delay)) < 0.05
+    # Gegenprobe: gleiche Ereignisse, aber die Einstellung danach zeigt andere Bewegung (kein zeitverzögerter Schnitt)
+    h2, ranges2, _, _ = _replayed_track(delay_s=None)
+    assert detect_replays(h2, ranges2, [a, b], [0, 0]) == []
+    # anderes Objekt nach dem Schnitt: keine Wiederholung
+    assert detect_replays(h, ranges, [a, b], [0, 1]) == []
+
+
+def test_finger_mask_lies_in_hand():
+    """Eine Maske, die nur einen Finger bedeckt, liegt ganz in der Hülle der Hand (TT6: "gehaltene" Maske war der
+    Zeigefinger) – ein Objekt neben der Hand nicht."""
+    from vidlearn.video.carries import _mask_in_hand
+
+    pts = np.array([[200 + 10 * (k % 5), 200 + 12 * (k // 5), 0] for k in range(21)], float)  # Hand ≈ 40 × 48 px
+    finger = np.zeros((400, 400), bool)
+    finger[210:235, 215:225] = True
+    obj = np.zeros((400, 400), bool)
+    obj[300:350, 300:350] = True
+    assert _mask_in_hand(finger, pts, 1.0, 4.0) > 0.9
+    assert _mask_in_hand(obj, pts, 1.0, 4.0) < 0.05
+
+
+def test_held_object_moves_with_hand():
+    """Ein schon gehaltenes Objekt (Einstellungsbeginn) bewegt sich mit dem Handteller. Ein Hintergrundobjekt, das der
+    Arm nur freigibt (T21), und eine Maske, die ohne die Hand wandert (TT4), sind keine Tragephasen."""
+    from vidlearn.video.carries import _held_problem
+
+    n, hs = 30, 100.0
+    palm = np.column_stack([np.linspace(500, 900, n), np.full(n, 400.0)])
+    valid = np.ones(n, bool)
+    held = palm + [0.0, 60.0] + np.random.default_rng(0).normal(0, 5, (n, 2))  # unter dem Handteller, wandert mit
+    assert _held_problem(held, valid, palm, n, hs) is None
+    background = np.column_stack([np.linspace(950, 980, n), np.full(n, 150.0)])  # bleibt fast stehen
+    assert "nicht mit der Hand" in _held_problem(background, valid, palm, n, hs)
+    still = np.tile([600.0, 400.0], (n, 1))  # Hand steht, Maske wandert um 1,6 Handgrößen
+    drifting = np.column_stack([np.linspace(700, 860, n), np.full(n, 500.0)])
+    assert "ohne die Hand" in _held_problem(drifting, valid, still, n, hs)
+    lost = np.full((n, 2), np.nan)  # Hand nicht zu sehen: nicht prüfbar
+    assert _held_problem(background, valid, lost, n, hs) is None
+
+
+def test_hand_scale_not_below_robust_size_over_foreshortening():
+    """Bewegungsschwellen: altes Handmaß, aber nicht kleiner als robuste Größe / FORESHORTEN_MAX – eine Hand, die zur
+    Kamera zeigt (TT8), wirkt sonst in jeder Bewegung zu schnell."""
+    from vidlearn.video.carries import FORESHORTEN_MAX, _shot_hand_scale, _shot_hand_size
+
+    n = 10
+    pts = np.zeros((n, 21, 3))
+    world = np.zeros((n, 21, 3))
+    wrist, index_mcp, middle_mcp, pinky_mcp = 0, 5, 9, 17
+    pts[:, middle_mcp, 1] = -40.0  # Längsstrecke im Bild verkürzt: 40 px
+    pts[:, index_mcp, 0], pts[:, pinky_mcp, 0] = -80.0, 80.0  # Handbreite 160 px
+    world[:, middle_mcp, 1] = -0.09
+    world[:, index_mcp, 0], world[:, pinky_mcp, 0] = -0.04, 0.04  # metrisch: Länge / Breite = 1,125
+    valid = np.ones(n, bool)
+    assert _shot_hand_size(pts, valid) == pytest.approx(40.0)
+    assert _shot_hand_scale(pts, valid, world) == pytest.approx(160 * 1.125 / FORESHORTEN_MAX)
+    pts[:, middle_mcp, 1] = -170.0  # nicht verkürzt: altes Maß bleibt
+    assert _shot_hand_scale(pts, valid, world) == pytest.approx(170.0)
+
+
+def test_no_held_candidate_after_skipped_replay(monkeypatch):
+    """Nach einer übersprungenen Wiederholung ist der Einstellungsbeginn kein Kamerawechsel: Die Hand hält dort, was sie
+    am Schnitt hielt. War dort nichts offen, wird kein 'gehaltenes' Objekt gesucht (TT2: Fingermaske bis Videoende);
+    an einem echten Schnitt schon."""
+    track, _ = make_synthetic_track()
+    n = len(track)
+    ranges = [(0, int(0.5 * n)), (int(0.5 * n), int(0.6 * n)), (int(0.6 * n), n)]
+    seen = []
+
+    def record(video, hands, views, seg, cand, a, b, *args, **kw):
+        seen.append((a, cand.held))
+        return None
+
+    monkeypatch.setattr(C, "follow_candidate", record)
+    monkeypatch.setattr(C, "place_candidates", lambda *a, **k: [])
+    held_at = lambda: {a for a, held in seen if held}  # noqa: E731
+    C.find_carries("egal.mp4", track, ranges, seg=object(), verbose=False)
+    assert ranges[2][0] in held_at()  # echter Schnitt: nachsehen, ob die Hand etwas mitbringt
+    seen.clear()
+    C.find_carries("egal.mp4", track, ranges, seg=object(), verbose=False, ignore={1})
+    assert ranges[2][0] not in held_at()

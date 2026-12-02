@@ -493,6 +493,30 @@ def test_pitch_estimation_on_rendered_scene():
         assert abs(pitch_roll(res[0])[0] - pitch) < 6.0
 
 
+@pytest.mark.skipif(not _geometry_ready(), reason="MoGe nicht installiert (Extra [geometry])")
+def test_geometry_model_loads_offline(monkeypatch):
+    """MoGe-Gewichte kommen aus dem lokalen Zwischenspeicher – keine Anfrage an den Hub (wie SAM, DINOv2, VLM)."""
+    import socket
+
+    from vidlearn.video.camera import MODEL_DIR, GeometryEstimator
+
+    if not any((MODEL_DIR / "moge").rglob("model.pt")):
+        pytest.skip("MoGe-Gewichte nicht geladen (scripts/setup_assets.py)")
+
+    def no_net(*a, **k):
+        raise RuntimeError("Netzzugriff verboten")
+
+    monkeypatch.setattr(socket, "create_connection", no_net)
+    monkeypatch.setattr(socket.socket, "connect", no_net)
+    import moge.model.v2 as mv2
+
+    calls = []
+    real = mv2.hf_hub_download
+    monkeypatch.setattr(mv2, "hf_hub_download", lambda *a, **k: calls.append(k.get("local_files_only")) or real(*a, **k))
+    GeometryEstimator(device="cpu")
+    assert calls == [True]  # nur lokal (ohne local_files_only fragt hf_hub_download am Hub nach einer neueren Version)
+
+
 # ------------------------------------------------------------------ Schnitte (Meilenstein 3)
 def _cam_estimate(K, R):
     from vidlearn.video.camera import CameraEstimate, pitch_roll
@@ -567,3 +591,25 @@ def test_scene_relaxation_keeps_finger_clearance():
     assert all(np.allclose(_relax_layout(far, SCENE_MIN_DIST)[k], far[k]) for k in far)  # genug Platz: unverändert
     p = _keep_clear(np.array([0.50, 0.01]), [np.array([0.50, 0.0])], SCENE_MIN_DIST)
     assert abs(np.linalg.norm(p - [0.50, 0.0]) - SCENE_MIN_DIST) < 1e-6 and p[1] > 0  # weg vom ruhenden Objekt
+
+
+def test_hand_size_robust_to_foreshortening():
+    """Zeigt die Hand zur Kamera, schrumpft die Strecke Handgelenk–Mittelfinger-Grundgelenk im Bild; die quer dazu
+    liegende Handbreite (über das metrische Verhältnis aus den 3D-Landmarks umgerechnet) hält die Handgröße (TT8: Hand
+    76 px, Würfel 200 px galt als "zu groß")."""
+    from vidlearn.video.hands import INDEX_MCP, MIDDLE_MCP, PINKY_MCP, WRIST, hand_sizes_px
+
+    world = np.zeros((2, 21, 3))
+    world[:, MIDDLE_MCP] = [0.0, -0.09, 0.0]  # 9 cm Handgelenk → Grundgelenk
+    world[:, INDEX_MCP], world[:, PINKY_MCP] = [-0.04, -0.085, 0.0], [0.035, -0.075, 0.0]  # Handbreite ≈ 7,5 cm
+    img = np.zeros((2, 21, 3))
+    img[:, WRIST] = [0.5, 0.6, 0]
+    img[0, MIDDLE_MCP] = [0.5, 0.6 - 0.09, 0]  # flach: 90 px bei 1000 px Bildhöhe
+    img[1, MIDDLE_MCP] = [0.5, 0.6 - 0.03, 0]  # zur Kamera geneigt: nur 30 px
+    for k in (0, 1):
+        img[k, INDEX_MCP] = img[k, MIDDLE_MCP] + [-0.04, 0.0, 0]
+        img[k, PINKY_MCP] = img[k, MIDDLE_MCP] + [0.035, 0.0, 0]
+    hs = hand_sizes_px(img, world, 1000, 1000)
+    assert abs(hs[0] - 90) < 1.0
+    assert hs[1] > 80  # verkürzt, aber über die Handbreite ≈ 75 px × 1,2
+    assert hand_sizes_px(img, None, 1000, 1000)[1] < 31  # ohne 3D-Landmarks: wie bisher

@@ -47,8 +47,9 @@ MIN_PLANE_INLIERS = 0.2
 CAMERA_VERSION = 3  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken abgeschnitten; 3: plausible Ebene)
 
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
-CARRIES_VERSION = 9  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
-OBJECT_CACHE_VERSION = 16  # 14: Handwahl, Mindestdauern, Hand-Puffer, gleiches Objekt; 15: Ereignisse am Schnitt, eine Hand; 16: Ablegen am Schnitt
+CARRIES_VERSION = 15  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
+REPLAY_CACHE_VERSION = 2  # zusätzlich für <name>_carries_replay.pkl (Verfolgung mit übersprungenen Wiederholungen)
+OBJECT_CACHE_VERSION = 17  # 14: Handwahl, Mindestdauern, Hand-Puffer, gleiches Objekt; 15: Ereignisse am Schnitt, eine Hand; 16: Ablegen am Schnitt; 17: Handgröße robust gegen Verkürzung
 REF_CLEARANCE = 0.07  # Bezugsobjekt (Würfel) nur aufstellen, wenn es so weit von anderen Würfeln/Zielscheiben entfernt ist
 
 
@@ -73,6 +74,8 @@ class PipelineOptions:
     tracker: str = "greifen"
     # nie bewegte Objekte (Tasse, Maus, Buch …) am Clipanfang erkennen und als ruhende Würfel in die Szene stellen
     static_objects: bool = False
+    # zeitverzögerte Schnitte erkennen (die neue Einstellung wiederholt ein Stück der Handlung) und überspringen
+    replays: bool = True
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -101,6 +104,7 @@ class PipelineResult:
     frames: list | None = field(default=None, repr=False)  # Simulationsbilder (falls record_camera gesetzt)
     spec: TaskSpec | None = None  # Aufgabenbeschreibung (was im Video passiert)
     vlm: dict | None = None  # Antwort des lokalen Bild-Sprach-Modells (Objekte, Unterlagen, Bezüge), falls vorhanden
+    replays: list | None = None  # erkannte Wiederholungen nach Schnitten (replay.py)
 
     @property
     def t_grasp(self) -> float | None:
@@ -219,12 +223,38 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                 cfile = out.with_name(f"{out.stem}_carries.pkl")
                 if opts.redetect and cfile.exists():
                     cfile.unlink()
-                obj, hand2, choice2, _ = track_objects_by_carries(video, dets, hand_track, ranges, groups, cache=cfile,
-                                                                  key=ckey)  # fmt: skip
+                obj, hand2, choice2, carries = track_objects_by_carries(video, dets, hand_track, ranges, groups,
+                                                                        cache=cfile, key=ckey)  # fmt: skip
+                replay_info = None
+                if obj is not None and opts.replays:
+                    # zeitverzögerte Schnitte: wiederholt die neue Einstellung ein Stück der Handlung, wird sie dort
+                    # geteilt, die Wiederholung übersprungen und erneut verfolgt (eigener Zwischenspeicher)
+                    from vidlearn.video.replay import detect_replays, split_for_replays
+
+                    assign = [int(c_["object"]) for c_ in obj.meta.get("carries", [])]
+                    reps = detect_replays(hand2, ranges, carries, assign) if len(assign) == len(carries) else []
+                    if reps:
+                        r2, g2, skip2 = split_for_replays(ranges, groups, track.t, reps)
+                        ckey2 = {**ckey, "shots": [list(r) for r in r2], "ignore": sorted(skip2),
+                                 "replay_version": REPLAY_CACHE_VERSION}
+                        cfile2 = out.with_name(f"{out.stem}_carries_replay.pkl")
+                        if opts.redetect and cfile2.exists():
+                            cfile2.unlink()
+                        obj_r, hand_r, choice_r, _ = track_objects_by_carries(video, dets, hand_track, r2, g2, cache=cfile2,
+                                                                              key=ckey2, ignore=skip2)  # fmt: skip
+                        if obj_r is not None:
+                            obj, hand2, choice2 = obj_r, hand_r, choice_r
+                            replay_info = {"replays": [{"shot": r.shot, "t_cut": round(r.t_cut, 3), "delay": round(r.delay, 3),
+                                                        "motion": round(r.motion, 3), "note": r.note} for r in reps],
+                                           "replay_groups": [int(g) for g in g2], "replay_skip": sorted(int(x) for x in skip2),
+                                           "shots": [list(map(int, r)) for r in r2]}  # fmt: skip
                 if obj is not None:
                     # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
-                    final = ["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
+                    final = (["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
+                             if len(choice) == len(choice2) else list(choice2))  # fmt: skip
                     obj.meta.update(wanted, hand_choice=final)
+                    if replay_info:
+                        obj.meta.update(replay_info)
                     obj.save(cache)
                     hand2.save(cache.with_name(f"{out.stem}_hands_carries.npz"))  # Hand am Objekt (Retargeting)
                     return obj, hand2
@@ -360,8 +390,10 @@ def process_track(
     cameras=None,
     record_camera: str | None = None,
     groups=None,
+    extra_skip=None,
 ) -> PipelineResult:
-    """Greifphasen → Retargeting → Bewertung in der Simulation (headless)."""
+    """Greifphasen → Retargeting → Bewertung in der Simulation (headless). extra_skip: Einstellungen, die nur eine
+    Wiederholung zeigen (replay.py) – überbrückt, der Roboter wartet."""
     skip = set()
     if cameras is not None and ranges is not None and len(ranges) > 1:
         with_hand = [i for i in range(len(ranges)) if track.valid[ranges[i][0] : ranges[i][1]].sum() >= 3]
@@ -391,8 +423,10 @@ def process_track(
         grip_pause=opts.grip_pause, contact_fix=opts.contact_fix,
     )  # fmt: skip
     steps_info = obj.meta.get("steps") if obj is not None and obj.obj_state is not None else None
+    replay_skips = set(extra_skip or ())
+    skip |= replay_skips
     res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera, shots=ranges, cameras=cameras,
-                   groups=groups, skip=skip, steps_info=steps_info)  # fmt: skip
+                   groups=groups, skip=skip, steps_info=steps_info, replay_skips=replay_skips)  # fmt: skip
     sim, frames = simulate(res.trajectory, cfg.task, record_camera)
     return PipelineResult(track, obj, ranges, cameras, cfg, groups, skip, res, sim, frames)
 
@@ -410,6 +444,7 @@ def simulate(traj, task: str = "pick_place", record_camera: str | None = None):
 PLATFORM_H_DEFAULT = 0.03  # Höhe einer Unterlage, wenn sie sich aus der Handbahn nicht messen lässt [m]
 PLATFORM_H_RANGE = (0.01, 0.08)  # plausible gemessene Höhen [m]
 PLATFORM_MAX_SHIFT = 0.05  # liegt der Ablagepunkt weiter neben der gemessenen Unterlage, gilt "auf" als unplausibel [m]
+ON_MAX_OFFSET = 0.0325  # "neben X" näher als die halbe Sim-Mindestentfernung (tasks.NEAR_MIN) an der Mitte von X → "auf X" [m]
 STATIC_MAX_SHIFT = 0.05  # nie bewegtes Objekt höchstens so weit verschieben, um Platz für die Finger zu lassen [m]
 
 
@@ -427,10 +462,8 @@ def _platform(result: PipelineResult, st, release_xy, name: str, notes: list[str
     box, t_ref = st.goal.get("ref_box"), st.goal.get("ref_t")
     if not frame or box is None or t_ref is None:
         return None
-    h = placed_height(frame, track.t, st.t_grasp, st.t_release)
-    measured = h is not None and PLATFORM_H_RANGE[0] <= h <= PLATFORM_H_RANGE[1]
-    if not measured:
-        h = PLATFORM_H_DEFAULT
+    # (die Ablegehöhe aus der Handbahn ist Rauschen – siehe spec.spec_from_result; Höhe angenommen)
+    h, measured = PLATFORM_H_DEFAULT, False
     i = min(int(np.searchsorted(track.t, t_ref)), len(track) - 1)
     x, y, w, hb = box
     pts = [image_to_robot(frame, i, (x, y + hb), 0.0), image_to_robot(frame, i, (x + w, y + hb), 0.0),
@@ -484,6 +517,15 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
 
     near_steps = [st for st in placed if is_ref(st, "next_to") and st.goal.get("ref_xy") is not None]
     on_steps = [st for st in placed if is_ref(st, "on") and st.goal.get("ref_box") is not None]
+    for st in list(near_steps):
+        # praktisch auf der Mitte von X abgelegt: nicht daneben, sondern darauf – flache Unterlagen (Teller) sehen in
+        # Schrägsicht nicht nach "darauf" aus (TT7: Orange 2 cm neben der Tellermitte). Passt die gemessene Unterlage
+        # nicht (_platform), bleibt es bei "neben".
+        d = float(np.linalg.norm(acts[st.traj_idx[1], :2] - np.asarray(st.goal["ref_xy"], float)))
+        if d < ON_MAX_OFFSET and st.goal.get("ref_box") is not None:
+            st.goal["type"] = "on"
+            near_steps.remove(st)
+            on_steps.append(st)
     if not near_steps and not on_steps:
         return []
     meta, scene = traj.meta, dict(traj.meta.get("scene") or {})
@@ -752,6 +794,14 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
     obj = None
     if opts.object != "none" or opts.object_box:
         obj, track = load_or_track_object(video, track, out, opts, ranges, groups)
+    replay_skip: set[int] = set()
+    if obj is not None and obj.meta.get("replays"):  # Einstellungen nach Wiederholungen geteilt (load_or_track_object)
+        ranges = [tuple(r) for r in obj.meta["shots"]]
+        groups = list(obj.meta["replay_groups"])
+        replay_skip = set(obj.meta["replay_skip"])
+        for r in obj.meta["replays"]:
+            print(f"Wiederholung nach dem Schnitt bei {r['t_cut']:.1f} s erkannt ({r['delay']:.1f} s; {r['note']}) – "
+                  "übersprungen, der Roboter wartet")  # fmt: skip
     if len(set(groups)) < len(groups):
         print("Kameragruppen je Einstellung: " + ", ".join(str(g + 1) for g in groups) + " (gleiche Nummer = gleiche Kamera)")
     cameras = load_or_estimate_cameras(video, track, obj, out, opts, ranges, groups) if opts.pitch is None else None
@@ -759,8 +809,9 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
         cam = next((c for c in cameras if c is not None), None) if cameras else None
         pitch = opts.pitch if opts.pitch is not None else (cam.pitch_deg if cam else 30.0)
         record_camera = "overhead" if pitch >= 60 else "front"
-    result = process_track(track, obj, opts, ranges, cameras, record_camera, groups)
+    result = process_track(track, obj, opts, ranges, cameras, record_camera, groups, extra_skip=replay_skip)
     result.vlm = vlm
+    result.replays = obj.meta.get("replays") if obj is not None else None
     result.spec = make_spec(result, video, out, opts)
     notes = add_reference_objects(result, result.spec)  # Bezugsobjekte ("neben X") an ihrer Lage aus dem Video
     if opts.static_objects:  # nie bewegte Objekte (Option)

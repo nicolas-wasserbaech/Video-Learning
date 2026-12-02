@@ -32,7 +32,11 @@ CONTEXT_PROMPT = (
 )
 REF_MIN_SCORE = 0.25  # schwächere Kontext-Erkennungen ignorieren
 REF_MAX_GAP = 1.5  # Bezugsobjekt: Lücke zwischen den Boxen höchstens so viele Objektgrößen
-REF_MAX_HANDS = 2.5  # größere Boxen (Laptop, Tisch, Person) sind keine Bezugsobjekte – in Handgrößen
+# größere Boxen (Laptop, Tastatur, Tisch, Person) sind keine Bezugsobjekte – in robusten Handgrößen
+# (object_states.hand_extent, ≈ 1,7–1,9 × das alte Maß): Wurzel der Fläche und größte Ausdehnung. Abgestimmt: Buch (TT1)
+# 1,2–1,7 / 1,5–2,4 bleibt, Tastaturen 2,2–2,3 / 3,5–4,1 und Kopfhörer 2,5 / 3,9 (T3–T7) fallen heraus
+REF_MAX_HANDS = 2.0
+REF_MAX_DIM = 3.0
 RAISED_MIN, LEVEL_MAX = 0.015, 0.008  # Ablegehöhe über der Greifhöhe [m]: ab RAISED_MIN "erhöht", |h| bis LEVEL_MAX "Tisch"
 SUPPORT_MIN_SIZE = 1.3  # Unterlage: Box mindestens so viel größer als das Objekt (sonst: das Objekt selbst)
 SUPPORT_MIN_SCORE = 0.15  # Mindest-Score einer Unterlage, wenn die Ablegehöhe "erhöht" sagt
@@ -158,7 +162,7 @@ def _supports(box, obj_box) -> bool:
 
 
 def choose_reference(obj_box, detections: list[list], max_size: float, raised: bool | None = None,
-                     exclude_labels=()) -> dict | None:  # fmt: skip
+                     exclude_labels=(), max_dim: float | None = None) -> dict | None:  # fmt: skip
     """Bezugsobjekt aus Kontext-Erkennungen mehrerer Frames wählen.
 
     detections: pro Frame eine Liste von (label, box, score). Ignoriert werden schwache, zu große (Laptop, Person)
@@ -183,7 +187,7 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
             # Unterlage mit passender Ablegehöhe: Geometrie und Höhe sprechen dafür – dann genügt eine schwächere
             # Erkennung (T20: Verpackung als "mobile phone" mit Score 0,16–0,22)
             min_score = SUPPORT_MIN_SCORE if (raised and support) else REF_MIN_SCORE
-            if score < min_score or size > max_size:
+            if score < min_score or size > max_size or (max_dim is not None and max(box[2], box[3]) > max_dim):
                 continue
             if not support and (_iou(box, obj_box) > 0.2 or np.linalg.norm(c - oc) < 0.6 * o_size):
                 continue  # das Objekt selbst (unter anderem Namen erkannt)
@@ -322,14 +326,14 @@ def _static_objects(res, video, detector, tracks, objects: list) -> list:
     """Nie bewegte Objekte im Anfangszustand der Szene: Kontext-Erkennung auf bis zu 3 Bildern der ersten Einstellung
     ohne Hand; ohne die bewegten Objekte (Begriffe, Boxen), zu große (Tastatur, Person) und zu kleine Boxen, Boxen um
     ein bewegtes Objekt (flache Unterlagen lassen sich nicht als Würfel darstellen) und schon bekannte Bezugsobjekte."""
-    from vidlearn.video.object_states import hand_size
+    from vidlearn.video.object_states import hand_extent, hand_size
     from vidlearn.video.objects import _read_frame
 
     tr = res.track
     a, b = (getattr(res, "ranges", None) or [(0, len(tr))])[0]
     free = [i for i in range(a, b) if not tr.valid[i]]
     idx = [free[int(round(k))] for k in np.linspace(0, len(free) - 1, min(3, len(free)))] if free else [a]
-    hs = hand_size(tr)
+    hs = hand_extent(tr)  # Größenschranken: robust gegen Verkürzung
     cands = []
     for i in idx:
         t0 = float(tr.t[i])
@@ -341,7 +345,7 @@ def _static_objects(res, video, detector, tracks, objects: list) -> list:
             box = [float(v) for v in d.box]
             sz = float(np.sqrt(box[2] * box[3]))
             # (gleicher Begriff wie ein bewegtes Objekt ist erlaubt – TT1: zweite Tasse; ausgeschlossen wird über die Lage)
-            if d.score < REF_MIN_SCORE or not (0.3 * hs <= sz <= REF_MAX_HANDS * hs):
+            if d.score < REF_MIN_SCORE or not (0.3 * hs <= sz <= REF_MAX_HANDS * hs) or max(box[2], box[3]) > REF_MAX_DIM * hs:
                 continue
             if any(_iou(box, mb) > 0.2 or _supports(box, mb) for mb in moved):
                 continue
@@ -456,7 +460,7 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
             box = _rest_box_after(tracks[oi], tr)
             times = _hand_away_times(res.track, box, tr, t_end, ok_time=same_camera(tr))
             if times:
-                from vidlearn.video.object_states import hand_size
+                from vidlearn.video.object_states import hand_extent, hand_size
                 from vidlearn.video.objects import _read_frame
 
                 frames = []
@@ -467,10 +471,11 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                 from vidlearn.video.retarget import placed_height
 
                 h_up = placed_height(getattr(res.retarget, "frame", None), res.track.t, tg, tr) if tg is not None else None
-                raised = None  # Höhe nur in plausiblen Grenzen verwerten (Tiefendrift der Hand bis über 10 cm)
-                if h_up is not None and -0.01 <= h_up <= 0.10:
-                    raised = True if h_up >= RAISED_MIN else False if abs(h_up) <= LEVEL_MAX else None
-                ref = choose_reference(box, frames, REF_MAX_HANDS * hand_size(res.track), raised, own_terms(oi))
+                # Die Ablegehöhe aus der Handbahn ist Rauschen (30 annotierte Ablagen: "auf" −9,5…+1,9 cm, "neben"
+                # −7,7…+8,5 cm, "frei" −7,8…+8,6 cm, bei jeder Kameraneigung) – sie zählt nicht mehr, nur das Bild
+                raised = None
+                he = hand_extent(res.track)
+                ref = choose_reference(box, frames, REF_MAX_HANDS * he, raised, own_terms(oi), max_dim=REF_MAX_DIM * he)
                 if ref is not None:
                     # ein anderes verfolgtes Objekt? (dann darauf verweisen statt ein neues Bezugsobjekt anzulegen)
                     same = [j for j, trj in enumerate(tracks) if j != oi and trj is not None

@@ -325,13 +325,15 @@ def retarget(
     groups: list[int] | None = None,
     skip: set[int] | None = None,
     steps_info: list[dict] | None = None,
+    replay_skips: set[int] | None = None,
 ) -> RetargetResult:
     """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
     ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt.
     camera: geschätzte Kamera (eine Einstellung). shots + cameras: Indexbereiche der Einstellungen auf dem Track
     und je eine Kamera (oder None = pitch/fov aus cfg) – für Videos mit Schnitten. groups: Kameragruppe je
     Einstellung (gleiche Kamera = gleiches Koordinatensystem, keine Verbindung über den Schnitt nötig). skip:
-    Einstellungen ohne brauchbare Kamera – werden ausgelassen und überbrückt.
+    Einstellungen ohne brauchbare Kamera – werden ausgelassen und überbrückt. replay_skips: davon diejenigen, die nur
+    eine Wiederholung zeigen (replay.py) – die Einstellung danach setzt zur selben Weltzeit fort wie die davor.
     steps_info: Mehrschritt-Videos (object_states.object_steps) – je Tragephase {obj, t_grasp, on, grasp_level,
     release_level}: Höhen beim Greifen/Ablegen je Stapelebene, Sicherheitstrichter um alle ruhenden Objekte, Szene
     mit einem Würfel je Objekt und Schrittfolge (meta["task_desc"], tasks.SpecTask)."""
@@ -424,11 +426,17 @@ def retarget(
             # zwischen zwei Einstellungen der Hauptkamera): Auch hier ändert der Schnitt die Handposition nicht. Der
             # Versatz am Schnitt (Maßstabsfehler der eingeschobenen Einstellung) wird linear über sie verteilt – sonst
             # springt die Bahn am Schnitt (Video_8_Keys/Video_10: 30–45 cm, mit dem Würfel in der Hand)
-            if prev_join is not None and prev_si == si - 1:
+            across_replay = prev_si is not None and si - prev_si > 1 and all(
+                x in (replay_skips or ()) for x in range(prev_si + 1, si))  # fmt: skip
+            if prev_join is not None and (prev_si == si - 1 or across_replay):
                 loc_p, ts_p, k_p = prev_join
-                tc = 0.5 * (prev_tail[0][-1] + ts[0])
                 head = ts <= ts[0] + CUT_FIT
-                gap = _line_at(ts[head], raw[head] + offset, tc) - _line_at(prev_tail[0], prev_tail[1], tc)
+                if across_replay:  # dazwischen nur eine Wiederholung: Ende davor = Anfang danach (gleiche Weltzeit)
+                    gap = _line_at(ts[head], raw[head] + offset, ts[0]) - _line_at(prev_tail[0], prev_tail[1],
+                                                                                   prev_tail[0][-1])  # fmt: skip
+                else:
+                    tc = 0.5 * (prev_tail[0][-1] + ts[0])
+                    gap = _line_at(ts[head], raw[head] + offset, tc) - _line_at(prev_tail[0], prev_tail[1], tc)
                 w = (ts_p - ts_p[0]) / max(ts_p[-1] - ts_p[0], 1e-6)
                 p[loc_p] += w[:, None] * gap
                 shot_frames[k_p]["ramp"] = np.asarray(gap, float).copy()

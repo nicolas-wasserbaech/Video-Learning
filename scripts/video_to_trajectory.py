@@ -85,6 +85,9 @@ def main() -> int:
                    help="Objektverfolgung: greifen = greifzentriert (Standard) – Tragephasen aus der Hand, Objekt per "
                         "SAM 2 an der Greifstelle (ohne SAM 2 automatisch zustaende); zustaende = genannte Objekte + "
                         "Zustandsfolge (bisheriger Tracker)")
+    g.add_argument("--no-replays", action="store_true",
+                   help="zeitverzögerte Schnitte nicht erkennen (sonst: wiederholt die neue Einstellung ein Stück der "
+                        "Handlung, wird die Wiederholung übersprungen und der Roboter wartet)")
     g.add_argument("--static-objects", action="store_true",
                    help="nie bewegte Objekte (zweite Tasse, Maus …) am Clipanfang erkennen und als ruhende Würfel in die "
                         "Szene stellen (wo gegriffen oder abgelegt wird, nur mit Platz für die Finger)")
@@ -121,6 +124,7 @@ def main() -> int:
         object=args.object, object_prompt=args.object_prompt, max_objects=args.objects, detector_model=args.detector_model,
         tracker=args.tracker,
         static_objects=args.static_objects,
+        replays=not args.no_replays,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),
