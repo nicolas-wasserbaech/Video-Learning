@@ -28,7 +28,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vidlearn.video.hands import INDEX_TIP, MIDDLE_MCP, THUMB_TIP, WRIST, HandTrack, iter_frames
+from vidlearn.video.hands import INDEX_TIP, MIDDLE_MCP, THUMB_TIP, WRIST, HandTrack, hand_sizes_px, iter_frames
 from vidlearn.video.objects import Candidate, ObjectTrack, select_candidate
 
 # Farbton × Sättigung × grobe Helligkeit. Ohne Helligkeit wären Schwarz, Weiß und Grau ununterscheidbar
@@ -253,10 +253,23 @@ def _box_distance(pts: np.ndarray, box) -> float:
 
 
 def hand_size(hand: HandTrack) -> float:
+    """Typische Handgröße [px] (Handgelenk–Mittelfinger-Grundgelenk, Median) – Maß für Bewegungs- und Abstandsschwellen
+    (darauf abgestimmt)."""
     pts = hand.image_lm[hand.valid][:, :, :2] * [hand.width, hand.height]
     if len(pts) == 0:
         return 100.0
     return float(np.median(np.linalg.norm(pts[:, MIDDLE_MCP] - pts[:, WRIST], axis=1)))
+
+
+def hand_extent(hand: HandTrack) -> float:
+    """Handgröße [px] robust gegen perspektivische Verkürzung (hands.hand_sizes_px) – nur für Größenschranken von
+    Objekten ("größer als n Hände"): bei zur Kamera zeigender Hand galt sonst ein Buch als zu groß für einen Bezug (TT1)
+    und ein Würfel als zu groß für einen Ort (TT8). Bewegungsschwellen bleiben beim Maß hand_size – dort verschob die
+    größere Hand Greifzeitpunkte um Sekunden (T14, Video_16)."""
+    v = hand.valid
+    if not v.any():
+        return 100.0
+    return float(np.median(hand_sizes_px(hand.image_lm[v], hand.world_lm[v], hand.width, hand.height)))
 
 
 # ---------------------------------------------------------------------------------------------- Zustände

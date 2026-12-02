@@ -114,6 +114,9 @@ def main() -> int:
                 if result.skip:
                     cut += f", {len(result.skip)} Einstellung(en) übersprungen"
                 note = "; ".join(x for x in (note, cut) if x)
+            if result.replays:  # zeitverzögerte Schnitte (Wiederholung übersprungen)
+                rep = ", ".join(f"Wiederholung nach Schnitt {r['t_cut']:.1f} s ({r['delay']:.1f} s)" for r in result.replays)
+                note = "; ".join(x for x in (note, rep) if x)
             if ann.remark:
                 note = "; ".join(x for x in (note, ann.remark) if x)
             det = result.spec.steps if result.spec is not None else []

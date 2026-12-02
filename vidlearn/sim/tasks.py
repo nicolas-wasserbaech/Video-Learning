@@ -240,25 +240,34 @@ class SpecTask(Task):
         options = options or {}
         cubes, zones = options.get("cubes", {}), options.get("zones") or []
         n_zone = self.scene.zones - len(self.near)
+        pose = None
         for _ in range(200):
             taken: list[np.ndarray] = [np.asarray(c[:2], float) for c in cubes.values()]
             zxy = []
-            for i in range(n_zone):
-                xy = np.asarray(zones[i][:2], float) if i < len(zones) else self._sample_xy(rng, taken, 0.12)
-                taken.append(xy)
-                zxy.append(xy)
-            pose = {}
-            for i, color in enumerate(self.scene.cubes):
-                hz = self.half(i)[2]
-                if color in cubes:
-                    x, y, yaw, *rest = cubes[color]
-                    pose[color] = (x, y, yaw, float(rest[0]) if rest else hz)
-                else:  # größere Objekte (Unterlagen) brauchen mehr Abstand
-                    x, y = self._sample_xy(rng, taken, max(0.12, 0.07 + float(np.hypot(*self.half(i)[:2]))))
-                    taken.append(np.array([x, y]))
-                    pose[color] = (x, y, rng.uniform(-np.pi / 4, np.pi / 4), hz)
+            try:
+                for i in range(n_zone):
+                    xy = np.asarray(zones[i][:2], float) if i < len(zones) else self._sample_xy(rng, taken, 0.12)
+                    taken.append(xy)
+                    zxy.append(xy)
+                pose = {}
+                for i, color in enumerate(self.scene.cubes):
+                    hz = self.half(i)[2]
+                    if color in cubes:
+                        x, y, yaw, *rest = cubes[color]
+                        pose[color] = (x, y, yaw, float(rest[0]) if rest else hz)
+                    else:  # größere Objekte (Unterlagen) brauchen mehr Abstand
+                        x, y = self._sample_xy(rng, taken, max(0.12, 0.07 + float(np.hypot(*self.half(i)[:2]))))
+                        taken.append(np.array([x, y]))
+                        pose[color] = (x, y, rng.uniform(-np.pi / 4, np.pi / 4), hz)
+            except RuntimeError:
+                # festgelaufen (viele Objekte – die ersten liegen ungünstig): ganze Szene neu ziehen; Szenen, die beim
+                # ersten Mal passen, bleiben unverändert
+                pose = None
+                continue
             if self._near_ok(pose, zxy) or not self.near or len(cubes) == len(self.scene.cubes):
                 break
+        if pose is None:
+            raise RuntimeError("Konnte keine freie Position finden")
         for i, xy in enumerate(zxy):
             self.zones[i] = [*xy, 0.0]
             data.mocap_pos[self.zone_ids[i]] = self.zones[i]

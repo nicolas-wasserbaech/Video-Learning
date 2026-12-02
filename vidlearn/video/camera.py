@@ -83,12 +83,12 @@ class GeometryEstimator:
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
-        self.model = (
-            import_model_class_by_version("v2")
-            .from_pretrained(model, cache_dir=str(MODEL_DIR / "moge"))
-            .to(device)
-            .eval()
-        )
+        cls = import_model_class_by_version("v2")
+        try:  # zuerst nur lokal – sonst fragt hf_hub_download bei jedem Laden am Hub nach einer neueren Version
+            net = cls.from_pretrained(model, cache_dir=str(MODEL_DIR / "moge"), local_files_only=True)
+        except Exception:  # noch nicht geladen (setup_assets.py): einmal herunterladen
+            net = cls.from_pretrained(model, cache_dir=str(MODEL_DIR / "moge"))
+        self.model = net.to(device).eval()
 
     def infer(self, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Punktwolke (H', W', 3) [m], Gültigkeitsmaske (H', W') und Intrinsik in Pixeln des *Eingabebilds*."""

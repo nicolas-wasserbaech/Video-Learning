@@ -32,6 +32,7 @@ STRIDE = 2  # jedes wievielte Bild der Handspur SAM sieht
 DWELL_HANDS = 1.0  # Handteller ruht: langsamer als so viele Handgrößen/s (geglättet; Erkennungszittern ≈ 0,6–0,9)
 DWELL_SMOOTH = 0.1  # Glättung der Handteller-Geschwindigkeit für die Kandidatensuche [s]
 MIN_DWELL = 0.1  # [s]
+FORESHORTEN_MAX = 2.0  # Handgröße für Bewegungsschwellen mindestens robuste Größe / so viel (_shot_hand_scale)
 DEPART_HANDS = 1.0  # nach dem Verweilen entfernt sich der Handteller um mindestens so viele Handgrößen …
 DEPART_WINDOW = 2.5  # … innerhalb dieser Zeit [s]
 FREE_HANDS = 0.6  # freier Blick: Hand (konvexe Hülle der Landmarks) nicht näher an der Greifstelle [Handgrößen]
@@ -93,9 +94,33 @@ def hand_points(hand: HandTrack, max_gap: float = 0.5) -> tuple[np.ndarray, np.n
     return _filled_hand(hand, max_gap)
 
 
-def _shot_hand_size(pts: np.ndarray, valid: np.ndarray) -> float:
+def _shot_hand_size(pts: np.ndarray, valid: np.ndarray, world: np.ndarray | None = None) -> float:
+    """Handgröße [px] einer Einstellung (pts: Landmarks in Pixeln; world: metrische Landmarks derselben Bilder –
+    dann robust gegen perspektivische Verkürzung, hands.hand_sizes_px)."""
+    from vidlearn.video.hands import hand_sizes_px
+
     p = pts[valid]
-    return float(np.median(np.linalg.norm(p[:, MIDDLE_MCP] - p[:, WRIST], axis=1))) if len(p) else 100.0
+    if not len(p):
+        return 100.0
+    return float(np.median(hand_sizes_px(p / 1.0, None if world is None else world[valid], 1, 1)))
+
+
+def _shot_hand_scale(pts: np.ndarray, valid: np.ndarray, world: np.ndarray | None) -> float:
+    """Handgröße für die Bewegungsschwellen einer Einstellung [px]: das alte Maß (Handgelenk–Mittelfinger-Grundgelenk),
+    auf das die Schwellen abgestimmt sind (in der üblichen Schrägsicht ist es gegenüber der robusten Größe ≈ 1,6–1,9×
+    verkürzt), aber nie kleiner als die robuste Größe / FORESHORTEN_MAX. Eine Hand, die zur Kamera zeigt (TT8: 3,8×),
+    wirkte sonst in jeder Bewegung zu schnell und verweilte beim Greifen nie."""
+    old = _shot_hand_size(pts, valid)
+    if world is None:
+        return old
+    return max(old, _shot_hand_size(pts, valid, world) / FORESHORTEN_MAX)
+
+
+def _shot_hand_extent(hands, views, a: int, b: int) -> float | None:
+    """Größte robuste Handgröße der Einstellung (für Größenschranken, siehe object_states.hand_extent)."""
+    vals = [_shot_hand_size(p[a:b], h.valid[a:b], h.world_lm[a:b]) for h, (p, _) in zip(hands, views)
+            if h.valid[a:b].sum() >= 3]  # fmt: skip
+    return max(vals) if vals else None
 
 
 def _box_dist(pts: np.ndarray, box) -> float:
@@ -198,7 +223,7 @@ def grasp_candidates(hand: HandTrack, pts: np.ndarray, have: np.ndarray, a: int,
     return out
 
 
-def place_candidates(dets, views, a: int, b: int, hs: float, t) -> list[Candidate]:
+def place_candidates(dets, views, a: int, b: int, hs: float, t, size_hs: float | None = None) -> list[Candidate]:
     """Kandidaten aus der Objekterkennung: Orte (gleiche Stelle über die Zeit), die nach Handnähe verschwinden – für
     schnelle Griffe ohne messbares Verweilen und Hände, die genau beim Greifen verloren gehen (TT1: Taschenlampe vom
     Bildrand). Markierung = Ortsbox im letzten freien Blick."""
@@ -209,7 +234,7 @@ def place_candidates(dets, views, a: int, b: int, hs: float, t) -> list[Candidat
     sd = _slice_dets(dets, a, b)
     dt = float(np.median(np.diff(t[a:b])))
     out = []
-    for p in build_places(sd, b - a, max_size=MAX_SIZE_HANDS * hs):
+    for p in build_places(sd, b - a, max_size=MAX_SIZE_HANDS * max(hs, size_hs or 0.0)):  # Größenschranke: robuste Hand
         seen = p.frames
         if seen.sum() * dt < 0.3:
             continue
@@ -283,6 +308,12 @@ PALM = [WRIST, 5, MIDDLE_MCP, 13, 17]
 ONSET_NEAR_START = 0.15  # Bewegungsbeginn: zuletzt so nah am Ausgangsort [Objektgrößen] (robust gegen Maskenzittern)
 MOVING_START = 1.0  # schon zu Beginn schneller als so viele Objektgrößen/s → mitten im Tragen erfasst
 HAND_MASK_MAX = 0.5  # mehr als dieser Anteil der Hand-Landmarks in der Maske: die Maske ist die Hand
+# Maske schrumpft während der Verfolgung und liegt dann (fast) ganz in der Handfläche (Hülle der Landmarks): auf die
+# Hand gewandert (T20: lief nach dem Ablegen mit dem Finger weg) – die Landmark-Zählung oben merkt das nicht (ein Finger
+# enthält nur 3–4 der 21 Punkte). Im Markierungsbild taugt der Test nicht: ein gehaltenes Objekt liegt in Nahaufnahmen
+# ebenfalls fast ganz in der Handfläche und ist dort oft klein (Video_9: Controller 96 %, 0,26 Handgrößen).
+MASK_IN_HAND_DRIFT = 0.9
+HAND_HULL_GROW = 0.1  # Hülle der Hand um so viele Handgrößen erweitert
 ARM_MAX = 0.4  # mehr als dieser Anteil der Maske im Unterarm-Streifen (vom Handgelenk weg): Ärmel/Arm (Video_1_Figure)
 SHRINK_MIN = 0.15  # Maske kleiner als dieser Anteil der Ausgangsfläche: verdeckt, keine Position (Reste beim Nesteln)
 LEAVE_REST = 0.4  # losgelassen: Objekt ruht so lange, während sich die Hand um … [s]
@@ -291,6 +322,12 @@ LONG_REST = 2.0  # oder das Objekt ruht so lange (egal, wo die Hand ist) [s]
 PUT_WINDOW = 0.5  # beim Zur-Ruhe-Kommen (±) ist eine Hand am Objekt [s]
 STILL_NET = 0.3  # "ruht": Maske verschiebt sich im Zeitfenster netto weniger als so viele Objektgrößen
 STILL_NET_LEAVE = 0.2  # … bei Regel (b) strenger (kurzes Fenster)
+# Objekt schon in der Hand (Einstellungsbeginn): Es bewegt sich mit dem Handteller – der Versatz Maske–Handteller ändert
+# sich bis zum Abstellen höchstens um HELD_DRIFT Handgrößen (echte: ≤ 1,6; ein Hintergrundobjekt, das der Arm freigibt,
+# T21/TT11: 3–7; der Schatten der Hand, T21: 2,4–2,9), und die Maske wandert nicht ohne die Hand (höchstens
+# HELD_LAG × Netto-Weg des Handtellers + HELD_SLACK Handgrößen; TT4: Maske 1,6, Hand 0,04)
+HELD_DRIFT = 2.0
+HELD_LAG, HELD_SLACK = 3.0, 0.5
 
 
 def _arm_strip(image_lm: np.ndarray, width: int, height: int, length: float = 3.0) -> np.ndarray:
@@ -357,6 +394,21 @@ def _first_mask_problem(mask, logit, s, hs_obj, views, hands, j, held) -> str | 
         if arm > ARM_MAX:
             return f"Maske ist Arm/Ärmel ({100 * arm:.0f} % im Unterarm-Streifen)"
     return None
+
+
+def _mask_in_hand(mask: np.ndarray, pts: np.ndarray, s: float, grow: float) -> float:
+    """Anteil der Maskenpixel innerhalb der (um `grow` px erweiterten) konvexen Hülle der Hand-Landmarks (Pixel,
+    Vollbild; Maske in Arbeitsauflösung, Faktor s)."""
+    n = int(mask.sum())
+    if n == 0:
+        return 0.0
+    hull = cv2.convexHull(np.round(pts[:, :2] * s).astype(np.int32))
+    region = np.zeros(mask.shape, np.uint8)
+    cv2.fillConvexPoly(region, hull, 1)
+    if grow >= 1:
+        k = int(round(grow))
+        region = cv2.dilate(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)))
+    return float((mask & region.astype(bool)).sum()) / n
 
 
 def _hand_in_mask(mask: np.ndarray, pts: np.ndarray, s: float) -> float:
@@ -482,6 +534,10 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
                 crop_before = masked_crop(small[0], mask)
         # Bild zählt nur mit Objekt (Logit), ohne Überlaufen auf Hand/Arm
         valid = len(xs) > 0 and logit > 0 and SHRINK_MIN * A0 <= area <= GROW_MAX * A0 and on_hand <= HAND_MASK_MAX
+        if valid and area < 0.6 * A0:  # geschrumpft: auf die Hand gewandert? (T20: Maske lief mit dem Finger weg)
+            in_hand = max((_mask_in_hand(mask, p[j], s, HAND_HULL_GROW * hs_obj * s) for p, hv in views if hv[j]),
+                          default=0.0)  # fmt: skip
+            valid = in_hand <= MASK_IN_HAND_DRIFT
         box = np.array([xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1]) / s if valid else np.full(4, np.nan)
         ts.append(t[j])
         boxes.append(box)
@@ -590,6 +646,23 @@ def _find_release(ts, boxes, near, seen, near_hand, palms, o, hs, k_from: int, s
     return None
 
 
+def _held_problem(ci: np.ndarray, valid: np.ndarray, palm: np.ndarray, k_end: int, hs: float) -> str | None:
+    """Bewegt sich ein (angeblich) schon gehaltenes Objekt mit der Hand? ci: Maskenmitte je Verfolgungsbild, palm:
+    Handteller der greifenden Hand (NaN = nicht erkannt), bis k_end (Abstellen). Gibt den Grund zurück, wenn nicht."""
+    k = np.flatnonzero(valid[:k_end] & np.isfinite(palm[:k_end]).all(1))
+    if len(k) < 3:
+        return None  # Hand kaum zu sehen – nicht prüfbar (über den Bildrand getragen)
+    off = ci[k] - palm[k]
+    drift = float(np.max(np.linalg.norm(off - off[0], axis=1))) / hs
+    if drift > HELD_DRIFT:
+        return f"nicht mit der Hand bewegt (Versatz zur Hand ändert sich um {drift:.1f} Handgrößen)"
+    net = float(np.max(np.linalg.norm(palm[k] - palm[k[0]], axis=1))) / hs
+    moved = float(np.max(np.linalg.norm(ci[k] - ci[k[0]], axis=1))) / hs
+    if moved > HELD_LAG * net + HELD_SLACK:
+        return f"bewegt sich ohne die Hand (Maske {moved:.1f}, Handteller {net:.1f} Handgrößen)"
+    return None
+
+
 def _analyse(video, hands, cand, shot, a, b, hs, o, ts, boxes, near, seen, near_hand, palms, crop_before, last_mask,
              idx, s) -> Carry | None:  # fmt: skip
     t = hands[0].t
@@ -660,6 +733,11 @@ def _analyse(video, hands, cand, shot, a, b, hs, o, ts, boxes, near, seen, near_
     w_h = win & (near_hand >= 0)
     gh = int(np.bincount(near_hand[w_h]).argmax()) if w_h.any() else cand.hand
     hand = hands[gh]
+    if cand.held:
+        why = _held_problem(ci, valid, palms[:, gh], k_end, hs)
+        if why is not None:
+            cand.why = why
+            return None
     # Zeitpunkte auf den Kontakt beziehen (wie annotiert)
     sub = _slice(hand, a, b)
     th = sub.t
@@ -709,9 +787,11 @@ def _analyse(video, hands, cand, shot, a, b, hs, o, ts, boxes, near, seen, near_
 
 # ---------------------------------------------------------------------------------------------- alle Einstellungen
 def find_carries(video, hand: HandTrack, ranges: list[tuple[int, int]], seg=None, stride: int = STRIDE,
-                 verbose: bool = True, dets=None) -> list[Carry]:  # fmt: skip
+                 verbose: bool = True, dets=None, ignore=None) -> list[Carry]:  # fmt: skip
     """Alle Tragephasen des Clips (je Einstellung), zeitlich sortiert. seg = VideoSegmenter (sonst wird einer
-    geladen und danach wieder freigegeben)."""
+    geladen und danach wieder freigegeben). ignore: Einstellungen, die nur Wiederholungen zeigen (replay.py) – dort
+    keine Tragephasen; eine offene Tragephase davor wird in der Einstellung danach fortgesetzt."""
+    ignore = set(ignore or ())
     own = seg is None
     if own:
         from vidlearn.video.segment import VideoSegmenter
@@ -723,18 +803,24 @@ def find_carries(video, hand: HandTrack, ranges: list[tuple[int, int]], seg=None
         out: list[Carry] = []
         open_carry = False
         for si, (a, b) in enumerate(ranges):
-            if not any(h.valid[a:b].sum() >= 3 for h in hands):
+            if si in ignore or not any(h.valid[a:b].sum() >= 3 for h in hands):
                 continue
             # Handgröße je Hand (eine halb verdeckte, ruhende Hand wirkt kleiner)
-            hsz = [_shot_hand_size(p[a:b], h.valid[a:b]) if h.valid[a:b].sum() >= 3 else None for h, (p, _) in zip(hands, views)]
+            hsz = [_shot_hand_scale(p[a:b], h.valid[a:b], h.world_lm[a:b]) if h.valid[a:b].sum() >= 3 else None
+                   for h, (p, _) in zip(hands, views)]  # fmt: skip
             cands = []
             for k, (h, (p, hv)) in enumerate(zip(hands, views)):
                 if hsz[k] is not None:
                     cands += grasp_candidates(h, p, hv, a, b, hsz[k], views, k)
             hs_max = max(x for x in hsz if x)
-            cands += place_candidates(dets, views, a, b, hs_max, hand.t)
+            cands += place_candidates(dets, views, a, b, hs_max, hand.t, size_hs=_shot_hand_extent(hands, views, a, b))
             cands.sort(key=lambda c: c.i_start)
-            if si > 0:  # Einstellung beginnt evtl. mit dem Objekt in der Hand (über den Schnitt getragen oder genau
+            # nach einer übersprungenen Wiederholung ist der Beginn kein Kamerawechsel: Die Hand hält dort, was sie am
+            # Schnitt hielt (Ende der Wiederholung = Zustand am Schnitt) – gehalten nur, wenn dort etwas offen war
+            # (TT2: sonst kleine Fingermaske ohne Ablegen bis Videoende)
+            after_replay = si - 1 in ignore
+            if si > 0 and (open_carry or not after_replay):
+                # Einstellung beginnt evtl. mit dem Objekt in der Hand (über den Schnitt getragen oder genau
                 # am Schnitt gegriffen – Video_8/10): an den Händen nachsehen, ob sie etwas mitbewegen
                 for k, (h, (p, _)) in enumerate(zip(hands, views)):
                     j = next((j for j in range(a, b) if h.valid[j]), None)
@@ -1152,7 +1238,8 @@ def load_carries(path: Path, key: dict):
 
 
 def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[int, int]], groups: list[int] | None = None,
-                             verbose: bool = True, cache: Path | None = None, key: dict | None = None):  # fmt: skip
+                             verbose: bool = True, cache: Path | None = None, key: dict | None = None,
+                             ignore=None):  # fmt: skip
     """Greifzentrierte Objektverfolgung: Tragephasen finden (SAM 2), Aussehen vergleichen (DINOv2, falls vorhanden),
     gemeinsam Objekten zuordnen, benennen (Begriffsgruppen der Objekterkennung) und im Format des bisherigen Trackers
     ausgeben. Gibt (ObjectTrack | None, Handspur fürs Retargeting, Handwahl je Einstellung, Tragephasen) zurück.
@@ -1165,7 +1252,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
         if verbose:
             print(f"Tragephasen aus Cache: {cache}")
     else:
-        carries = find_carries(video, hand, ranges, dets=dets, verbose=verbose)
+        carries = find_carries(video, hand, ranges, dets=dets, verbose=verbose, ignore=ignore)
         eb, ea = embed_carries(carries)
         if cache is not None:
             save_carries(cache, key or {}, carries, eb, ea)

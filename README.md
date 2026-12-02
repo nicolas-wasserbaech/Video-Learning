@@ -75,6 +75,7 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/play_trajectory.py <datei> --headless --episodes 20` | Erfolgsquote über viele Szenen |
 | `python scripts/play_trajectory.py <datei> --headless --record out.mp4 --camera side` | Video aufnehmen |
 | `python scripts/demo_scripted.py --task stack --episodes 50 --headless --save --with-images` | Datensatz mit Kamerabildern (front + wrist) erzeugen |
+| `python scripts/inspect_cuts.py --dir data/from_video_setb --videos Test_Videos_2` | Kontrollbilder je Schnitt (Bilder davor/danach, Tragephasen) – zeitverzögerte Schnitte erkennen |
 | `python scripts/inspect_objects.py --png` | Schritte der letzten Auswertung gegen die Annotation: Greif-/Trage-Recall, Präzision, Zeitleiste (`data/eval/carries_*`; `--annotations … --dir …` für andere Sets) |
 
 **Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
@@ -106,6 +107,16 @@ Ablauf:
    erkannt und teilen sich Kamera und Koordinatensystem. **Eingeblendete Hochkant-Aufnahmen** (schwarze Seitenbalken,
    auf YouTube häufig) werden erkannt; die Kamerageometrie sieht nur den Bildinhalt. Überbrückt werden nur
    Einstellungen ohne Hand (z. B. schwarzer Vorspann) oder ganz ohne erkennbare Tischebene – nie alle.
+   **Zeitverzögerte Schnitte** (die neue Einstellung wiederholt ein Stück der Handlung aus einer anderen Perspektive,
+   `vidlearn/video/replay.py`): Erkannt wird eine Wiederholung nur mit zwei Belegen – dasselbe Objekt wird vor dem
+   Schnitt abgelegt und kommt zur Ruhe, ist gleich danach wieder in der Hand und kommt erneut zur Ruhe (in einer
+   durchgehenden Szene kaum möglich; der Abstand der Ruhezeitpunkte ist der Startwert für die Länge), *und* das Tempo
+   der Hand in 3D (unabhängig von der Kamerarichtung) und ihre Öffnung stimmen über [Schnitt − d, Schnitt] und
+   [Schnitt, Schnitt + d] überein. Bewegung allein trennt nicht (kurze Fenster passen auch bei durchgehenden
+   Schnitten). Die Einstellung wird dann geteilt: Die Wiederholung wird übersprungen (keine Tragephasen, **der
+   Roboter wartet**), die Fortsetzung schließt zur selben Weltzeit an. TT2: Der Schnitt bei 12,7 s wiederholt 5,6 s;
+   vorher legte der Roboter das Messer ein zweites Mal ab (75 cm Weg mit geschlossenem Greifer), jetzt steht er still.
+   Prüfwerkzeug: `scripts\inspect_cuts.py` (Kontrollbilder vor/nach jedem Schnitt). `--no-replays` schaltet ab.
 2. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D. Beide Hände
    werden verfolgt; pro Einstellung wird die Hand genommen, **die mit dem Objekt hantiert** (an einer Objekterkennung
    *und* in Bewegung – eine ruhende Hand neben den Objekten zählt nicht); bei Gleichstand bleibt es über den Schnitt
@@ -512,7 +523,40 @@ Standard: Darunter sind Doppelte (zweimal „computer mouse“ in T6), sehr gro�
 bewegte Objekte, deren Startlage anders projiziert wurde (T23 „rubik“, Video_20 „cube“); die Wirkung auf die
 Datenmaschine und die Ausbeute (die Policy kennt Szenen mit bis zu 3 Würfeln) ist ungemessen. Offen: In TT1 erkennt
 die Kontext-Erkennung das Buch in der Hauptkamera, „neben Buch“ wird aber abgelehnt – die Handbahn hält die Tasse für
-9 cm höher abgelegt (flache Kamera: weiter hinten abgelegt wirkt höher) und verlangt dann eine Unterlage.
+9 cm höher abgelegt (flache Kamera: weiter hinten abgelegt wirkt höher) und verlangt dann eine Unterlage. *(Diese
+Diagnose war falsch – siehe unten: das Buch fiel als „zu groß“ heraus.)*
+
+**Wiederholungen nach Schnitten und Relationen (Teil C/E, 01.12. abends):**
+- **Zeitverzögerte Schnitte** (Phase 2, Schritt 1): Über 24 Clips mit Schnitten schlägt die Erkennung nur bei TT2 an (Kontrollbilder bestätigen
+  dort 5,6 s Wiederholung; weitere Wiederholungen ohne doppeltes Ablegen: TT2 am ersten Schnitt, TT6, T22). TT2: ein
+  Schritt, Videobahn Erfolg, der Roboter wartet. Daneben: „gehaltene“ Masken nach Schnitten liefen oft auf einen Finger
+  (TT6, T20) – ein Schutz verwirft Bilder, in denen die Maske geschrumpft ganz in der Handfläche liegt. (Ein Test schon
+  im Markierungsbild schadete: gehaltene Objekte liegen in Nahaufnahmen ebenfalls fast ganz in der Handfläche und sind
+  dort klein – Video_9, Video_6.)
+- **Relationen ohne Ablegehöhe:** Die Höhe, die die Handbahn beim Ablegen gegenüber dem Greifen zeigt, ist Rauschen (30
+  annotierte Ablagen: „auf“ −9,5…+1,9 cm, „neben“ −7,7…+8,5 cm, „frei“ −7,8…+8,6 cm, bei jeder Kameraneigung) – sie zählt
+  nicht mehr; Unterlagen bekommen 3 cm Höhe.
+- **Größenschranken mit robuster Handgröße:** Zeigt die Hand zur Kamera, schrumpft die Strecke Handgelenk–Grundgelenk;
+  die Handbreite (über die 3D-Landmarks umgerechnet) hält das Maß (`hands.hand_sizes_px`). Verwendet nur für
+  Größenschranken von Objekten (Bezüge, nie bewegte Objekte, Orte der Objekterkennung) – in den Bewegungsschwellen
+  verschob sie Greifzeitpunkte um Sekunden. Schranke für Bezüge neu kalibriert (robuste Handgrößen: Fläche ≤ 2,0,
+  größte Ausdehnung ≤ 3,0; Buch bleibt, Tastaturen/Kopfhörer fallen heraus). Damit erkennt TT1 „neben Buch“ – die Ursache
+  war die Größenschranke, nicht die Ablegehöhe.
+- **„Neben X“ auf der Mitte von X → „auf X“:** Liegt der Ablagepunkt näher als 3,25 cm an der Mitte eines nie bewegten
+  Objekts, kann es nicht daneben sein – flache Unterlagen (Teller, Heft, Schwamm) sehen in Schrägsicht nicht nach „darauf“
+  aus. Passt die gemessene Unterlage nicht, bleibt es bei „neben“.
+
+| Set | Videobahn (vorher → jetzt) | Schritte | Relationen | Ablegen ±0,5 s |
+|---|---|---|---|---|
+| Trainingsclips | 20 → 20 / 22 | 20 → 20 / 22 | 26 → 26 / 32 | 65 → 65 % |
+| T1–T23 | 18 → 18 / 23 | 20 → 20 / 23 | 18 → 18 / 33 | 61 → 61 % |
+| Set B | 8 → 8 / 16 (TT2 neu, TT7 verloren) | 8 → **9** / 16 | 5 → **10** / 28 | 24 → **31** % |
+
+Berichte: `data/eval/train_report_20261201_222441.md`, `test_report_20261201_222757.md`, `setb_report_20261201_223326.md`
+(Ausgaben in `data/eval_greifen/`, übernommen in die Standardordner). Set B erkennt jetzt „auf Tasse“ (TT4), „auf Teller“
+(TT7), „auf Heft“ (TT11), „auf Schwamm“ (TT15), „neben Buch“ (TT1). TT7 wird jetzt richtig verstanden (Greifen +12,3 →
++1,1 s, beide Relationen), die Videobahn scheitert aber am Szenenaufbau (der Teller-Quader würde den Startplatz des
+Messers überdecken). TT6 hat einen kurzen Zusatzschritt am Schnitt (Wiederholung, Tasse steht schon).
 
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
@@ -526,7 +570,7 @@ Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungs
 (und die Maskengröße an der Greifstelle) kommen weiterhin aus der Objekterkennung, also aus dem Prompt bzw. von Qwen;
 eine hantierende Hand pro Einstellung (kein Übergeben
 zwischen den Händen); Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
-durchgehend angenommen (Handposition vor = nach dem Schnitt; zeitversetzte Schnitte wie T22 werden nicht erkannt);
+durchgehend angenommen (Handposition vor = nach dem Schnitt); zeitverzögerte Schnitte werden nur erkannt, wenn vor dem Schnitt abgelegt und danach dasselbe Objekt noch einmal abgelegt wird (TT2) – ist das Objekt über den Schnitt in der Hand (T22, TT2 am ersten Schnitt) oder liegt es schon (TT6), bewegt sich der Roboter in der Wiederholung kurz mit;
 ähnliche Objekte werden über Ort und Aussehen (DINOv2) zugeordnet, nach einem Kamerawechsel nur über das Aussehen
 (TT4: drei Tragephasen einem Objekt zugeordnet); ohne erkannte Hand gibt es keine Tragephase (TT13); metrischer
 Maßstab aus der Handgröße
@@ -796,6 +840,7 @@ vidlearn/video/appearance.py  DINOv2-Einbettungen der Objektausschnitte (Wiedere
 vidlearn/video/object_states.py  Objektzustände (ruht / in der Hand) per Viterbi mit physikalischen Regeln; mehrere Objekte, Stapel
 vidlearn/video/camera.py    Kamerageometrie (MoGe-2): Bildwinkel, Tischebene, Neigung, Drehung Kamera → Tisch
 vidlearn/video/shots.py     Schnitterkennung (PySceneDetect), Kameragruppen (gleiche Kamera wiedererkennen)
+vidlearn/video/replay.py    Zeitverzögerte Schnitte: Wiederholung erkennen, Einstellung teilen, Wiederholung überspringen
 vidlearn/video/pipeline.py  Gesamtablauf als Bibliotheksfunktion (run_video), genutzt von Skripten und Auswertung
 vidlearn/video/evaluation.py  Annotationen lesen, Abweichungen und Zusammenfassung
 vidlearn/video/interaction.py  Greifen/Loslassen aus Objektbewegung + Handnähe

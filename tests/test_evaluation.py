@@ -110,6 +110,28 @@ def test_follow_keeps_identity_across_label_flips_and_gaps():
     assert track[30] is not None  # nach der Lücke wieder aufgenommen
 
 
+def test_follow_does_not_take_over_the_other_hand_after_a_gap():
+    """TT4: die greifende rechte Hand verlässt oben das Bild, die linke ruht sichtbar auf dem Tisch. Nach der Lücke
+    springt die Spur der rechten Hand nicht auf die linke, sondern nimmt die rechte wieder auf, sobald sie zurückkommt."""
+    from vidlearn.video.hands import _follow_both
+
+    times = np.arange(60) / 10
+    cands = []
+    for i in range(60):
+        idle = _cand("left", 0.55, 0.65)
+        active = _cand("right", 0.9 - 0.004 * i, 0.3) if i < 15 or i >= 40 else None  # Lücke 1,5–4 s
+        cands.append([c for c in (active, idle) if c is not None])
+    f = _follow_both(cands, times, 0, 60)
+    right = [None if c is None else round(float(c[1][0, 0]), 2) for c in f["right"]]
+    assert all(x is None for x in right[15:40]), right  # verloren statt auf die ruhende Hand
+    assert right[45] is not None and right[45] > 0.7  # zurück an der rechten Hand
+    assert all(c is not None and c[1][0, 0] == pytest.approx(0.55) for c in f["left"])
+    # nur eine Hand mit wechselndem Label: beide Spuren folgen ihr (teilen sich die Erkennung)
+    one = [[_cand("left" if i % 3 else "right", 0.3 + 0.005 * i, 0.5)] for i in range(60)]
+    g = _follow_both(one, times, 0, 60)
+    assert sum(c is not None for c in g["left"]) == 59 and sum(c is not None for c in g["right"]) == 60
+
+
 def test_hand_swap_per_shot():
     from vidlearn.video.hands import HandTrack
 
