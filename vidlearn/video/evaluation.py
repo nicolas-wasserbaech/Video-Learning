@@ -16,7 +16,7 @@ from __future__ import annotations
 import csv
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +58,68 @@ def parse_goals(text) -> set[str] | None:
         if g is not None:
             out.add(g)
     return out or None
+
+
+# Bezugsnamen der Annotationen (deutsch) → Begriffe der Objekterkennung (englisch, Teilstring, klein). Gesucht wird der
+# früheste Schlüssel im annotierten Namen ("Handyverpackung mit Rubics cube drauf" → Handyverpackung). Ein Bezug, den
+# die Erkennung richtig findet, aber falsch benennt (T21: Verpackung als "keyboard"), zählt als falsch.
+REF_TERMS = {
+    "buch": ("book", "notebook"),
+    "heft": ("notebook", "booklet", "book", "notepad"),
+    "tasse": ("cup", "mug"),
+    "teller": ("plate", "dish"),
+    "schneidebrett": ("cutting board", "chopping board", "board"),
+    "küchenschwamm": ("sponge", "spongy"),
+    "schwamm": ("sponge", "spongy"),
+    "computermaus": ("mouse",),
+    "maus": ("mouse",),
+    "kopfhörer": ("headphone", "headset"),
+    "handyverpackung": ("phone packaging", "phone box", "packaging", "package", "mobile phone", "box"),
+    "bürolocher": ("hole punch", "puncher"),
+    "locher": ("hole punch", "puncher"),
+    "taschenlampe": ("flashlight", "torch"),
+    "orange": ("orange",),
+    "sonnenbrille": ("sunglasses", "glasses"),
+    "controller": ("controller", "gamepad", "joystick"),
+    "würfel": ("cube", "rubik"),
+    "rubics cube": ("cube", "rubik"),
+    "rubik": ("cube", "rubik"),
+}
+
+
+def annotated_refs(text) -> list[tuple[str, str]]:
+    """Bezüge eines annotierten Ziels als [(Relation, Name)]: "neben Orange, auf Schneidebrett" → [("next_to",
+    "orange"), ("on", "schneidebrett")]; Teile ohne Relationswort ("neben Schwamm, Küchenschwamm") sind weitere Namen
+    des vorigen Bezugs; "frei" hat keinen."""
+    out: list[tuple[str, str]] = []
+    for part in str(text or "").split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            g = parse_goal(p)
+        except ValueError:
+            g = None
+        if g is None:
+            if out:
+                out.append((out[-1][0], p.lower()))
+        elif g != "free":
+            words = p.split(None, 1)
+            out.append((g, words[1].lower() if len(words) > 1 else ""))
+    return out
+
+
+def ref_matches(name: str, detected) -> bool | None:
+    """Passt der erkannte Bezugsname (englisch) zum annotierten (deutsch)? None, wenn der annotierte Name unbekannt
+    ist (REF_TERMS ergänzen). "blau…" verlangt "blue", "bunt…" verbietet es (zwei Würfel in Video_16–19)."""
+    s = str(name).lower()
+    hits = [(s.find(k), -len(k), k) for k in REF_TERMS if k in s]
+    if not hits:
+        return None
+    d = str(detected or "").lower()
+    if ("blau" in s and "blue" not in d) or ("bunt" in s and "blue" in d):
+        return False
+    return any(t in d for t in REF_TERMS[min(hits)[2]])
 
 
 @dataclass
@@ -215,11 +277,26 @@ class EvalRow:
     goal_detected: str | None = None  # "free" | "next_to" | "on" (TaskSpec)
     steps_detected: int | None = None
     obj_correct: bool | None = None  # Mehrere Objekte: richtiges Objekt in diesem Schritt (Label-Gruppe)
+    ref_detected: str | None = None  # Name des erkannten Bezugs (TaskSpec), None = keiner
 
     @property
     def goal_correct(self) -> bool | None:
         a = self.annotation.goal_types  # mehrere Relationen ("neben Orange, auf Schneidebrett"): jede zählt
         return None if not a or self.goal_detected is None else self.goal_detected in a
+
+    @property
+    def ref_correct(self) -> bool | None:
+        """Richtiger Bezugs-Gegenstand (einer der annotierten genügt)? Nur bei annotiertem Bezug bewertet; kein
+        erkannter Bezug zählt als falsch, ein unbekannter annotierter Name wird nicht bewertet."""
+        names = [n for _, n in annotated_refs(self.annotation.goal)]
+        if not names or self.goal_detected is None:
+            return None
+        if self.ref_detected is None:
+            return False
+        res = [ref_matches(n, self.ref_detected) for n in names]
+        if any(r is True for r in res):
+            return True
+        return None if all(r is None for r in res) else False
 
     @property
     def err_grasp(self) -> float | None:
@@ -249,6 +326,10 @@ def summarize(rows: list[EvalRow], tolerance: float = 0.5) -> dict:
     out["sim_success"] = float(np.mean(s)) if s else None
     g = [r.goal_correct for r in rows if r.goal_correct is not None]
     out["goal"] = {"n": len(g), "correct": int(sum(g)), "accuracy": float(np.mean(g)) if g else None}
+    rf = [r for r in rows if r.ref_correct is not None]
+    out["ref"] = {"n": len(rf), "correct": int(sum(r.ref_correct for r in rf)),
+                  "missing": int(sum(r.ref_detected is None for r in rf)),
+                  "accuracy": float(np.mean([r.ref_correct for r in rf])) if rf else None}  # fmt: skip
     st = [r.steps_detected == len(r.annotation.steps) for r in rows if r.steps_detected is not None and r.annotation.steps]
     out["steps"] = {"n": len(st), "correct": int(sum(st)), "accuracy": float(np.mean(st)) if st else None}
     ob = [r.obj_correct for r in rows if r.obj_correct is not None]
@@ -273,6 +354,11 @@ def format_markdown(rows: list[EvalRow], summary: dict) -> str:
     ]
     for r in rows:
         sim = "–" if r.success is None else ("Erfolg" if r.success else "**gescheitert**")
+        ok = r.ref_correct
+        if ok is not None or r.ref_detected:  # erkannter Bezug in den Hinweis (Spalte "erkannt" bleibt die Relation)
+            ref = f"Bezug '{r.ref_detected}'" if r.ref_detected else "kein Bezug"
+            ref += "" if ok is None else (" richtig" if ok else " **falsch**")
+            r = replace(r, note="; ".join(x for x in (ref, r.note) if x))
         lines.append(
             f"| {r.name} | {_fmt(r.annotation.grasp)} | {_fmt(r.t_grasp)} | {_fmt(r.err_grasp, signed=True)} "
             f"| {_fmt(r.annotation.release)} | {_fmt(r.t_release)} | {_fmt(r.err_release, signed=True)} "
@@ -292,6 +378,10 @@ def format_markdown(rows: list[EvalRow], summary: dict) -> str:
     gs, ss = summary.get("goal", {}), summary.get("steps", {})
     if gs.get("n"):
         lines.append(f"- **Zielrelation (Verstehen):** {gs['correct']}/{gs['n']} richtig erkannt")
+    rs = summary.get("ref", {})
+    if rs.get("n"):
+        lines.append(f"- **Bezug (Verstehen, annotierter Gegenstand):** {rs['correct']}/{rs['n']} richtig "
+                     f"({rs['missing']} ohne erkannten Bezug)")  # fmt: skip
     if ss.get("n"):
         lines.append(f"- **Schrittanzahl (Verstehen):** {ss['correct']}/{ss['n']} Videos richtig")
     os_ = summary.get("objects", {})

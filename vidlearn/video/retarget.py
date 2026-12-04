@@ -914,22 +914,30 @@ OBST_CARRY = (0.055, 0.065)  # getragen: 5-cm-Würfel neben 5-cm-Würfel + Spiel
 OBST_OPEN = (0.045, 0.06)  # offene Finger
 
 
-def clear_obstacles(actions: np.ndarray, obstacles_xy, dt: float = 0.05) -> tuple[np.ndarray, float]:
+def clear_obstacles(actions: np.ndarray, obstacles_xy, dt: float = 0.05, heights=None,
+                    windows=None) -> tuple[np.ndarray, float]:  # fmt: skip
     """ee_abs-Aktionen (T, 8) so anheben, dass sie ruhende Würfel an obstacles_xy nicht streifen: innerhalb eines
     Zylinders um jedes Hindernis muss der TCP über dessen Oberkante (+ Fingerspitzen bzw. getragener Würfel) bleiben.
-    Die Mindesthöhe wird zeitlich geglättet (kein Sprung). Gibt (Aktionen, größte Anhebung [m]) zurück."""
+    heights: je Hindernis zusätzliche Höhe [m] (Würfel auf einer Unterlage); windows: je Hindernis (i0, i1) – nur in
+    diesen Bahnschritten vorhanden. Die Mindesthöhe wird zeitlich geglättet (kein Sprung). Gibt (Aktionen, größte
+    Anhebung [m]) zurück."""
     a = np.array(actions, float)
     if not len(obstacles_xy):
         return a, 0.0
     carry = a[:, 7] > 0.5
     floor = np.full(len(a), -np.inf)
-    for o in obstacles_xy:
+    for j, o in enumerate(obstacles_xy):
         d = np.linalg.norm(a[:, :2] - np.asarray(o, float)[None], axis=1)
         r0 = np.where(carry, OBST_CARRY[0], OBST_OPEN[0])
         r1 = np.where(carry, OBST_CARRY[1], OBST_OPEN[1])
         w = 1.0 - _smoothstep((d - r0) / (r1 - r0))
-        z = CLEAR_Z + np.where(carry, CARRY_EXTRA_Z, 0.0)
-        floor = np.maximum(floor, np.where(w > 0, GRASP_Z + w * (z - GRASP_Z), -np.inf))
+        z = CLEAR_Z + np.where(carry, CARRY_EXTRA_Z, 0.0) + (0.0 if heights is None else float(heights[j]))
+        f = np.where(w > 0, GRASP_Z + w * (z - GRASP_Z), -np.inf)
+        if windows is not None:
+            i0, i1 = windows[j]
+            f[: max(int(i0), 0)] = -np.inf
+            f[max(int(i1), 0):] = -np.inf
+        floor = np.maximum(floor, f)
     # zeitlich glätten: Maximum über ±0,3 s, damit der Arm rechtzeitig steigt und erst danach sinkt
     k = max(1, int(round(0.3 / dt)))
     pad = np.pad(floor, k, mode="edge")

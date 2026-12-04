@@ -117,10 +117,14 @@ Ablauf:
    Roboter wartet**), die Fortsetzung schließt zur selben Weltzeit an. TT2: Der Schnitt bei 12,7 s wiederholt 5,6 s;
    vorher legte der Roboter das Messer ein zweites Mal ab (75 cm Weg mit geschlossenem Greifer), jetzt steht er still.
    Prüfwerkzeug: `scripts\inspect_cuts.py` (Kontrollbilder vor/nach jedem Schnitt). `--no-replays` schaltet ab.
-2. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D. Beide Hände
-   werden verfolgt; pro Einstellung wird die Hand genommen, **die mit dem Objekt hantiert** (an einer Objekterkennung
-   *und* in Bewegung – eine ruhende Hand neben den Objekten zählt nicht); bei Gleichstand bleibt es über den Schnitt
-   dieselbe Hand. `--hand left|right` erzwingt eine.
+2. **Handerkennung** (MediaPipe HandLandmarker, bis zu 2 Hände): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
+   Beide Hände werden **gemeinsam** verfolgt (seit 03.12.): Doppelte Erkennungen derselben Hand (MediaPipe meldet eine
+   Hand gelegentlich zweimal, leicht versetzt) werden zusammengefasst; keine Spur startet auf der Hand der anderen,
+   und nach einer Lücke übernimmt keine Spur die Hand, der die andere gerade folgt (vorher sprang die Spur der
+   greifenden Hand, die kurz das Bild verließ, auf die ruhende – in 12 Clips). Das Links/Rechts-Label von MediaPipe
+   dient nur zum Start (es weicht in bis zu 11 % der Bilder vom Mehrheitslabel der Spur ab). Pro Einstellung wird die
+   Hand genommen, **die mit dem Objekt hantiert** (an einer Objekterkennung *und* in Bewegung – eine ruhende Hand neben
+   den Objekten zählt nicht); bei Gleichstand bleibt es über den Schnitt dieselbe Hand. `--hand left|right` erzwingt eine.
 3. **Objekt finden und verfolgen** (`--object auto`, Standard):
    - **Greifzentriert (Standard seit 01.12., `--tracker greifen`):** Die Hand bestimmt, welches Objekt relevant ist –
      nicht der Name. Je Einstellung werden Greif-Kandidaten gesucht (die Hand verweilt und zieht danach weg; dazu
@@ -203,13 +207,14 @@ Ablauf:
      der Kante), bleibt es an seiner Lage stehen und die Ablage wird ein freies Ziel – statt X heranzurücken. Ein
      Bezug, der auf einem anderen Objekt läge (meist ein Schein-Bezug), wird nicht aufgestellt. Objekte, die die
      Erkennung gar nicht findet (falscher oder fehlender Prompt), fehlen auch in der Simulation.
-   - **Unterlagen mit gemessenen Maßen** („auf X“, X nie bewegt, z. B. eine flache Verpackung): Eine große Box unter dem
-     abgelegten Objekt gilt als mögliche Unterlage; ob wirklich *auf* abgelegt wurde, zeigt zusätzlich die Handbahn
-     (die Hand legt höher ab, als sie vom Tisch greift – nur innerhalb derselben Kamera verwertbar). X wird als Quader
-     aufgestellt: Grundfläche aus der Bildbox, Höhe aus der Handbahn (sonst 3 cm); die Bahn legt auf seiner Oberseite
-     ab. Liegt der Ablagepunkt mehr als 5 cm neben der gemessenen Unterlage, passt „auf“ nicht zur Bahn – der Schritt
-     wird „neben X“ (vorher wurde die Unterlage bis zu 19 cm unter den Ablagepunkt geschoben).
-   - **Nie bewegte Objekte** (Option `--static-objects`, noch nicht Standard): Die Kontext-Erkennung sucht im
+   - **Unterlagen mit gemessenen Maßen** („auf X“, X nie bewegt, z. B. eine flache Verpackung): Eine Box unter dem
+     abgelegten Objekt, die es waagerecht enthält, darunter hervorragt und höchstens 3 × so groß ist, gilt als
+     Unterlage und geht anderen Bezügen vor (Teil G; die Ablegehöhe aus der Handbahn ist Rauschen und zählt nicht mehr,
+     Teil E). X wird als Quader aufgestellt: Grundfläche aus der Bildbox, Höhe 3 cm; die Bahn legt auf seiner Oberseite
+     ab und hält über einem Würfel darauf entsprechend mehr Abstand. Liegt der Ablagepunkt mehr als 5 cm neben der
+     gemessenen Unterlage, passt „auf“ nicht zur Bahn – der Schritt wird „neben X“ (vorher wurde die Unterlage bis zu
+     19 cm unter den Ablagepunkt geschoben).
+   - **Nie bewegte Objekte** (Option `--static-objects`, kein Standard – Ausbeute der Policy sinkt, siehe Teil D): Die Kontext-Erkennung sucht im
      Anfangszustand (handfreie Bilder der ersten Einstellung) weitere Objekte – zweite Tasse, Maus, Buch – und stellt
      sie als ruhende Würfel an ihren Fußpunkt (Unterkante der Box auf dem Tisch plus halbe Breite; die Boxmitte
      eines hohen Objekts liegt bei flacher Kamera weit über dem Tisch). Wo gegriffen oder abgelegt wird, bleibt Platz
@@ -240,7 +245,8 @@ Spalten `Aufnahme` und `Ablage` als mm:ss.hh – mehrere Durchgänge in einer Ze
 Schnitte); `Label` und `Ziel` ebenfalls je Schritt mit `/` getrennt, ein einzelner Eintrag gilt für alle Schritte).
 Nennt das Label mehrere Objekte, verfolgt die Pipeline sie alle (siehe Phase 3.2). Die Pipeline läuft für jedes
 Video, der Bericht landet in `data/eval/` (Markdown, CSV, JSON). Verglichen werden Zeitpunkte, Schrittanzahl,
-Zielrelation und – bei mehreren Objekten – das Objekt je Schritt. Stand (22 annotierte Videos,
+Zielrelation, Bezugs-Gegenstand (seit 04.12., über die Namen in `evaluation.REF_TERMS`) und – bei mehreren Objekten –
+das Objekt je Schritt. Stand (22 annotierte Videos,
 `data/eval/report_20261124_102618.md`, Labels Stand 24.11.):
 
 | | Video_1–6, 1_Figure, 30Grad | Video_7–15 | Mehrschritt Video_16–20 |
@@ -521,7 +527,8 @@ Nie bewegte Objekte (`--static-objects`): in 44 von 61 Clips 66 Objekte aufgeste
 `test_report_20261201_164840.md` / `…_170041.md`, `setb_report_20261201_165334.md` / `…_170544.md`). Noch nicht
 Standard: Darunter sind Doppelte (zweimal „computer mouse“ in T6), sehr große Objekte (Tastatur, Laptop) und vermutlich
 bewegte Objekte, deren Startlage anders projiziert wurde (T23 „rubik“, Video_20 „cube“); die Wirkung auf die
-Datenmaschine und die Ausbeute (die Policy kennt Szenen mit bis zu 3 Würfeln) ist ungemessen. Offen: In TT1 erkennt
+Datenmaschine und die Ausbeute (die Policy kennt Szenen mit bis zu 3 Würfeln) ist ungemessen (gemessen in Teil D unten:
+die Ausbeute sinkt, die Option bleibt Option). Offen: In TT1 erkennt
 die Kontext-Erkennung das Buch in der Hauptkamera, „neben Buch“ wird aber abgelehnt – die Handbahn hält die Tasse für
 9 cm höher abgelegt (flache Kamera: weiter hinten abgelegt wirkt höher) und verlangt dann eine Unterlage. *(Diese
 Diagnose war falsch – siehe unten: das Buch fiel als „zu groß“ heraus.)*
@@ -558,6 +565,113 @@ Berichte: `data/eval/train_report_20261201_222441.md`, `test_report_20261201_222
 +1,1 s, beide Relationen), die Videobahn scheitert aber am Szenenaufbau (der Teller-Quader würde den Startplatz des
 Messers überdecken). TT6 hat einen kurzen Zusatzschritt am Schnitt (Wiederholung, Tasse steht schon).
 
+**Ausbeute in den neuen Szenen, nie bewegte Objekte (Teil D, 02.12.):** Policies v4
+(`data/experiments/20261127_185012/policies`) in der nachgestellten Szene jedes Clips, je 20 Szenen. Die nie bewegten
+Objekte (`--static-objects`) **bleiben Option** – die Policy kennt höchstens 3 Objekte und stößt die zusätzlichen an;
+Standard erst mit Trainingsdaten in vollgestellten Szenen.
+
+| Set | Standard | mit nie bewegten Objekten |
+|---|---|---|
+| Trainingsclips | **81 %** (18 von 22 ≥ 50 %, `20261201_224803`) | 75 % (17, `20261202_184317`; Video_15 43 → 18, Video_9 73 → 45) |
+| T1–T23 | **67 %** (16, `20261201_230834`) | 67 % (16, `20261202_190435`; T10/T13/T3 besser, T20/T21/T23/T7/T8 schlechter) |
+| Set B | **56 %** (8 von 14, `20261202_200447`) | 51 % (7, `20261202_193004`; TT1 22 → 5, TT6 60 → 37) |
+
+Dabei gefunden: Zufallsszenen mit vielen Objekten (TT6: 4 Würfel + 3 Zielscheiben) liefen beim Nacheinander-Ziehen der
+Positionen gelegentlich fest – `Task.reset` zieht dann die ganze Szene neu (Szenen, die beim ersten Mal passen, bleiben
+unverändert).
+
+**Übrige Verstehensfehler und Handverfolgung (Teil F, 02./03.12.):**
+- **Gehaltene Objekte müssen sich mit der Hand bewegen** (T21): Beginnt eine Einstellung „mit dem Objekt in der Hand“,
+  wird geprüft, ob die Maske mit dem Handteller mitwandert. Echte gehaltene Objekte ändern ihren Versatz zum Handteller
+  um ≤ 1,6 Handgrößen, falsche (ein Hintergrundteil, das der Arm freigibt; der Schatten der Hand) um 2,4–22,7; eine
+  Maske, die sich bei ruhender Hand bewegt, ist ebenfalls kein gehaltenes Objekt. T21 findet den zweiten Griff wieder
+  (12,00 statt 6,95 s, annotiert 12,12) und gelingt in der Simulation.
+- **Verkürzte Hand** (TT8): Zeigt die Hand zur Kamera, ist die Strecke Handgelenk–Grundgelenk 3,8× kürzer als die
+  robuste Handgröße (üblich 1,6–1,9×) – jede Bewegung wirkte zu schnell, die Hand verweilte nie. Die Bewegungsschwellen
+  nehmen jetzt mindestens die robuste Größe / 2. TT8 greift bei 3,47 s (annotiert 3,55) und gelingt.
+- **Nach einer übersprungenen Wiederholung** wird am Teilungspunkt nichts „gehalten“, wenn am Schnitt nichts in der
+  Hand war – der Teilungspunkt ist kein Kamerawechsel (TT2: sonst kleine Fingermaske bis Videoende).
+- **Gemeinsame Handverfolgung** (Phase 2, Schritt 2) und **asymmetrischer freier Blick**: Mit vollständigeren
+  Handspuren fand die Markierung manchmal keinen freien Blick mehr, weil eine Hand, die die Stelle eben verlassen hatte,
+  im ±0,5-s-Fenster lag (Video_12: die zweite Hand hatte das Auto gerade abgestellt). Jetzt zählt für eine im Bild
+  erkannte Hand nur das Bild selbst und die Zeit danach (herankommende Hand); nur eine im Bild nicht erkannte Hand muss
+  auch davor weg sein (TT1, Taschenlampe).
+- **MoGe lädt nur noch lokal:** `hf_hub_download` fragte bei jedem Laden am Hub nach einer neueren Version (nur der
+  Modellname, keine Bilder); jetzt `local_files_only`, Test `test_geometry_model_loads_offline`.
+
+| Set | Videobahn (vorher → jetzt) | Schritte | Greifen ±0,5 s | Ablegen ±0,5 s | Relationen |
+|---|---|---|---|---|---|
+| Trainingsclips | 20 → **21** / 22 (Video_14) | 20 → **21** / 22 | 78 → **81** % | 65 → 62 % | 26 → 24 / 32 |
+| T1–T23 | 18 → **21** / 23 (T1, T12, T17, T21; T2 verloren) | 20 → 20 / 23 | 73 → **76** % | 61 → 52 % | 18 → 17 / 33 |
+| Set B | 8 → **11** / 16 (TT3, TT7, TT8, TT9, TT14; TT1, TT5 verloren) | 9 → 9 / 16 | 39 → **50** % | 31 → 33 % | 10 → 7 / 28 |
+
+Berichte: `data/eval/train_report_20261203_134819.md`, `test_report_20261203_140053.md`, `setb_report_20261203_141807.md`
+(Ausgaben übernommen in die Standardordner). Die Videobahn-Verluste sind Ausführungsfehler der getreu nachgefahrenen
+richtigen Hand (Ablage auf einem eng stehenden Bezug, erstes Objekt beim Tragen angeschoben, seitliches Wegziehen wie
+bei T1), keine Handverwechslung. Die Relationen-Verluste sind überwiegend falsche Bezüge in „frei“-Clips und
+„auf/neben“-Kippen an der 3,25-cm-Schwelle (in beide Richtungen) – eigener offener Punkt. Ein Zwischenstand nur mit
+gemeinsamer Handverfolgung (ohne asymmetrischen freien Blick) hatte Video_12 Schritt 1 verloren.
+
+Ausbeute der Policies v4 in diesen Szenen (03.12., `run_multistep.py --no-standard --yield-n 20`): Trainingsclips 81 %
+(20 von 23 ≥ 50 %, `data/experiments/20261203_195603`), T1–T23 67 % (`20261203_201923`), Set B 55 % über dieselben 14
+Clips wie in Teil D (`20261203_204733`; TT8 neu mit 98 %) – im Mittel wie vorher, einzelne Clips verschieben sich mit
+ihrer Szene (TT10 22 → 77 %, TT14 13 → 37 %, T3 70 → 95 %; TT15 62 → 17 % mit „neben“ statt „auf Schwamm“, TT6 60 → 18 %).
+
+**Unterlagen statt Größenschranke (Teil G, 03.12.):** Die meisten „auf“-Fehler in Set B kamen von der Größenschranke für
+Bezüge (gegen Tastaturen und Laptops als „neben“-Bezug): Schneidebrett, Teller, Buch, Heft und Schwamm wurden erkannt
+und lagen geometrisch unter dem Objekt, fielen aber als „zu groß“ heraus. Jetzt:
+- **Unterlage** (`spec._rests_on`): enthält die Unterkante des Objekts, ragt darunter hervor, ist breiter, höchstens 3 × so
+  groß wie das Objekt (Wurzel der Fläche; Tisch- und Laptop-Boxen über das ganze Bild sind 4–7 ×) und enthält das Objekt
+  waagerecht (Überstand ≤ 15 % der Objektbreite je Seite – ein Messer vor der Tastatur ragt seitlich heraus, T6). Für
+  sie gilt diese Schranke statt der für Bezüge; gibt es eine, wird sie gewählt und die Relation ist „auf“. Eine
+  Unterlage, die für einen Bezug zu groß wäre, braucht den normalen Mindest-Score.
+- **Sicherheitsabstand über Objekten auf einer Unterlage:** Die Unterlage wird erst nach dem Retargeting aufgestellt;
+  ein Würfel darauf ragt um ihre Höhe höher auf, als der Sicherheitstrichter annahm (TT15: der zweite getragene Würfel
+  stieß den ersten vom Schwamm). `retarget.clear_obstacles` kennt jetzt eine Höhe und ein Zeitfenster je Hindernis;
+  `add_reference_objects` übergibt solche Würfel ab dem Moment, in dem die Hand nach dem Ablegen ihre Umgebung verlassen
+  hat, bis sie zum erneuten Greifen oder Stapeln zurückkommt.
+
+| Set | Videobahn (vorher → jetzt) | Relationen | Schritte, Greifen, Ablegen |
+|---|---|---|---|
+| Trainingsclips | 21 → 21 / 22 | 24 → 24 / 32 | unverändert |
+| T1–T23 | 21 → 21 / 23 | 17 → 17 / 33 (T13, T21 „auf Verpackung“ neu; T1, T17 #1 falsch „auf“) | unverändert |
+| Set B | 11 → **12** / 16 (TT1) | 7 → **13** / 28 (TT1, TT5, TT9, TT11, TT15, TT16) | unverändert |
+
+Berichte: `data/eval/train_report_20261203_220232.md`, `test_report_20261203_220558.md`, `setb_report_20261203_221152.md`
+(Ausgaben übernommen in die Standardordner). Ein erster Stand ohne Überstands- und Größenregel hatte Video_9 („auf toy“,
+schwache Erkennung 4,4 × das Objekt) und T6 (Tastatur statt Maus als Bezug) verloren. Die übrigen falschen „auf“ (T1,
+T17 #1, T18 #1) sind große Tischgegenstände hinter dem Objekt („tray“ = Tischfläche, Laptop): Aus der 2D-Box allein ist
+„dahinter“ in Schrägsicht nicht von „darauf“ zu trennen – dafür bräuchte es die Höhe aus der Punktwolke (MoGe).
+
+**Bezug messen, Rangfolge, „auf“ prüfen (04.12.):**
+- **Ausbeute auf den Teil-G-Szenen** (Policies v4, `run_multistep.py --no-standard --yield-n 20`; `data/experiments/
+  20261204_183450`, `…_190328`, `…_194255`): 81 / 67 / 56 % (vorher 81 / 67 / 58 % auf denselben Clips). Im Mittel gleich,
+  aber Szenen mit einem Unterlagen-Quader fallen ab: TT9 98 → 62 %, TT15 17 → 0 %, T21 80 → 58 %, T1 97 → 82 %, TT11
+  18 → 7 % (besser: T13 75 → 97 %, TT1 20 → 52 %). Die Skill-Policy kennt „auf“ nur als Würfel auf Würfel – nächster
+  Schritt dafür wären Skill-Daten mit Unterlagen-Quadern.
+- **Neue Kennzahl „Bezug richtig“** (`evaluation.REF_TERMS`, `annotated_refs`, `ref_matches`): Bisher prüfte die
+  Auswertung nur die Art der Relation. Jetzt wird zusätzlich der erkannte Bezugs-Gegenstand (Name des TaskSpec-Bezugs)
+  mit dem annotierten verglichen, über eine kleine Zuordnung der deutschen Namen zu englischen Begriffen (Buch → book,
+  notebook; Schwamm → sponge; …; „blau“ verlangt „blue“, „bunt“ verbietet es). Mehrere Bezüge („neben Orange, auf
+  Schneidebrett“) zählen, wenn einer passt; Namen ohne Zuordnung werden nicht bewertet und beim Start genannt. Der
+  Vergleich läuft über Namen: Ein richtig gewählter Gegenstand mit falschem Detektor-Namen zählt als falsch. Bericht:
+  Zeile „Bezug (Verstehen, annotierter Gegenstand)“, Hinweis-Spalte „Bezug '…' richtig/falsch“, CSV-Spalten
+  `bezug_erkannt`, `bezug_richtig`. Ausgangswerte: Trainingsclips **6/8**, T1–T23 **5/17** (4 ohne erkannten Bezug),
+  Set B **15/27** (9 ohne). Berichte (sonst identisch zu Teil G): `data/eval/train_report_20261204_202211.md`,
+  `test_report_20261204_202457.md`, `setb_report_20261204_202946.md`.
+- **Rangfolge der Bezüge:** Offline über 51 Schritte mit annotiertem Bezug ergaben alle Varianten (Bildanzahl, Lücke,
+  Score, Abstand zum Ablagepunkt) dasselbe: 14/51. Der annotierte Gegenstand ist nur in 17/51 Schritten überhaupt unter
+  den Kandidaten – Ursachen sind die Benennung (Schneidebrett/Schwamm als „block“, Heft als „toy“, Verpackung als
+  „keyboard“) und vorgelagerte Fehler (TT11 #1 Ablegen −3,9 s, TT14 #2 falsches Objekt), kaum die Rangfolge. Keine
+  Änderung.
+- **„auf“ gegen „dahinter“** (nur als Veto geprüft, offline über 42 Schritte): Qwen3.5-2B (`vlm.check_relation`, lokal)
+  auf dem handfreien Bild nach dem Ablegen – als Veto netto ±0 (T18 #1 richtig abgewiesen, TT7 #1 falsch), als
+  Entscheidung +1 mit neuen Fehlern, Ausschnitte oder eingezeichnete Boxen schlechter. MoGe-Punktwolke (Höhe der
+  Unterlagenoberfläche unter dem Objekt über der Tischebene, geteilt durch die Objekthöhe, maßstabsfrei): echte „auf“
+  0,06–0,61, falsche 0,01–0,04, aber 7 der 42 Ebenen-Fits unbrauchbar (u. a. genau T17 #1 und T18 #1); mit Schutz gegen
+  diese wird nur T1 abgewiesen, und die Schwelle läge direkt neben TT11 #1 (echtes „auf“). Beides nicht eingebaut – es
+  wäre auf diese wenigen Fälle eingestellt.
+
 Laufzeit auf der RTX 5060: ≈ 30–50 s pro 12–20-s-Clip (Handerkennung, Objekterkennung ≈ 30 ms/Frame,
 Kamerageometrie < 1 s pro Einstellung); Zwischenergebnisse werden in `data/from_video/` zwischengespeichert.
 
@@ -569,10 +683,19 @@ Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungs
 **Grenzen der aktuellen Version:** Welche Objekte bewegt werden, findet die greifzentrierte Verfolgung selbst; Namen
 (und die Maskengröße an der Greifstelle) kommen weiterhin aus der Objekterkennung, also aus dem Prompt bzw. von Qwen;
 eine hantierende Hand pro Einstellung (kein Übergeben
-zwischen den Händen); Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
+zwischen den Händen); die Identität der Hände wird nur über die Bildlage verfolgt – verwischt die tragende Hand bei
+schneller Bewegung, können beide Spuren kurz auf der ruhenden Hand liegen (TT11; Körperpose als Anker ist eine
+Option für YouTube-Material mit sichtbarem Oberkörper); liegt die Hand schon vor dem Greifen am Objekt, fehlt der freie
+Blick für die Markierung (TT10, TT4 – dort zusätzlich eine „gehaltene“ Fingermaske in der Wiederholung des Greifens);
+Kamera innerhalb einer Einstellung fest; Schnitte zu einer neuen Kamera werden als zeitlich
 durchgehend angenommen (Handposition vor = nach dem Schnitt); zeitverzögerte Schnitte werden nur erkannt, wenn vor dem Schnitt abgelegt und danach dasselbe Objekt noch einmal abgelegt wird (TT2) – ist das Objekt über den Schnitt in der Hand (T22, TT2 am ersten Schnitt) oder liegt es schon (TT6), bewegt sich der Roboter in der Wiederholung kurz mit;
 ähnliche Objekte werden über Ort und Aussehen (DINOv2) zugeordnet, nach einem Kamerawechsel nur über das Aussehen
-(TT4: drei Tragephasen einem Objekt zugeordnet); ohne erkannte Hand gibt es keine Tragephase (TT13); metrischer
+(TT4: drei Tragephasen einem Objekt zugeordnet); eine Maske auf Hand/Ärmel, die mit der Hand wandert, gilt am
+Einstellungsbeginn als „gehalten“ (Video_14, Einstellung 4); ohne erkannte Hand gibt es keine Tragephase (TT13: Hand
+groß angeschnitten, MediaPipe findet sie in 1 % der Bilder); „auf“ wird nur aus der Bildgeometrie bestimmt – große
+Gegenstände hinter dem Objekt (Tischfläche, Laptop) gelten in Schrägsicht manchmal als Unterlage (T1, T17, T18; weder
+Qwen noch die MoGe-Höhe trennen das bisher zuverlässig); der annotierte Bezugs-Gegenstand wird oft nicht erkannt oder
+anders benannt (Bezug richtig 6/8, 5/17, 15/27) – die Auswertung vergleicht Namen; metrischer
 Maßstab aus der Handgröße
 (MoGe-2 liefert bei Nahaufnahmen keinen verlässlichen Maßstab, nur Richtungen und Bildwinkel) – Strecken können
 um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
@@ -585,7 +708,7 @@ ohne programmierten Experten. Die Kette hat drei Glieder, jedes mit eigener Mess
 
 | Glied | Umsetzung | Messgröße |
 |---|---|---|
-| **Verstehen** – was passiert im Video? | `TaskSpec`: Objekte, Schrittfolge, Zielrelation (frei / neben X / auf X) | Zeiten, Schrittanzahl, Relation gegen die Annotationen (`evaluate_videos.py`) |
+| **Verstehen** – was passiert im Video? | `TaskSpec`: Objekte, Schrittfolge, Zielrelation (frei / neben X / auf X) | Zeiten, Schrittanzahl, Relation und Bezugs-Gegenstand gegen die Annotationen (`evaluate_videos.py`) |
 | **Übertragen** – auf die Szene in der Simulation | Grounding (Video-Objekt → Sim-Objekt, Ziel) + objektbezogene Umrechnung der Videobahn auf zufällige Szenen, von der Simulation geprüft | Übertragungsrate je Video |
 | **Handeln** – wissen, was zu tun ist | zielkonditionierte Policy („bringe Objekt X zu Ziel G“), Aktions-Chunks, geschlossener Regelkreis | Erfolgsrate auf ungesehenen Szenen, mit Störungen |
 

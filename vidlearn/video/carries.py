@@ -264,11 +264,14 @@ def place_candidates(dets, views, a: int, b: int, hs: float, t, size_hs: float |
 
 
 def _hands_away(views, k: int, a: int, b: int, dist, thr: float, dt: float, window: float = 0.5) -> bool:
-    """Keine Hand an der Stelle: in Bild k und ±window s ist jede erkannte Hand weiter als thr entfernt. (Eine Hand,
-    die genau beim Greifen verloren geht, gilt nicht als weg – TT1, Taschenlampe.)"""
+    """Keine Hand an der Stelle: in Bild k und bis window s danach ist jede erkannte Hand weiter als thr entfernt
+    (Abstand zur herankommenden Hand). Eine Hand, die in Bild k nicht erkannt ist, muss auch window s davor weg sein
+    (eine Hand, die genau beim Greifen verloren geht, gilt nicht als weg – TT1, Taschenlampe); eine in Bild k erkannte
+    Hand, die die Stelle schon verlassen hat, zählt nicht (Video_12: die andere Hand hatte das Auto eben abgestellt)."""
     w = max(1, int(round(window / dt)))
     for pp, hv in views:
-        for j in range(max(a, k - w), min(b, k + w + 1)):
+        lo = k if hv[k] else max(a, k - w)
+        for j in range(lo, min(b, k + w + 1)):
             if hv[j] and dist(pp[j]) <= thr:
                 return False
     return any(hv[k] for _, hv in views) or not any(hv[max(a, k - w) : min(b, k + w + 1)].any() for _, hv in views)

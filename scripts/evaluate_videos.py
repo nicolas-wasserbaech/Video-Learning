@@ -10,7 +10,8 @@ Die Annotationstabelle braucht je Schritt eine Zeile (erste Spalte = Dateiname o
 "Aufnahme" und "Ablage" (mm:ss.hh), optional "Prompt" (Objektbegriffe, englisch) und "Ziel" (frei | neben <Objekt> |
 auf <Objekt>). Mehrschritt-Videos: mehrere Zeilen mit demselben Namen. Videos ohne Prompt nutzen den
 Standard-Prompt (Würfel). Zwischenergebnisse werden mit scripts/video_to_trajectory.py geteilt (data/from_video/).
-Verglichen werden Zeitpunkte (Greifen/Ablegen), Zielrelation und Schrittanzahl (aus der TaskSpec, <name>_task.json).
+Verglichen werden Zeitpunkte (Greifen/Ablegen), Zielrelation, Bezugs-Gegenstand und Schrittanzahl (aus der TaskSpec,
+<name>_task.json).
 Ergebnis: Tabelle in der Konsole und Bericht in data/eval/ (Markdown, CSV, JSON).
 """
 
@@ -27,7 +28,8 @@ from pathlib import Path
 
 from vidlearn.paths import DATA_DIR, ROOT, VIDEO_OUT_DIR
 from vidlearn.video.detector import normalize_prompt
-from vidlearn.video.evaluation import Annotation, EvalRow, format_markdown, load_annotations, summarize
+from vidlearn.video.evaluation import (Annotation, EvalRow, annotated_refs, format_markdown, load_annotations,
+                                      ref_matches, summarize)  # fmt: skip
 from vidlearn.video.pipeline import PipelineOptions, run_video
 
 VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".webm")
@@ -83,6 +85,10 @@ def main() -> int:
         steps[int(k or 1) - 1].goal = text.strip()
         anns[name.strip()].goal = steps[0].goal
         print(f"  Ziel korrigiert: {name.strip()} Schritt {int(k or 1)} = '{text.strip()}'")
+    unknown = sorted({n for a in anns.values() for st in a.steps for _, n in annotated_refs(st.goal)
+                      if ref_matches(n, "") is None})  # fmt: skip
+    if unknown:  # Bezug wird dort nicht bewertet – Namen in evaluation.REF_TERMS ergänzen
+        print(f"  Hinweis: Bezugsnamen ohne Zuordnung (nicht bewertet): {', '.join(unknown)}")
     folder = args.videos or args.annotations.parent
     prompts = dict(p.split("=", 1) for p in args.prompt)
     names = [n for n in anns if not args.only or n in args.only]
@@ -122,9 +128,16 @@ def main() -> int:
             det = result.spec.steps if result.spec is not None else []
             n_complete = sum(st.t_release is not None for st in det)  # nur Schritte mit erkanntem Ablegen zählen
             trk = (result.sim.tracking_err_max or 0) * 1000
+
+            def ref_name(d):  # Name des Bezugs (Unterlage, Nachbar oder bewegtes Objekt), None = keiner
+                i = None if d is None or d.goal_type == "free" else d.goal.get("ref")
+                objs = result.spec.objects if result.spec is not None else []
+                return objs[i].name if i is not None and 0 <= i < len(objs) else None
+
             if len(ann.steps) <= 1:  # ein Schritt: erstes Greifen / letztes Ablegen (wie bisher)
                 new = [EvalRow(name, ann, result.t_grasp, result.t_release, result.sim.success, trk, note,
-                               det[-1].goal_type if det else None, n_complete)]  # fmt: skip
+                               det[-1].goal_type if det else None, n_complete,
+                               ref_detected=ref_name(det[-1] if det else None))]  # fmt: skip
             else:  # Schritt für Schritt
                 new = []
                 labels = [o.lower() for o in ann.objects]  # Reihenfolge = Objektgruppen im Prompt
@@ -137,7 +150,7 @@ def main() -> int:
                         ok = groups[d.obj] == labels.index(st.label.strip().lower())
                     new.append(EvalRow(a.name, a, d.t_grasp if d else None, d.t_release if d else None, result.sim.success,
                                        trk, note if k == 0 else "", d.goal_type if d else None,
-                                       n_complete if k == 0 else None, ok))  # fmt: skip
+                                       n_complete if k == 0 else None, ok, ref_name(d)))  # fmt: skip
         except Exception as e:  # ein fehlerhaftes Video soll die Auswertung nicht abbrechen
             new = [EvalRow(name, ann, None, None, False, None, f"Fehler: {e}")]
         rows += new
@@ -158,10 +171,12 @@ def main() -> int:
     with open(out_dir / f"{prefix}_{stamp}.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["video", "aufnahme_annotiert", "aufnahme_erkannt", "delta_aufnahme", "ablage_annotiert",
-                    "ablage_erkannt", "delta_ablage", "ziel_annotiert", "ziel_erkannt", "simulation_erfolg", "hinweis"])  # fmt: skip
+                    "ablage_erkannt", "delta_ablage", "ziel_annotiert", "ziel_erkannt", "simulation_erfolg", "hinweis",
+                    "bezug_erkannt", "bezug_richtig"])  # fmt: skip
         for r in rows:
             w.writerow([r.name, r.annotation.grasp, r.t_grasp, r.err_grasp, r.annotation.release, r.t_release,
-                        r.err_release, r.annotation.goal, r.goal_detected, r.success, r.note])  # fmt: skip
+                        r.err_release, r.annotation.goal, r.goal_detected, r.success, r.note, r.ref_detected,
+                        r.ref_correct])  # fmt: skip
     (out_dir / f"{prefix}_{stamp}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     print(f"\nBericht: {out_dir / f'{prefix}_{stamp}.md'}")
     return 0
