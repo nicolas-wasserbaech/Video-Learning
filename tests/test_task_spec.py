@@ -30,6 +30,27 @@ def test_choose_reference_picks_nearby_object_and_ignores_self_large_and_far():
     assert choose_reference(obj, [[("mug", (1500.0, 0.0, 300.0, 300.0), 0.6)]], 500.0) is None
 
 
+def test_large_flat_support_is_used_despite_reference_size_limit():
+    """Set B: Schneidebrett/Teller/Buch unter dem Objekt sind größer als die Schranke für Bezüge (gegen Tastaturen als
+    "neben"-Bezug), aber höchstens SUPPORT_MAX_REL × das Objekt und enthalten es waagerecht – sie zählen als Unterlage
+    ("auf") und gehen vor."""
+    obj = (400.0, 300.0, 200.0, 180.0)  # Objektgröße ≈ 190 px
+    board = ("cutting board", (300.0, 380.0, 520.0, 220.0), 0.45)  # ≈ 1,8 × das Objekt, liegt darunter
+    mouse = ("computer mouse", (650.0, 320.0, 120.0, 90.0), 0.7)  # daneben
+    ref = choose_reference(obj, [[board, mouse]] * 3, max_size=250.0, max_dim=400.0)
+    assert ref["label"] == "cutting board" and ref["relation"] == "on"
+    table = ("laptop", (0.0, 0.0, 1300.0, 1000.0), 0.8)  # Box über das ganze Bild (≈ 6 ×): keine Unterlage
+    ref = choose_reference(obj, [[table, mouse]] * 3, 250.0, max_dim=400.0)
+    assert ref["label"] == "computer mouse" and ref["relation"] == "next_to"
+    weak = ("cutting board", board[1], 0.18)  # übergroß und schwach erkannt: zählt nicht
+    assert choose_reference(obj, [[weak, mouse]] * 3, 250.0, max_dim=400.0)["label"] == "computer mouse"
+    assert choose_reference(obj, [[board, mouse]] * 3, 250.0, raised=False, max_dim=400.0)["relation"] == "next_to"
+    behind = ("computer keyboard", (450.0, 300.0, 600.0, 200.0), 0.5)  # T6: Tastatur dahinter, Objekt ragt links heraus
+    assert choose_reference(obj, [[behind, mouse]] * 3, 250.0, max_dim=400.0)["label"] == "computer mouse"
+    huge = ("toy", (200.0, 200.0, 800.0, 700.0), 0.19)  # Video_9: schwach, 3,9 × das Objekt – keine Unterlage
+    assert choose_reference(obj, [[huge, mouse]] * 3, 2000.0)["label"] == "computer mouse"
+
+
 def test_relation_on_when_object_sits_on_reference():
     ref = (300.0, 300.0, 200.0, 150.0)
     assert relation_from_boxes((330.0, 190.0, 130.0, 140.0), ref) == "on"  # Unterkante im oberen Teil, überlappt

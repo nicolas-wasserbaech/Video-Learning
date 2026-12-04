@@ -281,3 +281,26 @@ def test_no_held_candidate_after_skipped_replay(monkeypatch):
     seen.clear()
     C.find_carries("egal.mp4", track, ranges, seg=object(), verbose=False, ignore={1})
     assert ranges[2][0] not in held_at()
+
+
+def test_free_view_ignores_hand_that_already_left():
+    """Freier Blick: eine erkannte Hand, die die Stelle eben verlassen hat, stört nicht (Video_12); eine herankommende
+    Hand innerhalb des Fensters danach schon; eine im Bild nicht erkannte Hand muss auch davor weg sein (TT1)."""
+    from vidlearn.video.carries import _hands_away
+
+    n, k = 30, 15
+    L = np.array([100.0, 100.0])
+    dist = lambda q: float(np.linalg.norm(q[0] - L))  # noqa: E731
+    far, near = np.array([[400.0, 100.0]]), np.array([[105.0, 100.0]])
+
+    def view(pos_at, seen=None):
+        pts = np.array([pos_at(j) for j in range(n)])
+        return pts, np.ones(n, bool) if seen is None else seen
+
+    leaving = view(lambda j: near if j < k - 3 else far)
+    assert _hands_away([leaving], k, 0, n, dist, 50.0, 0.1)
+    coming = view(lambda j: far if j < k + 3 else near)
+    assert not _hands_away([coming], k, 0, n, dist, 50.0, 0.1)
+    lost = np.ones(n, bool)
+    lost[k] = False  # im Bild k nicht erkannt, kurz davor an der Stelle
+    assert not _hands_away([view(lambda j: near if j < k else far, lost)], k, 0, n, dist, 50.0, 0.1)

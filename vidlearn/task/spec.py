@@ -39,7 +39,15 @@ REF_MAX_HANDS = 2.0
 REF_MAX_DIM = 3.0
 RAISED_MIN, LEVEL_MAX = 0.015, 0.008  # Ablegehöhe über der Greifhöhe [m]: ab RAISED_MIN "erhöht", |h| bis LEVEL_MAX "Tisch"
 SUPPORT_MIN_SIZE = 1.3  # Unterlage: Box mindestens so viel größer als das Objekt (sonst: das Objekt selbst)
-SUPPORT_MIN_SCORE = 0.15  # Mindest-Score einer Unterlage, wenn die Ablegehöhe "erhöht" sagt
+SUPPORT_MIN_SCORE = 0.15  # Mindest-Score einer Unterlage (Geometrie spricht dafür; T20: Verpackung als "mobile phone" 0,16–0,22)
+# Unterlagen sind flach und breit (Schneidebrett, Teller, Buch, Heft: 1,4–2,2 × das Objekt) und fielen an den Schranken für
+# Bezüge (REF_MAX_HANDS/REF_MAX_DIM, gegen Tastatur/Laptop als "neben"-Bezug) heraus – Set B: 6 von 14 "auf"-Ablagen.
+# Für Unterlagen gilt stattdessen (`_rests_on`): höchstens SUPPORT_MAX_REL × das Objekt (Wurzel der Fläche; Tisch-/
+# Laptop-Boxen über das ganze Bild sind 4–7 ×, Video_9: schwaches "toy" 4,4 ×), das Objekt ragt seitlich höchstens
+# SUPPORT_OVERHANG Objektbreiten über sie hinaus (T6: Messer vor der Tastatur, links daneben), und eine übergroße
+# Unterlage braucht den normalen Mindest-Score REF_MIN_SCORE
+SUPPORT_MAX_REL = 3.0
+SUPPORT_OVERHANG = 0.15
 SAME_CAMERA_WINDOW = 10.0  # Bezug suchen: so viele Sekunden Bildmaterial derselben Kamera nach dem Ablegen [s]
 STATIC_MAX = 3  # höchstens so viele nie bewegte Objekte (die Szene fasst höchstens 5 Würfel)
 
@@ -161,18 +169,32 @@ def _supports(box, obj_box) -> bool:
     return size >= SUPPORT_MIN_SIZE * o_size and inside and below and wider
 
 
+def _rests_on(box, obj_box) -> bool:
+    """Strenger als `_supports`, für die Wahl des Bezugs: die Unterlage ist höchstens SUPPORT_MAX_REL × so groß wie das
+    Objekt, und das Objekt liegt waagerecht in ihr (Überstand ≤ SUPPORT_OVERHANG Objektbreiten je Seite) – ein großer
+    Gegenstand *hinter* dem Objekt (Tastatur, Laptop in Schrägsicht) enthält zwar dessen Unterkante, aber selten das
+    ganze Objekt."""
+    if not _supports(box, obj_box):
+        return False
+    tol = SUPPORT_OVERHANG * obj_box[2]
+    inside = obj_box[0] >= box[0] - tol and obj_box[0] + obj_box[2] <= box[0] + box[2] + tol
+    return inside and np.sqrt(box[2] * box[3]) <= SUPPORT_MAX_REL * np.sqrt(obj_box[2] * obj_box[3])
+
+
 def choose_reference(obj_box, detections: list[list], max_size: float, raised: bool | None = None,
                      exclude_labels=(), max_dim: float | None = None) -> dict | None:  # fmt: skip
     """Bezugsobjekt aus Kontext-Erkennungen mehrerer Frames wählen.
 
     detections: pro Frame eine Liste von (label, box, score). Ignoriert werden schwache, zu große (Laptop, Person)
-    und mit dem Objekt selbst überlappende Erkennungen – außer deutlich größeren Boxen, die die Objekt-Unterkante
-    enthalten (mögliche Unterlage, z. B. eine flache Verpackung). Gruppiert über die Frames (IoU), gewählt wird die am
-    häufigsten gesehene Gruppe mit der kleinsten Lücke zum Objekt (höchstens REF_MAX_GAP Objektgrößen).
-    raised: Ablegehöhe aus der Handbahn – True (deutlich über der Greifhöhe): eine Unterlage wird bevorzugt und gilt
-    als "auf"; False (auf Tischhöhe): "auf" ist ausgeschlossen (in Schrägsicht sieht *dahinter* oft wie *darauf* aus);
-    None: nur die Bildgeometrie zählt. exclude_labels: Begriffe des bewegten Objekts selbst (dessen Erkennung unter
-    einem dieser Namen ist kein Bezug)."""
+    und mit dem Objekt selbst überlappende Erkennungen – außer Unterlagen (`_rests_on`: deutlich größer, enthält das
+    Objekt waagerecht und seine Unterkante, ragt darunter hervor, breiter), für die statt max_size/max_dim
+    SUPPORT_MAX_REL × Objektgröße gilt. Gruppiert über die Frames (IoU); gibt es eine Unterlage, wird sie gewählt und
+    die Relation ist "auf", sonst die am häufigsten gesehene Gruppe mit der kleinsten Lücke zum Objekt (höchstens
+    REF_MAX_GAP Objektgrößen). Andere Rangfolgen (Lücke, Score, Mittenabstand) änderten offline nichts (04.12.).
+    raised: Ablegehöhe aus der Handbahn – False (auf Tischhöhe): keine Unterlage, "auf" ausgeschlossen (in
+    Schrägsicht sieht *dahinter* oft wie *darauf* aus); True/None: Bildgeometrie (die Pipeline übergibt None – die
+    Ablegehöhe ist Rauschen). exclude_labels: Begriffe des bewegten Objekts selbst (dessen Erkennung unter einem
+    dieser Namen ist kein Bezug)."""
     exclude = {str(x).strip().lower() for x in exclude_labels}
     o_size = float(np.sqrt(obj_box[2] * obj_box[3]))
     oc = np.array([obj_box[0] + obj_box[2] / 2, obj_box[1] + obj_box[3] / 2])
@@ -183,11 +205,11 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
                 continue  # das bewegte Objekt selbst
             size = float(np.sqrt(box[2] * box[3]))
             c = np.array([box[0] + box[2] / 2, box[1] + box[3] / 2])
-            support = _supports(box, obj_box)
-            # Unterlage mit passender Ablegehöhe: Geometrie und Höhe sprechen dafür – dann genügt eine schwächere
-            # Erkennung (T20: Verpackung als "mobile phone" mit Score 0,16–0,22)
-            min_score = SUPPORT_MIN_SCORE if (raised and support) else REF_MIN_SCORE
-            if score < min_score or size > max_size or (max_dim is not None and max(box[2], box[3]) > max_dim):
+            support = raised is not False and _rests_on(box, obj_box)
+            too_big = size > max_size or (max_dim is not None and max(box[2], box[3]) > max_dim)
+            # eine Unterlage genügt mit schwächerer Erkennung – außer sie ist für einen Bezug zu groß
+            min_score = SUPPORT_MIN_SCORE if (support and not too_big) else REF_MIN_SCORE
+            if score < min_score or (too_big and not support):
                 continue
             if not support and (_iou(box, obj_box) > 0.2 or np.linalg.norm(c - oc) < 0.6 * o_size):
                 continue  # das Objekt selbst (unter anderem Namen erkannt)
@@ -206,10 +228,10 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
                     g.update(box=list(map(float, box)), score=score, gap=gap)
     if not groups:
         return None
-    pool = [g for g in groups if g["support"]] if raised else []
+    pool = [g for g in groups if g["support"]]
     best = min(pool or groups, key=lambda g: (-g["n"], g["gap"]))
     label = max(best["labels"], key=best["labels"].get)
-    relation = "on" if (raised and best["support"]) else relation_from_boxes(obj_box, best["box"])
+    relation = "on" if best["support"] else relation_from_boxes(obj_box, best["box"])
     if raised is False and relation == "on":
         relation = "next_to"
     return {"label": label, "box": best["box"], "score": float(best["score"]), "gap": float(best["gap"]),

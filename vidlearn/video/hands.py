@@ -184,8 +184,39 @@ def hand_sizes_px(image_lm: np.ndarray, world_lm: np.ndarray | None, width: int,
     return np.maximum(along, across * ratio)
 
 
-HAND_TRACK_VERSION = 6  # Cache-Version (5: beide Hände gemeinsam verfolgt – keine übernimmt die andere nach einer Lücke;
-#   6: andere Hand auch ohne sichtbare Haupthand)
+HAND_TRACK_VERSION = 7  # Cache-Version (5: beide Hände gemeinsam verfolgt – keine übernimmt die andere nach einer Lücke;
+#   7: andere Hand auch ohne sichtbare Haupthand, nie gleich der Haupthand; doppelte Erkennungen zusammengefasst,
+#   eine Spur startet nicht auf der Hand der anderen)
+
+
+DUP_IOU, DUP_LM = 0.1, 0.4  # doppelte Erkennung derselben Hand: Landmark-Boxen überlappen (IoU) und Landmarks im
+# Mittel näher als so viele Boxdiagonalen (gemessen: Duplikate 0,06–0,24, zwei sich überlappende Hände 0,64)
+
+
+def _dedupe_hands(cands: list[tuple]) -> list[tuple]:
+    """MediaPipe meldet dieselbe Hand gelegentlich zweimal (TT1: ruhende Hand, Handgelenke 4–6 % der Bildbreite
+    auseinander) – dann startete die zweite Spur auf dem Duplikat. Behalten wird die sicherere Erkennung."""
+    if len(cands) < 2:
+        return cands
+    keep: list[tuple] = []
+    for c in sorted(cands, key=lambda x: -x[3]):
+        pc = c[1][:, :2]
+        bc = np.r_[pc.min(0), pc.max(0)]
+        dup = False
+        for k in keep:
+            pk = k[1][:, :2]
+            bk = np.r_[pk.min(0), pk.max(0)]
+            lo, hi = np.maximum(bc[:2], bk[:2]), np.minimum(bc[2:], bk[2:])
+            inter = float(np.prod(np.clip(hi - lo, 0, None)))
+            union = float(np.prod(bc[2:] - bc[:2]) + np.prod(bk[2:] - bk[:2])) - inter
+            diag = 0.5 * float(np.linalg.norm(bc[2:] - bc[:2]) + np.linalg.norm(bk[2:] - bk[:2]))
+            lm = float(np.mean(np.linalg.norm(pc - pk, axis=1))) / max(diag, 1e-6)
+            if union > 0 and inter / union >= DUP_IOU and lm < DUP_LM:
+                dup = True
+                break
+        if not dup:
+            keep.append(c)
+    return [c for c in cands if any(c is k for k in keep)]  # Reihenfolge wie gemeldet
 
 
 def _wrist_dist(c, prev) -> float:
@@ -194,7 +225,8 @@ def _wrist_dist(c, prev) -> float:
 
 def _follow_both(candidates: list[list[tuple]], times: np.ndarray, a: int, b: int, labels=("left", "right"),
                  radius: float = 0.15, grow: float = 0.5) -> dict[str, list]:  # fmt: skip
-    """Beide Hände innerhalb [a, b) verfolgen: je Hand Start bei der ersten Erkennung mit ihrem Label, danach immer
+    """Beide Hände innerhalb [a, b) verfolgen: je Hand Start bei der ersten Erkennung mit ihrem Label, die nicht schon
+    die andere Spur hält, danach immer
     die Erkennung, die der letzten Position am nächsten liegt – aber nur innerhalb eines Umkreises, der mit der Dauer
     einer Lücke wächst (radius + grow · Lückendauer, normierte Bildkoordinaten). Liegt keine Erkennung im Umkreis,
     gilt die Hand als verloren. Wollen beide dieselbe Erkennung, waren zuletzt aber an verschiedenen Stellen (zwei
@@ -211,12 +243,15 @@ def _follow_both(candidates: list[list[tuple]], times: np.ndarray, a: int, b: in
         for lab in labels:
             prev, t_prev = state[lab]
             if prev is None:
-                same = [c for c in cands if c[0] == lab]
-                picks[lab] = (max(same, key=lambda c: c[3]), 0.0) if same else None
                 continue
             gate = radius + grow * (times[i] - t_prev)
             near = sorted((d, k) for k, c in enumerate(cands) if (d := _wrist_dist(c, prev)) <= gate)
             picks[lab] = (cands[near[0][1]], near[0][0], [cands[k] for _, k in near[1:]]) if near else None
+        for lab in labels:  # Start: nicht auf der Hand, die die andere Spur gerade hält (TT1: Label der ruhenden
+            if state[lab][0] is None:  # Hand wechselte, beide Spuren starteten dort – die greifende verfolgte keine)
+                held = [p[0] for p in picks.values() if p is not None]
+                same = [c for c in cands if c[0] == lab and not any(c is h for h in held)]
+                picks[lab] = (max(same, key=lambda c: c[3]), 0.0) if same else None
         if len(labels) == 2:
             l0, l1 = labels
             p0, p1 = picks[l0], picks[l1]
@@ -231,6 +266,16 @@ def _follow_both(candidates: list[list[tuple]], times: np.ndarray, a: int, b: in
                 out[lab][i - a] = picks[lab][0]
                 state[lab] = (picks[lab][0][1], times[i])
     return out
+
+
+def _other_hand(cands: list[tuple], main, followed):
+    """Andere Hand eines Bildes: die beste Erkennung, die nicht die Haupthand ist; ist die Haupthand nicht zu sehen
+    (aus dem Bild), die Spur der anderen Hand – sonst fehlte dort auch die ruhende Hand (Beleg für freien Blick). Nie
+    dieselbe Erkennung wie die Haupthand (folgen beide Spuren derselben Hand, teilen sie sich eine Erkennung)."""
+    if main is None:
+        return followed
+    others = [o for o in cands if o is not main]
+    return max(others, key=lambda x: x[3]) if others else None
 
 
 def _follow(candidates: list[list[tuple]], times: np.ndarray, a: int, b: int, label: str,
@@ -278,7 +323,7 @@ def extract_hand_track(
                 cands.append((cat.category_name.lower(), il, wl, float(cat.score)))
             times.append(t)
             idxs.append(idx)
-            candidates.append(cands)
+            candidates.append(_dedupe_hands(cands))
             if progress and i % 50 == 0:
                 print(f"\r  Handerkennung: Frame {idx}/{n_total}", end="", flush=True)
     finally:
@@ -302,10 +347,7 @@ def extract_hand_track(
         other = "left" if main == "right" else "right"
         for i in range(a, b):
             c = follow[main][i - a]
-            # andere Hand: die beste Erkennung, die nicht die Haupthand ist; ist die Haupthand nicht zu sehen (aus
-            # dem Bild), die Spur der anderen – sonst fehlte dort auch die ruhende Hand (Beleg für freien Blick)
-            others = [o for o in candidates[i] if c is None or o is not c]
-            o = max(others, key=lambda x: x[3]) if (c is not None and others) else follow[other][i - a]
+            o = _other_hand(candidates[i], c, follow[other][i - a])
             for key, cc in (("main", c), ("alt", o)):
                 if cc is not None:
                     il, wl, sc, va = arrays[key]

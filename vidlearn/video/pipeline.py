@@ -47,7 +47,7 @@ MIN_PLANE_INLIERS = 0.2
 CAMERA_VERSION = 3  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken abgeschnitten; 3: plausible Ebene)
 
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
-CARRIES_VERSION = 15  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
+CARRIES_VERSION = 16  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
 REPLAY_CACHE_VERSION = 2  # zusätzlich für <name>_carries_replay.pkl (Verfolgung mit übersprungenen Wiederholungen)
 OBJECT_CACHE_VERSION = 17  # 14: Handwahl, Mindestdauern, Hand-Puffer, gleiches Objekt; 15: Ereignisse am Schnitt, eine Hand; 16: Ablegen am Schnitt; 17: Handgröße robust gegen Verkürzung
 REF_CLEARANCE = 0.07  # Bezugsobjekt (Würfel) nur aufstellen, wenn es so weit von anderen Würfeln/Zielscheiben entfernt ist
@@ -652,11 +652,29 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
         order = np.argsort(idx, kind="stable")
         idx_a, off_a = np.asarray(idx, float)[order], np.asarray(off, float)[order]
         traj.actions[:, 2] += np.interp(np.arange(len(traj.actions)), idx_a, off_a)
-    from vidlearn.video.retarget import clear_obstacles
+    from vidlearn.video.retarget import OBST_OPEN, clear_obstacles
 
     obstacles = [cubes[i][:2] for r, i in cube_of_ref.items() if sizes[i] is None]
+    heights, windows = [0.0] * len(obstacles), [(0, len(traj.actions))] * len(obstacles)
+    # Ein Objekt auf einer Unterlage ragt um deren Höhe höher auf, als der Sicherheitsabstand des Retargetings annahm
+    # (TT15: der getragene zweite Würfel stieß den ersten vom Schwamm). Hindernis ab dem Moment, in dem die Hand nach
+    # dem Ablegen dessen Umgebung verlassen hat, bis sie zum erneuten Greifen (oder Stapeln darauf) zurückkommt
+    T = len(traj.actions)
+    for k, h in on_platform.items():
+        o, e_i = steps[k]["obj"], int(placed[k].traj_idx[1])
+        later = [int(placed[j].traj_idx[0]) for j in range(k + 1, len(placed)) if placed[j].traj_idx[0] is not None
+                 and (steps[j]["obj"] == o or (steps[j]["goal"] == "on" and steps[j]["ref"] == o))]  # fmt: skip
+        end = min(later) if later else T
+        xy = traj.actions[e_i, :2].copy()
+        far = np.flatnonzero(np.linalg.norm(traj.actions[e_i:end, :2] - xy, axis=1) > OBST_OPEN[1])
+        if not len(far):
+            continue
+        i1 = e_i + int(far[-1]) + 1 if later else T
+        obstacles.append(xy)
+        heights.append(h)
+        windows.append((e_i + int(far[0]), i1))
     if obstacles:
-        traj.actions, lift = clear_obstacles(traj.actions, obstacles, traj.dt)
+        traj.actions, lift = clear_obstacles(traj.actions, obstacles, traj.dt, heights, windows)
         if lift > 0.005:
             notes.append(f"Bahn über Bezugsobjekten angehoben (max. {lift * 100:.0f} cm).")
     meta["scene"] = {"cubes": {SPEC_COLORS[i]: cu for i, cu in enumerate(cubes)}, "zones": new_zones}

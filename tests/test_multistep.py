@@ -439,6 +439,10 @@ def test_clear_obstacles_lifts_path_over_reference_but_not_release_beside_it():
     assert lift > 0.04 and lifted[np.argmin(abs(xs - 0.48)), 2] >= 0.089  # Oberkante + Fingerspitzen + Würfel
     place = np.array([[0.48, 0.065, GRASP_Z, *q, 1.0]] * 10)  # Ablegen 6,5 cm daneben: nicht anheben
     assert clear_obstacles(place, [(0.48, 0.0)])[1] < 1e-6
+    # TT15: Würfel auf einer 3 cm hohen Unterlage – um deren Höhe höher; außerhalb seines Zeitfensters kein Hindernis
+    high, _ = clear_obstacles(carry, [(0.48, 0.0)], heights=[0.03])
+    assert high[np.argmin(abs(xs - 0.48)), 2] >= lifted[np.argmin(abs(xs - 0.48)), 2] + 0.029
+    assert clear_obstacles(carry, [(0.48, 0.0)], heights=[0.03], windows=[(0, 5)])[1] < 1e-6
 
 
 def _reference_case(ref_xy):

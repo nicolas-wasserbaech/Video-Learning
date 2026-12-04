@@ -52,6 +52,32 @@ def test_summary_and_report():
     assert "**gescheitert**" in format_markdown(rows, s)
 
 
+def test_reference_object_is_rated_by_annotated_name():
+    """Bezug richtig: deutscher Name aus der Annotation gegen den englischen der TaskSpec; mehrere Bezüge – einer
+    genügt; "blau"/"bunt" trennen zwei Würfel; kein erkannter Bezug = falsch; unbekannter Name / "frei" = nicht bewertet."""
+    from vidlearn.video.evaluation import Annotation, annotated_refs, ref_matches
+
+    assert annotated_refs("neben Orange, auf Schneidebrett") == [("next_to", "orange"), ("on", "schneidebrett")]
+    assert annotated_refs("neben Schwamm, Küchenschwamm") == [("next_to", "schwamm"), ("next_to", "küchenschwamm")]
+    assert annotated_refs("frei") == []
+    assert ref_matches("handyverpackung mit rubics cube drauf", "mobile phone packaging")
+    assert not ref_matches("handyverpackung mit rubics cube drauf", "toy cube")  # früheste Nennung zählt
+    assert ref_matches("blauer würfel", "blue rubik's cube") and not ref_matches("bunter würfel", "blue rubik's cube")
+    assert ref_matches("bunter würfel", "toy cube") and ref_matches("computermaus", "computer mouse")
+    assert ref_matches("teekanne", "teapot") is None
+
+    def row(goal, ref, det="next_to"):
+        return EvalRow("x", Annotation("x", 1.0, 2.0, None, goal), 1.0, 2.0, True, goal_detected=det, ref_detected=ref)
+
+    rows = [row("neben Orange, auf Schneidebrett", "cutting board", "on"), row("neben Tasse", "computer mouse"),
+            row("neben Tasse", None, "free"), row("frei", "laptop"), row("neben Teekanne", "teapot")]  # fmt: skip
+    assert [r.ref_correct for r in rows] == [True, False, False, None, None]
+    s = summarize(rows)
+    assert s["ref"] == {"n": 3, "correct": 1, "missing": 1, "accuracy": pytest.approx(1 / 3)}
+    md = format_markdown(rows, s)
+    assert "Bezug 'computer mouse' **falsch**" in md and "1/3 richtig (1 ohne erkannten Bezug)" in md
+
+
 # ------------------------------------------------------------------ Kontaktzeitpunkte
 def _profile(segments, dt=1 / 30):
     """Geschwindigkeitsprofil aus (Dauer, Wert)-Abschnitten."""
@@ -126,10 +152,39 @@ def test_follow_does_not_take_over_the_other_hand_after_a_gap():
     assert all(x is None for x in right[15:40]), right  # verloren statt auf die ruhende Hand
     assert right[45] is not None and right[45] > 0.7  # zurück an der rechten Hand
     assert all(c is not None and c[1][0, 0] == pytest.approx(0.55) for c in f["left"])
-    # nur eine Hand mit wechselndem Label: beide Spuren folgen ihr (teilen sich die Erkennung)
+    # nur eine Hand mit wechselndem Label: eine Spur folgt ihr durchgehend, die andere startet nicht auf ihr
     one = [[_cand("left" if i % 3 else "right", 0.3 + 0.005 * i, 0.5)] for i in range(60)]
     g = _follow_both(one, times, 0, 60)
-    assert sum(c is not None for c in g["left"]) == 59 and sum(c is not None for c in g["right"]) == 60
+    n = sorted(sum(c is not None for c in g[lab]) for lab in ("left", "right"))
+    assert n == [0, 60]
+
+
+def test_duplicate_hand_detections_are_merged():
+    """MediaPipe meldet dieselbe Hand gelegentlich zweimal (leicht versetzt) – zusammengefasst; zwei verschiedene,
+    sich berührende Hände bleiben getrennt."""
+    from vidlearn.video.hands import _dedupe_hands
+
+    def hand(label, x, y, score, size=0.1):
+        lm = np.zeros((21, 3), np.float32)
+        lm[:, 0] = x + np.linspace(0, size, 21)
+        lm[:, 1] = y + np.linspace(0, size, 21) ** 2 * 10
+        return (label, lm, lm.copy(), score)
+
+    a, dup = hand("right", 0.60, 0.40, 0.9), hand("left", 0.605, 0.41, 0.6)
+    assert _dedupe_hands([dup, a]) == [a]
+    b = hand("left", 0.66, 0.40, 0.9)  # zweite Hand berührt die erste (Boxen überlappen etwas)
+    assert len(_dedupe_hands([a, b])) == 2
+
+
+def test_other_hand_never_duplicates_main_hand():
+    """Andere Hand: beste übrige Erkennung; ohne Haupthand die Spur der anderen; nie dieselbe Erkennung wie die Haupthand
+    (beide Spuren können sich bei nur einer Hand eine Erkennung teilen)."""
+    from vidlearn.video.hands import _other_hand
+
+    active, idle = _cand("right", 0.1, 0.3), _cand("left", 0.7, 0.45)
+    assert _other_hand([active, idle], idle, idle) is active
+    assert _other_hand([idle], idle, idle) is None  # nur die Haupthand erkannt – nicht verdoppeln
+    assert _other_hand([idle], None, idle) is idle  # Haupthand aus dem Bild: ruhende Hand bleibt erhalten
 
 
 def test_hand_swap_per_shot():
