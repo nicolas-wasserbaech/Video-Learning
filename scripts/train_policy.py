@@ -43,6 +43,8 @@ def main() -> int:
     ap.add_argument("--hidden", type=int, default=d.hidden)
     ap.add_argument("--layers", type=int, default=d.layers)
     ap.add_argument("--seed", type=int, default=d.seed)
+    ap.add_argument("--features", type=int, choices=(1, 2), default=d.features,
+                    help="Merkmalsversion (1 = Objekte als Mittelpunkte, 2 = nächste Oberfläche + Ausdehnung)")
     ap.add_argument("--device", default="auto", help="auto | cuda | cpu")
     args = ap.parse_args()
 
@@ -52,7 +54,7 @@ def main() -> int:
     print(f"Datensatz {args.data.name}: {len(data.episodes)} Episoden, {len(data)} Schritte, Quellen: {', '.join(data.sources)}")
     cfg = PolicyConfig(horizon=args.horizon, exec_steps=args.exec_steps, head=args.head, hidden=args.hidden,
                        layers=args.layers, steps=args.steps, batch=args.batch, lr=args.lr, flow_steps=args.flow_steps,
-                       flow_temp=args.temp, seed=args.seed)  # fmt: skip
+                       flow_temp=args.temp, seed=args.seed, features=args.features)  # fmt: skip
     pol, _ = train_policy(data, cfg, args.device)
     out = args.out or DATA_DIR / "policies" / f"{args.data.name}.pt"
     print(f"Policy gespeichert: {pol.save(out)}")

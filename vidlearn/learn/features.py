@@ -6,6 +6,17 @@ Merkmale (objektzentriert, "bringe Objekt X zu Ziel G"), Positionen in m:
     Ziel − TCP (3) · Ziel − Objekt (3) · nächstes anderes Objekt − TCP (3)
 Bis auf tcp_pos ist alles verschiebungsinvariant (Szene als Ganzes verschoben → gleiche Merkmale).
 
+Version 2 (Option `PolicyConfig.features` = 2, `--features 2`): Objekte sind keine Punkte mehr. Der Nachbar ist das
+andere Objekt mit der nächsten *Oberfläche* (Quader mit Gierwinkel, halbe Kanten aus obs["object_half"]), sein Vektor
+zeigt vom TCP auf den nächsten Punkt dieser Oberfläche; dazu seine Ausdehnung (größere halbe Kante waagerecht, halbe
+Höhe). Grund: eine flache Unterlage von 20 × 14 cm, deren Rand 2 cm neben dem Greifer liegt, war für Version 1 (nur
+Mittelpunkte) 12 cm entfernt (TT15: Unterlage in 9 von 10 Läufen angestoßen). Die Ausdehnung des bewegten Objekts selbst
+fehlt bewusst: in der Simulation ist es immer ein 5-cm-Würfel (ein konstantes Merkmal würde bei anderen Werten nach der
+Normierung explodieren). Ohne obs["object_half"] (ältere Datensätze) gelten 5-cm-Würfel.
+Gemessen (05.12., Fähigkeitsdaten v6, 3 Seeds): Standardaufgaben gleich, Ausbeute in den Video-Szenen 69/64/52 % gegen
+73/66/54 % mit Version 1 (Training/T1–T23/Set B) – Unterlagen-Clips nicht besser (TT9 72 vs 60, T21 58 vs 65) → nicht
+Standard. Neue Policies nutzen Version 1.
+
 Aktion (5D, relativ zum aktuellen TCP): ΔPosition (3) · ΔGierwinkel (1) · Greifer (1). Ein Chunk aus H Aktionen
 ist auf denselben Zeitpunkt bezogen und wird als ee_abs ausgeführt (Ziel = TCP + Δ, Draufsicht-Orientierung).
 """
@@ -15,14 +26,21 @@ from __future__ import annotations
 import numpy as np
 
 from vidlearn.sim.ik import topdown_quat
+from vidlearn.sim.scene import CUBE_HALF
 
 FEATURE_NAMES = (
     "tcp_x", "tcp_y", "tcp_z", "tcp_sin", "tcp_cos", "width",
     "obj_dx", "obj_dy", "obj_dz", "obj_dyaw", "obj_z",
     "goal_dx", "goal_dy", "goal_dz", "goal_obj_dx", "goal_obj_dy", "goal_obj_dz",
     "other_dx", "other_dy", "other_dz",
-)  # fmt: skip
+)  # fmt: skip  (Version 1; in Version 2 zeigt other_* auf die nächste Oberfläche)
+FEATURE_NAMES_V2 = FEATURE_NAMES + ("other_hxy", "other_hz")
+FEATURES = 1  # Merkmalsversion neuer Policies (2 = Option; ältere Dateien ohne Angabe: 1)
 N_FEATURES = len(FEATURE_NAMES)
+
+
+def feature_names(version: int = FEATURES) -> tuple:
+    return FEATURE_NAMES_V2 if version >= 2 else FEATURE_NAMES
 ACTION_DIM = 5
 
 
@@ -43,8 +61,29 @@ def quat_yaw(q) -> np.ndarray:
     return np.arctan2(2 * (x * y + w * z), 1 - 2 * (y * y + z * z))
 
 
-def state_features(obs: dict, grounding, cubes) -> np.ndarray:
-    """Merkmale für eine Beobachtung (Arrays ohne Batch-Achse) oder einen Stapel (führende Achse N)."""
+def object_half(obs: dict, n_obj: int, n: int) -> np.ndarray:
+    """Halbe Kanten (N, K, 3) der Objekte; fehlt obs["object_half"], gelten 5-cm-Würfel."""
+    h = obs.get("object_half")
+    if h is None:
+        return np.full((n, n_obj, 3), CUBE_HALF)
+    h = np.asarray(h, float)
+    return np.broadcast_to(h if h.ndim == 3 else h[None], (n, n_obj, 3))
+
+
+def nearest_on_box(p: np.ndarray, centre: np.ndarray, yaw: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Nächster Punkt (N, K, 3) auf/in den Quadern (Mitte (N, K, 3), Gierwinkel (N, K), halbe Kanten (N, K, 3)) zum
+    Punkt p (N, 3). Liegt p im Quader, ist es p selbst (Abstand 0)."""
+    d = np.asarray(p, float)[:, None] - centre
+    c, s = np.cos(yaw), np.sin(yaw)
+    lx = np.clip(c * d[..., 0] + s * d[..., 1], -half[..., 0], half[..., 0])
+    ly = np.clip(-s * d[..., 0] + c * d[..., 1], -half[..., 1], half[..., 1])
+    lz = np.clip(d[..., 2], -half[..., 2], half[..., 2])
+    return centre + np.stack([c * lx - s * ly, s * lx + c * ly, lz], axis=-1)
+
+
+def state_features(obs: dict, grounding, cubes, version: int = 1) -> np.ndarray:
+    """Merkmale für eine Beobachtung (Arrays ohne Batch-Achse) oder einen Stapel (führende Achse N).
+    version 1: Nachbar = nächster Mittelpunkt (20 Merkmale); 2: nächste Oberfläche + Ausdehnung (22)."""
     single = np.ndim(obs["tcp_pos"]) == 1
     if single:
         obs = {k: np.asarray(v)[None] for k, v in obs.items() if not k.startswith("image_")}
@@ -57,17 +96,27 @@ def state_features(obs: dict, grounding, cubes) -> np.ndarray:
     oy = quat_yaw(poses[:, ti, 3:7])
     goal = grounding.goal_from_obs(obs, cubes)
     others = [j for j in range(poses.shape[1]) if j != ti]
-    if others:
+    # Ohne anderes Objekt (Einzelwürfel-Szene): Vektor 0 wie in Version 1, Ausdehnung eines Würfels. Die Fähigkeitsdaten
+    # haben immer einen Nachbarn, die halbe Höhe streut dort kaum (≈ 2,4 ± 0,35 cm) – 0 lag 6,7 σ daneben, und jede
+    # Einzelwürfel-Szene scheiterte (Ausbeute 0 statt 85–100 %).
+    ext = np.full((len(tcp), 2), CUBE_HALF)
+    if others and version >= 2:
+        half = object_half(obs, poses.shape[1], len(tcp))[:, others]
+        near = nearest_on_box(tcp, poses[:, others, :3], quat_yaw(poses[:, others, 3:7]), half)
+        k = np.argmin(np.linalg.norm(near - tcp[:, None], axis=2), axis=1)
+        idx = np.arange(len(tcp))
+        other = near[idx, k] - tcp
+        ext = np.column_stack([half[idx, k, :2].max(1), half[idx, k, 2]])
+    elif others:
         cand = poses[:, others, :3]
         k = np.argmin(np.linalg.norm(cand - tcp[:, None], axis=2), axis=1)
         other = cand[np.arange(len(tcp)), k] - tcp
     else:
         other = np.zeros_like(tcp)
-    f = np.column_stack([
-        tcp, np.sin(ty), np.cos(ty), 10.0 * width,
-        o - tcp, wrap_quarter(oy - ty), o[:, 2],
-        goal - tcp, goal - o, other,
-    ]).astype(np.float32)  # fmt: skip
+    cols = [tcp, np.sin(ty), np.cos(ty), 10.0 * width, o - tcp, wrap_quarter(oy - ty), o[:, 2], goal - tcp, goal - o, other]
+    if version >= 2:
+        cols.append(ext)
+    f = np.column_stack(cols).astype(np.float32)
     return f[0] if single else f
 
 

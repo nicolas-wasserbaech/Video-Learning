@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from vidlearn.learn.features import ACTION_DIM, chunk_to_actions, quat_yaw, state_features
+from vidlearn.learn.features import ACTION_DIM, FEATURES, chunk_to_actions, quat_yaw, state_features
 from vidlearn.task.grounding import Grounding
 
 HEADS = ("l1", "flow")
@@ -51,6 +51,7 @@ class PolicyConfig:
     flow_steps: int = 10  # Euler-Schritte beim Erzeugen eines Chunks (nur flow)
     flow_temp: float = 0.5  # Skalierung des Startrauschens beim Erzeugen (nur flow): 1 = volle Streuung, 0 = deterministisch
     seed: int = 0
+    features: int = FEATURES  # Merkmalsversion (features.py): 1 = Mittelpunkte, 2 = Oberflächen + Ausdehnung
 
 
 def _mlp(d_in: int, d_out: int, hidden: int, layers: int) -> nn.Sequential:
@@ -92,9 +93,13 @@ class FlowNet(nn.Module):
 
     @torch.no_grad()
     def sample(self, obs: torch.Tensor, steps: int = 10, generator: torch.Generator | None = None,
-               temp: float = 1.0) -> torch.Tensor:  # fmt: skip
-        """Chunk erzeugen: von Rauschen (t = 0, Streuung `temp`) entlang des Felds bis t = 1 integrieren (Euler)."""
-        a = temp * torch.randn(len(obs), self.act_dim, generator=generator, device="cpu").to(obs.device)
+               temp: float = 1.0, noise: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+        """Chunk erzeugen: von Rauschen (t = 0, Streuung `temp`) entlang des Felds bis t = 1 integrieren (Euler).
+        noise: Startrauschen vorgeben (N(0, 1), Form (N, act_dim)) statt aus `generator` ziehen – gleiches Rauschen für
+        mehrere Policies (Ensemble-Warnsignal); dieselben Werte wie aus dem Generator ergeben dieselbe Stichprobe."""
+        if noise is None:
+            noise = torch.randn(len(obs), self.act_dim, generator=generator, device="cpu")
+        a = temp * noise.to(obs.device)
         for k in range(steps):
             t = torch.full((len(obs),), k / steps, device=obs.device)
             a = a + self(a, t, obs) / steps
@@ -110,10 +115,10 @@ def build_model(cfg: PolicyConfig, in_dim: int) -> nn.Module:
     return ChunkMLP(in_dim, out, cfg.hidden, cfg.layers)
 
 
-def _forward_norm(model: nn.Module, cfg: PolicyConfig, xn: torch.Tensor, generator=None) -> torch.Tensor:
+def _forward_norm(model: nn.Module, cfg: PolicyConfig, xn: torch.Tensor, generator=None, noise=None) -> torch.Tensor:
     """Normierte Merkmale → normierte Chunks (flach)."""
     if cfg.head == "flow":
-        return model.sample(xn, cfg.flow_steps, generator, cfg.flow_temp)
+        return model.sample(xn, cfg.flow_steps, generator, cfg.flow_temp, noise)
     return model(xn)
 
 
@@ -130,13 +135,21 @@ class Policy:
     meta: dict = field(default_factory=dict)
 
     @torch.no_grad()
-    def predict(self, feats: np.ndarray, generator: torch.Generator | None = None) -> np.ndarray:
-        """(N, F) Merkmale → (N, H, 5) Aktions-Chunks (relativ zum TCP). flow: eine Stichprobe je Zeile."""
+    def predict(self, feats: np.ndarray, generator: torch.Generator | None = None,
+                noise: torch.Tensor | None = None) -> np.ndarray:  # fmt: skip
+        """(N, F) Merkmale → (N, H, 5) Aktions-Chunks (relativ zum TCP). flow: eine Stichprobe je Zeile (Startrauschen
+        aus `generator` oder vorgegeben über `noise`, siehe draw_noise)."""
         self.model.eval()
         dev = next(self.model.parameters()).device
         x = torch.as_tensor((np.asarray(feats, np.float32) - self.x_mean) / self.x_std, device=dev)
-        y = _forward_norm(self.model, self.cfg, x, generator).cpu().numpy().reshape(len(x), self.cfg.horizon, ACTION_DIM)
-        return y * self.y_std + self.y_mean
+        y = _forward_norm(self.model, self.cfg, x, generator, noise).cpu().numpy()
+        return y.reshape(len(x), self.cfg.horizon, ACTION_DIM) * self.y_std + self.y_mean
+
+    def draw_noise(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor | None:
+        """Startrauschen für n Zeilen genau so ziehen, wie predict es täte (flow); l1 braucht keins (None)."""
+        if self.cfg.head != "flow":
+            return None
+        return torch.randn(n, self.cfg.horizon * ACTION_DIM, generator=generator, device="cpu")
 
     def save(self, path: str | Path) -> Path:
         path = Path(path)
@@ -150,7 +163,7 @@ class Policy:
     @classmethod
     def load(cls, path: str | Path, device: str = "cpu") -> "Policy":
         d = torch.load(path, map_location=device, weights_only=False)
-        cfg = PolicyConfig(**{"head": "l1", **d["cfg"]})  # ältere Dateien ohne "head" wurden mit l1 trainiert
+        cfg = PolicyConfig(**{"head": "l1", "features": 1, **d["cfg"]})  # ältere Dateien: l1, Merkmale Version 1
         # (flow-Dateien ohne "flow_temp" stammen von vor der Temperatur, liefen mit 1,0 und erhalten jetzt den Standard)
         model = build_model(cfg, len(d["x_mean"])).to(device)
         model.load_state_dict(d["state_dict"])
@@ -221,7 +234,10 @@ def fit_arrays(x: np.ndarray, y: np.ndarray, episode: np.ndarray, cfg: PolicyCon
             if progress:
                 vs = f", Validierung {val:.4f}" if val is not None else ""
                 print(f"  Schritt {step}/{cfg.steps}: Verlust {run:.4f}{vs} ({time.time() - t0:.0f} s)", flush=True)
-    meta = {**(meta or {}), "samples": int(len(x)), "history": history, "device": dev}
+    from vidlearn.learn.ensemble import feature_range
+
+    meta = {**(meta or {}), "samples": int(len(x)), "history": history, "device": dev,
+            "x_range": feature_range(x[~is_val])}  # gesehener Merkmalsbereich (Eingangsprüfung des Warnsignals)
     pol = Policy(model.cpu(), cfg, x_mean.astype(np.float32), x_std.astype(np.float32), y_mean.astype(np.float32),
                  y_std.astype(np.float32), grounding, tuple(cubes), meta)  # fmt: skip
     return pol, history
@@ -231,7 +247,7 @@ def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", lo
                  progress: bool = True) -> tuple[Policy, list[dict]]:  # fmt: skip
     """BC-Training auf einem DemoData-Datensatz. Gibt (Policy, Verlauf) zurück."""
     cfg = cfg or PolicyConfig()
-    x, y = data.training_arrays(cfg.horizon)
+    x, y = data.training_arrays(cfg.horizon, cfg.features)
     meta = {"dataset": data.meta.get("name"), "sources": data.sources, "episodes": len(data.episodes)}
     return fit_arrays(x, y, data.episode, cfg, device, log_every, progress, data.grounding, data.cubes, meta)
 
@@ -258,7 +274,7 @@ class BCAgent:
 
     def act(self, obs) -> np.ndarray:
         if not self.queue:
-            f = state_features(obs, self.policy.grounding, self.policy.cubes)
+            f = state_features(obs, self.policy.grounding, self.policy.cubes, self.policy.cfg.features)
             chunk = self.policy.predict(f[None], self.generator)[0][: self.exec_steps]
             acts = chunk_to_actions(chunk, obs["tcp_pos"], float(quat_yaw(obs["tcp_quat"])))
             acts[:, 7] = (acts[:, 7] > 0.5).astype(float)  # Greifer eindeutig auf/zu

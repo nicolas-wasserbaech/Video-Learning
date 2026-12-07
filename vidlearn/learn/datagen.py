@@ -22,7 +22,7 @@ import numpy as np
 
 from vidlearn.learn.dataset import save_dataset
 from vidlearn.learn.features import quat_yaw
-from vidlearn.learn.segments import SourceDemo, source_from_trajectory, transfer
+from vidlearn.learn.segments import SourceDemo, _runs, source_from_trajectory, transfer, yaw_from_quat
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.ik import topdown_quat
 from vidlearn.sim.trajectory import Trajectory
@@ -53,6 +53,89 @@ def load_sources(paths) -> list[SourceDemo]:
     return [source_from_trajectory(Trajectory.load(p), name) for name, p in paths]
 
 
+STEP_SETTLE_S = 0.5  # so lange nach dem Loslassen gilt die Objektlage als Ablage (Objekt kommt zur Ruhe) [s]
+STEP_DISTURB = 0.01  # andere Objekte dürfen sich im Schritt höchstens so weit bewegen [m] (wie skills.MAX_DISTURB)
+
+
+def multistep_sources(paths) -> list[tuple[str, Path]]:
+    """Videobahnen mit Mehrschritt-Aufgabe (meta["task_desc"] mit ≥ 2 Schritten) – Kandidaten für Schritt-Quellen."""
+    out = []
+    for name, p in paths:
+        desc = Trajectory.load(p).meta.get("task_desc")
+        if desc and len(desc.get("steps", [])) >= 2:
+            out.append((name, p))
+    return out
+
+
+def step_sources_from_trajectory(traj: Trajectory, name: str) -> tuple[list[SourceDemo], list[str]]:
+    """Einzelne Schritte einer Mehrschritt-Videobahn als Bewegungsquellen (z. B. das Stapeln aus Video_16–20 – die
+    Einzelschritt-Videos zeigen kaum Würfel-auf-Würfel). Die Bahn wird in ihrer nachgestellten Szene abgespielt; Quelle
+    wird jeder Schritt, den sie der Reihe nach erreicht, ohne ein anderes Objekt zu verschieben (Auswahl wie bei den
+    Fähigkeitsdaten). Objekt- und Ablagelage stammen aus der Simulation (Stapelhöhe, Unterlage, Verschiebung durch
+    die Szenen-Entzerrung sind darin enthalten). Ausschnitt: vom Loslassen des vorigen bis zum Greifen des nächsten
+    Schritts. Gibt (Quellen, Hinweise je verworfenem Schritt) zurück."""
+    desc, scene = traj.meta.get("task_desc"), traj.meta.get("scene")
+    if not desc or not scene or len(desc.get("steps", [])) < 2:
+        return [], ["keine Mehrschritt-Bahn"]
+    if abs(traj.dt - 0.05) > 1e-9:  # Steuertakt der Simulation
+        traj = traj.resample(0.05)
+    a = traj.actions.astype(float)
+    runs = _runs(a[:, 7] > 0.5)
+    steps = desc["steps"]
+    if len(runs) != len(steps):
+        return [], [f"{len(runs)} Greifphasen für {len(steps)} Schritte"]
+    env = TabletopEnv(task=desc, control_mode="ee_abs", render_mode=None, max_steps=None)
+    env.reset(seed=0, options=scene)
+    n = len(env.task.scene.cubes)
+    seq = list(a) + [a[-1]] * int(round(1.0 / env.dt))  # wie pipeline.simulate: am Ende 1 s halten
+    pos, prog = [], []
+    for act in seq:
+        pos.append([env.task.cube_xyz(env.data, i) for i in range(n)])
+        prog.append(env.task.update_progress(env.data))
+        env.step(act)
+    pos.append([env.task.cube_xyz(env.data, i) for i in range(n)])
+    prog.append(env.task.update_progress(env.data))
+    env.close()
+    pos, prog = np.asarray(pos), np.asarray(prog)
+    yaw = np.unwrap([yaw_from_quat(q) for q in a[:, 3:7]])
+    settle = int(round(STEP_SETTLE_S / 0.05))
+    out, notes = [], []
+    for k, ((g, r), st) in enumerate(zip(runs, steps)):
+        w0 = runs[k - 1][1] if k else 0
+        w1 = runs[k + 1][0] if k + 1 < len(runs) else len(seq)
+        label = f"{name}#{k + 1}"
+        if prog[g] != k:
+            notes.append(f"{label}: Schritt war vor dem Greifen {'schon erreicht' if prog[g] > k else 'nicht an der Reihe'}")
+            continue
+        if prog[w1] <= k:
+            notes.append(f"{label}: Schritt in der nachgestellten Szene nicht erreicht")
+            continue
+        others = [i for i in range(n) if i != st["obj"]]
+        moved = np.abs(pos[w0:w1 + 1, others] - pos[w0, others]).max() if others else 0.0
+        if moved > STEP_DISTURB:
+            notes.append(f"{label}: anderes Objekt um {100 * moved:.1f} cm verschoben")
+            continue
+        obj = pos[g, st["obj"]]
+        place = pos[min(r + settle, w1), st["obj"]]
+        w1c = min(w1, len(a))  # gehaltene Endschritte gehören nicht zur Bahn
+        out.append(SourceDemo(label, 0.05, a[w0:w1c, :3].copy(), yaw[w0:w1c].copy(), a[w0:w1c, 7].copy(), obj.copy(),
+                              place.copy(), int(g - w0), int(min(r, w1c) - w0),
+                              {**traj.meta, "step": k, "goal": st["goal"]}))  # fmt: skip
+    return out, notes
+
+
+def load_step_sources(paths, verbose: bool = True) -> list[SourceDemo]:
+    """Schritt-Quellen aller Mehrschritt-Videobahnen (siehe step_sources_from_trajectory)."""
+    out = []
+    for name, p in paths:
+        srcs, notes = step_sources_from_trajectory(Trajectory.load(p), name)
+        out += srcs
+        if verbose:
+            kept = ", ".join(s.name.split("#")[1] for s in srcs) or "keiner"
+            print(f"  {name}: Schritte als Quelle: {kept}" + (f" ({'; '.join(notes)})" if notes else ""))
+    return out
+
+
 def make_jobs(kind: str, n_episodes: int, n_sources: int = 1, seed0: int = 0, sigma: float = 0.0, repeats: int = 1) -> list[dict]:
     """transfer/scripted: n_episodes Szenen (Seeds seed0…), Quellen reihum. replay: jede Quelle `repeats`-mal."""
     if kind == "replay":
@@ -65,7 +148,7 @@ def make_jobs(kind: str, n_episodes: int, n_sources: int = 1, seed0: int = 0, si
 def record_episode(env, actions: np.ndarray, yaw: np.ndarray, sigma: float = 0.0, rng=None, hold_steps: int = HOLD_STEPS) -> dict:
     """Bahn ausführen und Beobachtungen + geplante Ziele aufzeichnen (env muss zurückgesetzt sein)."""
     rng = rng or np.random.default_rng(0)
-    keys = ("tcp_pos", "tcp_quat", "gripper_width", "object_poses", "goal", "qpos")
+    keys = ("tcp_pos", "tcp_quat", "gripper_width", "object_poses", "goal", "qpos", "object_half")
     obs = env.unwrapped._get_obs()
     rec = {k: [] for k in keys}
     targets = []
