@@ -17,7 +17,7 @@ import numpy as np
 from vidlearn.learn.features import chunk_targets, quat_yaw, state_features
 from vidlearn.task.grounding import Grounding
 
-OBS_KEYS = ("tcp_pos", "tcp_quat", "gripper_width", "object_poses", "goal", "qpos")
+OBS_KEYS = ("tcp_pos", "tcp_quat", "gripper_width", "object_poses", "goal", "qpos", "object_half")
 
 
 @dataclass
@@ -59,9 +59,9 @@ class DemoData:
         meta = {**self.meta, "subset": {"sources": list(sources) if sources is not None else None, "max_episodes": max_episodes}}
         return DemoData({k: v[idx] for k, v in self.obs.items()}, self.target[idx], episode, eps, meta)
 
-    def training_arrays(self, horizon: int) -> tuple[np.ndarray, np.ndarray]:
-        """Merkmale (N, F) und Aktions-Chunks (N, H, 5)."""
-        x = state_features(self.obs, self.grounding, self.cubes)
+    def training_arrays(self, horizon: int, features: int = 1) -> tuple[np.ndarray, np.ndarray]:
+        """Merkmale (N, F) der Version `features` (features.py) und Aktions-Chunks (N, H, 5)."""
+        x = state_features(self.obs, self.grounding, self.cubes, features)
         starts = np.array([self.episodes[e]["start"] for e in self.episode])
         ends = np.array([self.episodes[e]["end"] for e in self.episode])
         y = chunk_targets(self.obs["tcp_pos"], quat_yaw(self.obs["tcp_quat"]), self.target, starts, ends, horizon)
@@ -72,12 +72,13 @@ def save_dataset(path: str | Path, episodes: list[dict], meta: dict) -> Path:
     """episodes: je Episode {"obs": {key: (T, …)}, "target": (T, 5), "source", "seed", …}."""
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    arrays: dict[str, list] = {f"obs_{k}": [] for k in OBS_KEYS}
+    keys = [k for k in OBS_KEYS if all(k in ep["obs"] for ep in episodes)]  # object_half fehlt in älteren Aufzeichnungen
+    arrays: dict[str, list] = {f"obs_{k}": [] for k in keys}
     targets, epi, step, info = [], [], [], []
     n = 0
     for k, ep in enumerate(episodes):
         t = len(ep["target"])
-        for key in OBS_KEYS:
+        for key in keys:
             arrays[f"obs_{key}"].append(np.asarray(ep["obs"][key], np.float32))
         targets.append(np.asarray(ep["target"], np.float32))
         epi.append(np.full(t, k, np.int32))

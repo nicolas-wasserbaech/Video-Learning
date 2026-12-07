@@ -648,7 +648,8 @@ T17 #1, T18 #1) sind große Tischgegenstände hinter dem Objekt („tray“ = Ti
   20261204_183450`, `…_190328`, `…_194255`): 81 / 67 / 56 % (vorher 81 / 67 / 58 % auf denselben Clips). Im Mittel gleich,
   aber Szenen mit einem Unterlagen-Quader fallen ab: TT9 98 → 62 %, TT15 17 → 0 %, T21 80 → 58 %, T1 97 → 82 %, TT11
   18 → 7 % (besser: T13 75 → 97 %, TT1 20 → 52 %). Die Skill-Policy kennt „auf“ nur als Würfel auf Würfel – nächster
-  Schritt dafür wären Skill-Daten mit Unterlagen-Quadern.
+  Schritt dafür wären Skill-Daten mit Unterlagen-Quadern (umgesetzt als Fähigkeitsdaten v6, 05.12.: in den
+  Video-Szenen kaum Wirkung, siehe Phase 3 „Ausbeute“).
 - **Neue Kennzahl „Bezug richtig“** (`evaluation.REF_TERMS`, `annotated_refs`, `ref_matches`): Bisher prüfte die
   Auswertung nur die Art der Relation. Jetzt wird zusätzlich der erkannte Bezugs-Gegenstand (Name des TaskSpec-Bezugs)
   mit dem annotierten verglichen, über eine kleine Zuordnung der deutschen Namen zu englischen Begriffen (Buch → book,
@@ -819,6 +820,22 @@ Objekt; Zustand (Objektposen) statt Bilder; Greifer senkrecht.
 .venv\Scripts\python scripts\run_multistep.py          # H4-Experiment → data/experiments/<zeit>/multistep.md (≈ 25 min)
 ```
 
+**Schneller messen, gleiche Zahlen** (06.12.): Experte und abgespielte Videobahn hängen nicht von der Policy ab; ihre
+Ergebnisse liegen in `data/eval_cache/` und werden wiederverwendet. Der Schlüssel enthält eine Prüfsumme über den
+Sim-Code, den Sequenzer, das Panda-Modell und die MuJoCo-/numpy-Version, die Bahn nach ihrem Inhalt, die Aufgabe, die
+Szene und die Seeds. Jede Änderung daran rechnet neu; `--kein-cache` rechnet immer neu. Die Arbeitsprozesse bleiben
+über alle Auswertungen bestehen (Windows startet sonst jeden neu, torch-Import 2–3 s), Standard sind 12 Prozesse (auf
+8 Kernen / 16 Threads: 8 / 12 / 14 Prozesse 32,6 / 24,4 / 23,0 s für dieselben 84 Episoden). Eine Episode endet nur
+früher, wenn ein nötiges Objekt vom Tisch gefallen ist – dann steht das Ergebnis fest (`sequencer._hopeless`). Ein
+Abbruch bei Stillstand der Policy fehlt bewusst: Eine Policy kann sich nach einer Pause noch fangen. Geprüft auf
+T1–T23 mit den v7-Policies: alle 5000 Episoden (Erfolg, erreichte Schritte, Schrittzahl) und die Ausbeute aller
+25 Videos gleich wie im alten Lauf; Laufzeit 34 → 19 min (Zwischenspeicher wird gefüllt) bzw. 14 min (aus dem
+Zwischenspeicher). Der Frühabbruch traf nur 1 von 5000 Episoden. `--nur-ausbeute` lässt die Auswertung auf
+Zufallsszenen weg – nur zur Vorprüfung, Gate-Läufe bleiben vollständig.
+Das Warnsignal (Uneinigkeit der drei Policies, siehe „Ausbeute“) wird nebenbei gemessen; abschalten mit
+`--kein-warnsignal`. Für T1–T23 und Set B gelten die Schwellen des Trainingslaufs:
+`--warn-kalibrierung data\experiments\<trainingslauf>\warnsignal.json`.
+
 **Prompt für mehrere Objekte:** Verschiedenartige Objekte (Würfel und Röhrchen) brauchen je eine Gruppe im Prompt,
 mit `/` getrennt – ohne `/` sucht YOLOE nur nach den Begriffen der einen Gruppe, das Röhrchen wird dann gar nicht
 erkannt. Gleichartige Objekte (zwei Würfel) findet auch ein einzelner Prompt (`--objects auto`, Standard);
@@ -883,8 +900,13 @@ End-zu-End-Frage; die abgespielte Videobahn zeigt nur, ob Verstehen und Bahnumse
 | v2 (25.11., alte Quellbahnen) | 77 % | 56 % | 73 % | 81 % | – | 21 % | – |
 | v3: neue Quellbahnen + Rückzug-Varianten (`…/20261126_215356`) | 77 % | 52 % | 73 % | 60 % | 34 % | 12 % | 47 % / 10 von 21 |
 | v3 ohne Varianten (Vergleich) | 80 % | 50 % | 69 % | 63 % | 41 % | 14 % | – |
-| **v4: + kurze Versätze** (`…/20261127_185012`, Standard) | 67 % | 37 % | 64 % | 58 % | 33 % | 16 % | **81 % / 17 von 21** |
+| **v4: + kurze Versätze** (`…/20261127_185012`, beste vorhandene Policies) | 67 % | 37 % | 64 % | 58 % | 33 % | 16 % | **81 % / 17 von 21** |
 | v4 mit 3600 statt 2400 Episoden (`…/20261127_192819`) | 68 % | 43 % | 64 % | 63 % | 35 % | 15 % | 80 % / 17 von 21 |
+| v4-Rezept auf heutigen Quellbahnen („v4n“, 05.12., `…/20261205_133420`) | 55 % | 24 % | 59 % | 52 % | 32 % | 12 % | 70 % / 17 von 23 |
+| v5: Unterlagen *statt* 35 % der Aufträge (`…/20261204_220228`) | 56 % | 24 % | 64 % | 61 % | 31 % | 13 % | 71 % / 17 von 23 |
+| v6: Unterlagen zusätzlich (`…/20261205_152346`) | 56 % | 31 % | 64 % | 56 % | 29 % | 12 % | 73 % / 16 von 23 |
+| v6 mit Merkmalen v2 (`…/20261205_114717`, Ausbeute `…/20261205_164921`) | 49 % | 27 % | 64 % | 55 % | 30 % | 11 % | 69 % / 15 von 23 |
+| **v7: + Schritte der Mehrschritt-Videos als Quellen** (`…/20261206_132852`, Standard-Rezept) | 70 % | 51 % | 68 % | 76 % | 57 % | 23 % | **76 % / 21 von 23** |
 
 - **Rückzug-Varianten** (Datenmaschine probiert abgewandelte Rückzüge und behält nur, was ohne Verschieben gelingt):
   nur 24 von 282 verschobenen „neben“-Szenen gerettet, kein messbarer Effekt – das Verschieben entsteht meist nicht
@@ -900,6 +922,71 @@ End-zu-End-Frage; die abgespielte Videobahn zeigt nur, ob Verstehen und Bahnumse
 - **Offen:** „dicht neben X“ (T1-artig) bleibt bei ≈ 35 % – die gelernte Policy vermeidet das Wegschieben noch nicht
   zuverlässig (Weg: RL mit Belohnung aus der TaskSpec, Meilenstein 3.4); Video_16 (20 %), Video_1_Figure (25 %),
   Video_9 (33 %) und Video_18 (0 %, Videobahn scheitert schon) in ihrer eigenen Szene.
+- **Unterlagen-Quader (v5/v6, 04./05.12.):** Fähigkeitsdaten v6 (`skills.SKILL_DATA_VERSION` 6, `phase3_skill6_<n>`):
+  zu den n v4-Aufträgen (unverändert, gleiche Seeds) kommen `P_PLATFORM` 0,35 × n Aufträge mit einer Unterlage (Quader,
+  halbe Kanten 3,5–10 cm, halbe Höhe 1–2,5 cm): auf die Unterlage, auf einen Würfel auf der Unterlage, Zielscheibe bzw.
+  „neben“ mit Unterlage daneben. Neue Standardaufgaben „auf Unterlage“ (v6 89 %), „auf Unterlage, dann frei“ (71 %),
+  „Turm auf Unterlage“ (55 %). Ausbeute Training / T1–T23 / Set B: v4n 70 / 65 / 51 %, **v6 73 / 66 / 54 %**
+  (T1–T23 `…/20261205_160108`, Set B `…/20261205_182731`), v5 71 / 65 / 54 %. Die Szenen mit Unterlage (Video_10, T1,
+  T13, T21, TT9, TT11, TT15) ändern sich im Mittel kaum (v4n 90 / 79 / 20 %, v6 97 / 79 / 23 %): Die Policy schafft
+  „auf Unterlage“ in Zufallsszenen schon ohne Unterlagen-Daten zu 86 %; in den Video-Szenen scheitert sie an anderem
+  (TT9 Zögern und flackernder Greifer beim Greifen, TT15 schwebt der zweite Würfel über der Zielscheibe neben dem
+  Würfel auf der Unterlage, TT11 ist schon im Verstehen falsch).
+- **Merkmale Version 2** (Option `--features 2`, `PolicyConfig.features`; `features.py`): Der Nachbar ist die nächste
+  *Oberfläche* (gedrehter Quader) statt des nächsten Mittelpunkts, dazu seine Ausdehnung; die Simulation liefert die
+  Objektmaße als Beobachtung `object_half`, Datensätze zeichnen sie auf. Standardaufgaben gleich, Ausbeute 69 / 64 /
+  52 % gegen 73 / 66 / 54 % mit Version 1 (TT9 72 statt 60 %, aber T21 58 statt 65 %, TT1 22 statt 52 %) → nicht
+  Standard. Lehre aus dem ersten Lauf: In Einzelwürfel-Szenen gibt es keinen Nachbarn; die Ausdehnung 0 lag 6,7
+  Standardabweichungen außerhalb der Trainingsdaten (dort immer ein Nachbar), jede Einzelwürfel-Szene scheiterte –
+  jetzt gelten Würfelmaße.
+- **Quellbahnen kosten ≈ 10 Punkte:** Alle Fassungen auf heutigen Quellbahnen liegen unter den Policies v4 vom 27.11.
+  (81 / 67 / 56 % auf denselben Szenen), vor allem in Stapel-Clips (Video_19 85 → 28–42 %, Video_16 43 → 10–17 %,
+  Video_17 77 → 42–48 %, Video_20 85 → 43–57 %). Die Quellen unterscheiden sich: Video_20 (damals als Einzelschritt
+  erkannt) fällt heraus, seit es richtig als Mehrschritt-Video erkannt wird, Video_12 kam dazu, die übrigen Bahnen
+  änderten sich mit Verfolgung 2.0 / Teil F/G. Naheliegender Hebel: die einzelnen Schritte der Mehrschritt-Videos als
+  Bewegungsquellen nutzen.
+- **Schritte der Mehrschritt-Videos als Quellen (v7, 06.12., Standard):** Fähigkeitsdaten v7
+  (`skills.SKILL_DATA_VERSION` 7, `phase3_skill7_<n>`, `skills.STEP_SOURCES`). `datagen.multistep_sources` spielt die
+  Videobahn jedes Mehrschritt-Videos in ihrer nachgestellten Szene ab und schneidet je Schritt ein Fenster heraus (vom
+  vorherigen Ablegen bis zum nächsten Greifen). Ein Schritt wird Bewegungsquelle, wenn er vor dem Greifen noch nicht
+  und danach erreicht ist und dabei kein anderes Objekt um mehr als 1 cm verschoben wurde. Aus `data/from_video` sind
+  das 9 Schritte (Video_16 #2, Video_17 #2, Video_18 #3, Video_19 #1–3, Video_20 #1–3); `--no-step-sources` schaltet
+  sie ab. Ausbeute Training / T1–T23 / Set B 73 / 66 / 54 → **76 / 68 / 54 %** (Videos ≥ 50 %: 16 → 21, 17 → 20,
+  9 → 9; T1–T23 `…/20261206_141142`, Set B `…/20261206_144608`; Set B −0,3 Punkte bei einer Seed-Streuung von 47–64 %).
+  Stapel-Clips Training 31 → 46 %, T1–T23 17 → 42 % (T18 22 → 65 %), TT10 48 → 77 %; Standardaufgaben 2er-Stapel
+  56 → 70, Turm 31 → 51, neben X 56 → 76, dicht neben X 29 → 57 %. Damit ist der Rückstand auf die Policies vom 27.11.
+  (81 / 67 / 56 %) im Training halbiert und auf T1–T23 aufgeholt. **Kosten:** Die Aufträge verteilen sich gleichmäßig
+  auf jetzt 24 Quellen, die Einzelschritt-Videos stellen 1391 statt 2350 Episoden (die Schritt-Quellen 1142 von 2533).
+  Eine der drei Policies (Seed 0) bleibt in Szenen mit sehr kurzem Weg (Würfel 4–5 cm neben dem Ziel) am Würfel stehen
+  und greift nie: Video_13 15 %, Video_30Grad 45 %, T3 40 %, TT12 15 %, während die Seeds 1 und 2 dort 60–100 %
+  schaffen. Hebel dafür: die Aufträge nach Art statt nach Quelle verteilen. (Das Ensemble-Warnsignal erkennt diesen
+  Stillstand nicht – die drei Policies sind sich dort einig, siehe unten.)
+- **Warnsignal: Uneinigkeit der Policies (06.12., `vidlearn/learn/ensemble.py`, Standard in `run_multistep.py`).**
+  - **Messung:** Bei jeder Neuplanung bekommen die beiden anderen Policies desselben Laufs dieselben Merkmale und
+    dasselbe Startrauschen wie die ausgeführte. Gemessen wird, wie weit ihre Pläne über die nächsten 8 Schritte
+    auseinanderliegen (cm, relativ zur Planweite, Greifer). Eine Eingangsprüfung misst, wie weit ein Merkmal außerhalb
+    des in den Trainingsdaten gesehenen Bereichs liegt.
+  - **Verhalten unverändert:** Alle 15 500 Episoden und alle Ausbeuten auf den drei Sets sind gleich wie ohne Signal.
+    Die Messung kostet etwa 25–35 % Rechenzeit, `--kein-warnsignal` schaltet sie ab.
+  - **Schwellen:** 95-%-Quantil in gelungenen Episoden auf Zufallsszenen, gespeichert in `warnsignal.json`; andere
+    Sets übernehmen sie mit `--warn-kalibrierung`.
+  - **Ergebnis** (Policies v7; Kalibrierung `data/experiments/20261206_170846`, T1–T23 `…_173419`, Set B `…_175823`,
+    Auswertung in `data/experiments/20261206_170846/warnsignal_auswertung.md`):
+    - Die Uneinigkeit relativ zur Planweite trennt Fehlschläge von Erfolgen mit einer AUC von 0,83–0,90, auf allen
+      Sets, in Zufalls- wie Video-Szenen.
+    - 3–10 % der Erfolge bekommen eine Warnung. Etwa vier von fünf Warnungen gehen einem Fehlschlag voraus, aber nur
+      30–53 % der Fehlschläge werden erfasst.
+    - Die Uneinigkeit vor dem ersten Schritt sagt nichts voraus.
+  - **Grenze:** Der Stillstand von Seed 0 bei kurzen Wegen bleibt ohne Warnung (Video_13: Erfolg 15 %, gewarnt 0 %).
+    - Alle drei Policies wollen dort schweben – ein gemeinsam gelernter Fehler.
+    - Auch der Abstand zu den nächsten Trainingslagen erkennt ihn nicht: AUC 0,51. Einzelwürfel-Szenen sind als Ganzes
+      neu, denn die Fähigkeitsdaten haben immer einen Nachbarn.
+    - Dafür bräuchte es ein Fortschrittsmaß.
+  - **Gegenprobe:** Der alte Einzelwürfel-Fehler der Merkmale v2 (Ausdehnung 0, 0–10 % Erfolg) wird in 70–80 % der
+    Episoden gewarnt, mit korrekten Merkmalen in 0–10 %.
+  - Was bei einer Warnung geschehen soll, ist bewusst nicht festgelegt: Das Signal misst nur. Nächste Schritte:
+    Fähigkeitsdaten gezielt dort erzeugen, wo die Policies uneinig sind, oder in der Simulation messen, ob
+    Langsamer-Fahren bei einer Warnung hilft.
 
 - **H4 bestätigt (mit Abstand zur Obergrenze):** Aus den Videos entstehen neue Mehrschritt-Aufgaben – ohne
   Aufgabencode, ohne Mehrschritt-Demos und ohne neues Training; die Videobahn selbst passt nur zur Szene des Videos.

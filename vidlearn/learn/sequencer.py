@@ -13,8 +13,13 @@ neue TaskSpec, aber keinen neuen Code und kein neues Training (Hypothese H4).
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import itertools
+import json
 import os
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 
 import numpy as np
 
@@ -27,6 +32,10 @@ from vidlearn.sim.tasks import SpecTask, spec_task_desc
 ZONE_TOL, ON_TOL, Z_TOL = SpecTask.zone_tol, SpecTask.on_tol, 0.01
 OPEN_WIDTH = 0.07  # Greifer gilt als geöffnet (Objekt losgelassen) ab dieser Öffnung [m]
 LIFT_CLEAR = 0.08  # Policy: beim Schrittwechsel so weit über die Ablageposition senkrecht abheben [m]
+# Auswertung (nur Messen, kein Roboterverhalten):
+FALLEN_Z = -0.5  # Objekt unter dem Tisch (Boden bei −0,75 m, unerreichbar) → Schritt kann nie mehr gelingen [m]
+EVAL_WORKERS = 12  # höchstens so viele Arbeitsprozesse (und höchstens Kerne − 2); 8/12/14 auf 16 Threads: 0,63/0,47/0,45 ms je Schritt
+CACHE_KINDS = ("seq_scripted", "replay")  # Agenten ohne gelernte Policy: Ergebnis hängt nur von Code und Aufgabe ab
 
 
 # ---------------------------------------------------------------------------------------------- Grounding
@@ -122,7 +131,8 @@ class SequenceAgent:
         self.skill, self.policy = skill, policy
         self.name = f"seq_{skill}"
         self.queue: list[np.ndarray] = []
-        self.k = 0
+        self.k, self.t = 0, 0
+        self.monitor = None  # ensemble.EnsembleMonitor: Warnsignal messen (nur bei "bc"; Verhalten unverändert)
         if policy is not None:
             import torch
 
@@ -140,11 +150,13 @@ class SequenceAgent:
         self.zones = env.task.zones.copy()
         self.cubes = env.task.scene.cubes
         self.env = env
-        self.k, self.queue = 0, []
+        self.k, self.t, self.queue = 0, 0, []
         if self.policy is not None:
             from vidlearn.learn.policy import _scene_seed
 
             self.generator.manual_seed(_scene_seed(obs))
+        if self.monitor is not None:
+            self.monitor.reset()
 
     def _advance(self, obs) -> None:
         # Policy: erst weiter, wenn losgelassen. Direkt danach steht der TCP tief neben dem abgelegten Objekt – kein
@@ -170,6 +182,7 @@ class SequenceAgent:
         return list(acts)
 
     def act(self, obs) -> np.ndarray:
+        self.t += 1
         self._advance(obs)
         finished = self.k == len(self.steps) - 1 and step_done_obs(obs, self.steps[self.k], self.zones)
         if not self.queue and self.skill == "scripted" and finished and hasattr(self, "last"):
@@ -178,8 +191,12 @@ class SequenceAgent:
             step = self.steps[self.k]
             goal = StepGoal(step, self.zones)
             if self.skill == "bc":
-                f = state_features(obs, goal, self.cubes)
-                chunk = self.policy.predict(f[None], self.generator)[0][: self.policy.cfg.exec_steps]
+                if self.monitor is None:
+                    f = state_features(obs, goal, self.cubes, self.policy.cfg.features)
+                    chunk = self.policy.predict(f[None], self.generator)[0][: self.policy.cfg.exec_steps]
+                else:  # gleicher Plan, nebenbei die Uneinigkeit der übrigen Policies messen
+                    chunk = self.monitor.plan(self.policy, lambda v: state_features(obs, goal, self.cubes, v),
+                                              self.generator, self.t - 1)[: self.policy.cfg.exec_steps]  # fmt: skip
                 acts = chunk_to_actions(chunk, obs["tcp_pos"], float(quat_yaw(obs["tcp_quat"])))
                 acts[:, 7] = (acts[:, 7] > 0.5).astype(float)
             else:
@@ -214,7 +231,9 @@ class TrajectoryAgent:
 
 
 def make_seq_agent(spec: dict):
-    """{"kind": "seq_bc", "path": …, ["flow_temp": …]} | {"kind": "seq_scripted"} | {"kind": "replay", "path": npz}"""
+    """{"kind": "seq_bc", "path": …, ["flow_temp": …], ["ensemble": [Pfade aller Policies des Laufs]],
+    ["ood_range": JSON mit dem Merkmalsbereich]} | {"kind": "seq_scripted"} | {"kind": "replay", "path": npz}. Mit
+    "ensemble" wird nebenbei das Warnsignal gemessen (ensemble.EnsembleMonitor; Episoden bekommen "warn")."""
     kind = spec["kind"]
     if kind == "seq_bc":
         from vidlearn.learn.policy import Policy
@@ -222,7 +241,15 @@ def make_seq_agent(spec: dict):
         pol = Policy.load(spec["path"])
         if spec.get("flow_temp") is not None:
             pol.cfg.flow_temp = float(spec["flow_temp"])
-        return SequenceAgent("bc", pol)
+        agent = SequenceAgent("bc", pol)
+        if spec.get("ensemble"):
+            from vidlearn.learn.ensemble import load_monitor
+
+            agent.monitor = load_monitor(spec["path"], spec["ensemble"], spec.get("ood_range"))
+            if agent.monitor is not None and spec.get("flow_temp") is not None:
+                for q in agent.monitor.others:
+                    q.cfg.flow_temp = float(spec["flow_temp"])
+        return agent
     if kind == "seq_bc_res":  # Fähigkeit + gelernte Korrektur (learn/rl.py)
         from vidlearn.learn.rl import load_residual_agent
 
@@ -248,24 +275,55 @@ def jitter_scene(scene: dict, seed: int, xy: float = 0.01, yaw: float = 0.1) -> 
     return {**scene, "cubes": cubes}
 
 
-def run_spec_episode(env, agent, seed: int, max_steps: int, hold: int = 20, scene: dict | None = None) -> dict:
+def _hopeless(env) -> str | None:
+    """Exakter Frühabbruch: nur, wenn sich das Ergebnis der Episode (Erfolg, erreichte Schritte) nicht mehr ändern kann –
+    das Objekt des aktuellen Schritts (bei "auf" auch sein Bezug) liegt unter dem Tisch. Der Boden ist 0,75 m tiefer und
+    für den Arm unerreichbar; Schritte zählen nur der Reihe nach, also bleibt der Fortschritt stehen. Eine Regel über das
+    Messen, nicht über das Verhalten des Roboters. (Ein "alles steht still"-Abbruch für zu Ende gespielte Videobahnen
+    greift nicht: der Arm schwingt danach dauerhaft leicht, Gelenk 6/7 ≈ 0,1 rad/s – die Videobahn spart stattdessen der
+    Zwischenspeicher ein. Ein Stillstand-Abbruch für die Policy wäre nicht exakt und fehlt deshalb bewusst.)"""
+    task, data = env.task, env.data
+    k = task.progress
+    if k < len(task.steps):
+        obj, kind, ref = task.steps[k]
+        if task.cube_xyz(data, obj)[2] < FALLEN_Z or (kind == "on" and task.cube_xyz(data, ref)[2] < FALLEN_Z):
+            return "gefallen"
+    return None
+
+
+def run_spec_episode(env, agent, seed: int, max_steps: int, hold: int = 20, scene: dict | None = None,
+                     early_stop: bool = True) -> dict:  # fmt: skip
     obs, info = env.reset(seed=seed, options=jitter_scene(scene, seed) if scene else None)
     agent.reset(env, obs)
-    streak, steps = 0, 0
+    streak, steps, stop = 0, 0, None
     for t in range(max_steps):
         obs, _, _, _, info = env.step(agent.act(obs))
         steps = t + 1
         streak = streak + 1 if info["is_success"] else 0
         if streak >= hold:
             break
-    return {"seed": int(seed), "success": streak >= hold or bool(info["is_success"]), "steps": steps,
-            "steps_done": int(env.task.progress)}  # fmt: skip
+        if early_stop and streak == 0:
+            stop = _hopeless(env)
+            if stop:
+                break
+    out = {"seed": int(seed), "success": streak >= hold or bool(info["is_success"]), "steps": steps,
+           "steps_done": int(env.task.progress)}  # fmt: skip
+    if stop:
+        out["abbruch"] = stop
+    if getattr(agent, "monitor", None) is not None:
+        out["warn"] = agent.monitor.summary()
+    return out
 
 
+# Arbeitsprozesse bleiben über alle Aufrufe bestehen (Windows startet jeden neu: torch-Import ≈ 2–3 s, bei 8 Prozessen
+# und ~75 Aufrufen je Ausbeute-Lauf mehrere Minuten). Umgebung und Agent werden trotzdem je Aufruf frisch gebaut (Schlüssel
+# je Aufruf) – genau wie vorher mit dem Initialisierer, nur ohne neuen Prozess.
 _S: dict = {}
+_POOL: dict = {}
+_CALLS = itertools.count()
 
 
-def _sinit(desc: dict, agent_spec: dict, max_steps: int, scene: dict | None = None) -> None:
+def _sinit(desc: dict, agent_spec: dict, max_steps: int, scene: dict | None = None, early_stop: bool = True) -> None:
     import torch
 
     torch.set_num_threads(1)
@@ -273,30 +331,119 @@ def _sinit(desc: dict, agent_spec: dict, max_steps: int, scene: dict | None = No
     _S["agent"] = make_seq_agent(agent_spec)
     _S["max_steps"] = max_steps
     _S["scene"] = scene
+    _S["early_stop"] = early_stop
 
 
 def _srun(seed: int) -> dict:
-    return run_spec_episode(_S["env"], _S["agent"], seed, _S["max_steps"], scene=_S.get("scene"))
+    return run_spec_episode(_S["env"], _S["agent"], seed, _S["max_steps"], scene=_S.get("scene"),
+                            early_stop=_S.get("early_stop", True))  # fmt: skip
+
+
+def _worker_start() -> None:
+    import torch
+
+    torch.set_num_threads(1)
+
+
+def _sjob(job: tuple) -> dict:
+    key, args, seed = job
+    if _S.get("key") != key:
+        _sinit(*args)
+        _S["key"] = key
+    return _srun(seed)
+
+
+def _pool(workers: int) -> ProcessPoolExecutor:
+    ex = _POOL.get("ex")
+    if ex is None or _POOL.get("workers") != workers:
+        if ex is not None:
+            ex.shutdown(cancel_futures=True)
+        ex = ProcessPoolExecutor(max_workers=workers, initializer=_worker_start)
+        _POOL.update(ex=ex, workers=workers)
+    return ex
+
+
+def close_pool() -> None:
+    ex = _POOL.pop("ex", None)
+    if ex is not None:
+        ex.shutdown(cancel_futures=True)
+
+
+def default_workers() -> int:
+    return max(1, min(EVAL_WORKERS, (os.cpu_count() or 2) - 2))
+
+
+@functools.lru_cache(maxsize=1)
+def sim_code_hash() -> str:
+    """Prüfsumme über alles, was das Ergebnis Policy-unabhängiger Läufe bestimmt: Sim-Code, Sequenzer, Panda-Modell,
+    MuJoCo-/numpy-Version. Jede Änderung (auch an Kommentaren) macht den Zwischenspeicher ungültig."""
+    import mujoco
+
+    from vidlearn.paths import PANDA_XML
+
+    h = hashlib.sha256()
+    for f in sorted((Path(__file__).resolve().parents[1] / "sim").glob("*.py")) + [Path(__file__).resolve()]:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    if PANDA_XML.exists():
+        h.update(PANDA_XML.read_bytes())
+    h.update(f"{mujoco.__version__} {np.__version__}".encode())
+    return h.hexdigest()
+
+
+def _cache_key(agent_spec: dict, desc: dict, n: int, seed0: int, max_steps: int, scene, early_stop: bool) -> str:
+    spec = dict(agent_spec)
+    if spec.get("path"):  # Videobahn: Inhalt zählt, nicht der Dateiname
+        spec["path"] = hashlib.sha256(Path(spec["path"]).read_bytes()).hexdigest()
+    blob = json.dumps({"code": sim_code_hash(), "agent": spec, "desc": desc, "n": n, "seed0": seed0,
+                       "max_steps": max_steps, "scene": scene, "early_stop": early_stop},
+                      sort_keys=True, default=lambda o: np.asarray(o).tolist())  # fmt: skip
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
 def evaluate_spec(name: str, agent_spec: dict, desc: dict, n: int = 100, seed0: int = 10000, workers: int | None = None,
-                  max_steps: int | None = None, scene: dict | None = None):  # fmt: skip
+                  max_steps: int | None = None, scene: dict | None = None, cache_dir: str | Path | None = None,
+                  early_stop: bool = True):  # fmt: skip
     """Agent auf n ungesehenen, zufälligen Szenen der Mehrschritt-Aufgabe `desc` (parallel). Mit `scene` (nachgestellte
-    Video-Szene, reset-Optionen) stattdessen n leicht verrauschte Fassungen dieser Szene (jitter_scene)."""
+    Video-Szene, reset-Optionen) stattdessen n leicht verrauschte Fassungen dieser Szene (jitter_scene).
+    cache_dir: Ergebnisse Policy-unabhängiger Agenten (Experte, Videobahn – CACHE_KINDS) dort ablegen bzw. wiederverwenden;
+    Schlüssel = Agent (Bahn nach Inhalt), Aufgabe, Szene, Seeds, Schrittgrenze, sim_code_hash(). Der Lauf ist
+    deterministisch je Seed, das gespeicherte Ergebnis also dasselbe wie ein neuer Lauf.
+    early_stop: Episoden exakt früher beenden, wenn ein nötiges Objekt vom Tisch gefallen ist (_hopeless); Erfolg und
+    erreichte Schritte bleiben gleich."""
     from vidlearn.learn.evaluate import EvalResult, wilson
 
     max_steps = max_steps or 250 * len(desc["steps"])
-    workers = workers or max(1, min(8, (os.cpu_count() or 2) - 2))
+    workers = workers or default_workers()
+    cache = None
+    if cache_dir is not None and agent_spec.get("kind") in CACHE_KINDS:
+        cache = Path(cache_dir) / f"{_cache_key(agent_spec, desc, n, seed0, max_steps, scene, early_stop)}.json"
+        if cache.exists():
+            d = json.loads(cache.read_text(encoding="utf-8"))
+            d["ci"] = tuple(d["ci"])
+            return EvalResult(name=name, **{k: v for k, v in d.items() if k != "name"})
     seeds = [seed0 + i for i in range(n)]
+    args = (desc, agent_spec, max_steps, scene, early_stop)
     if workers == 1:
-        _sinit(desc, agent_spec, max_steps, scene)
+        _sinit(*args)
+        _S["key"] = None
         eps = [_srun(s) for s in seeds]
     else:
-        with ProcessPoolExecutor(max_workers=workers, initializer=_sinit, initargs=(desc, agent_spec, max_steps, scene)) as ex:
-            eps = list(ex.map(_srun, seeds, chunksize=2))
+        key = (os.getpid(), next(_CALLS))
+        try:
+            eps = list(_pool(workers).map(_sjob, [(key, args, s) for s in seeds], chunksize=1))
+        except BaseException:
+            close_pool()  # abgebrochener oder kaputter Pool: beim nächsten Aufruf neu starten
+            raise
     k = sum(e["success"] for e in eps)
     steps = [e["steps"] for e in eps if e["success"]]
-    return EvalResult(name, "spec", "none", n, k, k / n, wilson(k, n), float(np.mean(steps)) if steps else None, eps)
+    res = EvalResult(name, "spec", "none", n, k, k / n, wilson(k, n), float(np.mean(steps)) if steps else None, eps)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(res.to_dict(), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cache)
+    return res
 
 
 def video_scene_task(traj) -> tuple[dict, dict] | None:
@@ -324,7 +471,7 @@ def train_skill(datasets, cfg, device: str = "auto", progress: bool = True):
 
     xs, ys, eps, off = [], [], [], 0
     for d in datasets:
-        x, y = d.training_arrays(cfg.horizon)
+        x, y = d.training_arrays(cfg.horizon, cfg.features)
         xs.append(x)
         ys.append(y)
         eps.append(d.episode + off)

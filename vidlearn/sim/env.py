@@ -116,6 +116,9 @@ class TabletopEnv(gym.Env):
         }
         if self.task.scene.cubes:
             obs["object_poses"] = spaces.Box(-inf, inf, (len(self.task.scene.cubes), 7), np.float32)
+            # halbe Kanten je Objekt (5-cm-Würfel oder Quader aus SceneConfig.sizes) – fest je Aufgabe
+            self._object_half = np.array([self.task.scene.half(i) for i in range(len(self.task.scene.cubes))], np.float32)
+            obs["object_half"] = spaces.Box(0.0, 1.0, self._object_half.shape, np.float32)  # halbe Kanten in m
         if image_obs:
             h, w = image_size
             for cam in self.image_cameras:
@@ -253,6 +256,7 @@ class TabletopEnv(gym.Env):
             obs["object_poses"] = np.stack(
                 [d.qpos[self.task.cube_qadr[c] : self.task.cube_qadr[c] + 7] for c in self.task.scene.cubes]
             ).astype(np.float32)
+            obs["object_half"] = self._object_half.copy()
         if self.image_obs:
             for cam in self.image_cameras:
                 obs[f"image_{cam}"] = self.render_rgb(cam, self.image_size, overlay=False)

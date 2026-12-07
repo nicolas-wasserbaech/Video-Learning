@@ -21,10 +21,15 @@ import numpy as np
 import torch
 from torch import nn
 
-from vidlearn.learn.features import state_features
+from vidlearn.learn.features import feature_names, state_features
 
 RES_SCALE = 0.015  # größte Korrektur der TCP-Position je Steuerschritt [m]
-OBS_DIM = 23  # 20 Zustandsmerkmale der Fähigkeit + geplanter Versatz der Basis-Policy (3)
+OBS_DIM = 23  # 20 Zustandsmerkmale der Fähigkeit (Version 1) + geplanter Versatz der Basis-Policy (3)
+
+
+def obs_dim(policy) -> int:
+    """Länge von residual_obs für eine Fähigkeits-Policy (hängt von ihrer Merkmalsversion ab)."""
+    return len(feature_names(policy.cfg.features)) + 3
 MAX_STEPS = 300
 W_PROGRESS, W_SUCCESS, W_DISTURB, W_TIME = 1.0, 3.0, 30.0, 0.002  # Belohnung: je Schritt, Erfolg, je m Verschieben, Zeit
 # v2 (nach 20261129_202107: unter Erkundungsrauschen σ ≈ 0,3 lernte die Korrektur eine Verschiebung, die ohne Rauschen
@@ -55,7 +60,7 @@ def residual_obs(obs: dict, base, action: np.ndarray) -> np.ndarray:
     from vidlearn.learn.sequencer import StepGoal
 
     goal = StepGoal(base.steps[base.k], base.zones)
-    f = state_features(obs, goal, base.cubes)
+    f = state_features(obs, goal, base.cubes, base.policy.cfg.features)
     return np.concatenate([f, np.asarray(action[:3], np.float32) - np.asarray(obs["tcp_pos"], np.float32)]).astype(np.float32)
 
 
@@ -104,9 +109,10 @@ class ResidualAgent:
 def load_residual_agent(policy_path, residual_path) -> ResidualAgent:
     from vidlearn.learn.sequencer import make_seq_agent
 
-    net = ResidualNet()
+    base = make_seq_agent({"kind": "seq_bc", "path": str(policy_path)})
+    net = ResidualNet(obs_dim(base.policy))
     net.load_state_dict(torch.load(residual_path, map_location="cpu"))
-    return ResidualAgent(make_seq_agent({"kind": "seq_bc", "path": str(policy_path)}), net)
+    return ResidualAgent(base, net)
 
 
 # ---------------------------------------------------------------------------------------------- Umgebung (Prozess)
@@ -138,7 +144,7 @@ class _SkillWorld:
         return self.envs[key]
 
     def reset(self) -> np.ndarray:
-        from vidlearn.learn.skills import _env_for, setup_scene, skill_desc
+        from vidlearn.learn.skills import _env_for, job_desc, setup_scene
 
         multi = self.mode == "multi" or (self.mode == "mix" and self.rng.random() < 0.5)
         while True:
@@ -148,7 +154,7 @@ class _SkillWorld:
                 break
             job = self.jobs[self.j % len(self.jobs)]
             self.j += 1
-            self.env = _env_for(skill_desc(job["cubes"], job["goal"]))
+            self.env = _env_for(job_desc(job))
             try:
                 self.obs = setup_scene(self.env, job, np.random.default_rng(job["seed"] + 991))
                 break
@@ -267,7 +273,9 @@ def train_residual(policy_path, out: Path, iters: int = 60, n_envs: int = 6, hor
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(0)
-    net = ResidualNet()
+    from vidlearn.learn.policy import Policy
+
+    net = ResidualNet(obs_dim(Policy.load(policy_path)))
     if init is not None:  # Fortsetzung (z. B. Einzelschritt-Korrektur weiter in Mehrschritt-Aufgaben)
         net.load_state_dict(torch.load(init, map_location="cpu"))
     opt = torch.optim.Adam(net.parameters(), lr=lr)

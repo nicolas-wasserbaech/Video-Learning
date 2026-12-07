@@ -212,10 +212,8 @@ def _concat_tracks(a: HandTrack, b: HandTrack, pause: float = 0.4) -> HandTrack:
                      np.concatenate([a.score, b.score]), a.width, a.height, a.fps, dict(a.meta))  # fmt: skip
 
 
-def test_two_step_stack_from_synthetic_video_succeeds_in_sim():
-    """Zwei Demos hintereinander (A frei ablegen, dann C auf A): Retargeting mit Schrittfolge erzeugt eine
-    Mehrschritt-Szene (ein Würfel je Objekt, Zielscheibe, "auf"), und die Bahn löst sie in der Simulation."""
-    from vidlearn.sim.rollout import run_trajectory
+def _two_step_stack_trajectory():
+    """Synthetische Mehrschritt-Videobahn: A frei ablegen, dann C auf A."""
     from vidlearn.video.retarget import RetargetConfig, retarget
     from vidlearn.video.synthetic import make_synthetic_track
 
@@ -231,8 +229,15 @@ def test_two_step_stack_from_synthetic_video_succeeds_in_sim():
     t_g2 = float(track.t[len(tr1) + int(np.argmax(t2 >= 2.5))])
     steps = [{"obj": 0, "t_grasp": 2.5, "on": None, "grasp_level": 0, "release_level": 0},
              {"obj": 1, "t_grasp": t_g2, "on": 0, "grasp_level": 0, "release_level": 1}]  # fmt: skip
-    res = retarget(track, RetargetConfig(pitch_deg=60), closed_override=closed, steps_info=steps)
-    traj = res.trajectory
+    return retarget(track, RetargetConfig(pitch_deg=60), closed_override=closed, steps_info=steps).trajectory
+
+
+def test_two_step_stack_from_synthetic_video_succeeds_in_sim():
+    """Zwei Demos hintereinander (A frei ablegen, dann C auf A): Retargeting mit Schrittfolge erzeugt eine
+    Mehrschritt-Szene (ein Würfel je Objekt, Zielscheibe, "auf"), und die Bahn löst sie in der Simulation."""
+    from vidlearn.sim.rollout import run_trajectory
+
+    traj = _two_step_stack_trajectory()
     desc = traj.meta["task_desc"]
     assert desc["steps"] == [{"obj": 0, "goal": "zone", "ref": 0}, {"obj": 1, "goal": "on", "ref": 0}]
     assert len(traj.meta["scene"]["cubes"]) == 2 and len(traj.meta["scene"]["zones"]) == 1
@@ -241,6 +246,34 @@ def test_two_step_stack_from_synthetic_video_succeeds_in_sim():
     out = run_trajectory(env, traj, hold_s=1.0)
     assert out.success, f"Mehrschritt-Bahn gescheitert (Fortschritt {env.task.progress})"
     env.close()
+
+
+def test_steps_of_multistep_trajectory_become_transfer_sources():
+    """Fähigkeitsdaten v7: Jeder Schritt einer Mehrschritt-Videobahn, den sie in ihrer Szene sauber erreicht, wird eine
+    eigene Bewegungsquelle (Lagen aus der Simulation); der Stapel-Schritt lässt sich auf eine neue Szene übertragen."""
+    from vidlearn.learn import skills
+    from vidlearn.learn.datagen import step_sources_from_trajectory
+
+    traj = _two_step_stack_trajectory()
+    srcs, notes = step_sources_from_trajectory(traj, "syn")
+    assert [s.name for s in srcs] == ["syn#1", "syn#2"] and not notes
+    free, stack = srcs
+    assert free.meta["goal"] == "zone" and stack.meta["goal"] == "on"
+    assert abs(free.obj_pos[2] - CUBE_HALF) < 0.005 and abs(free.place_pos[2] - CUBE_HALF) < 0.005
+    assert abs(stack.place_pos[2] - 3 * CUBE_HALF) < 0.005  # auf dem ersten Würfel
+    assert np.linalg.norm(stack.place_pos[:2] - free.place_pos[:2]) < 0.02
+    for s in srcs:
+        assert 0 < s.i_grasp < s.i_release <= len(s) and s.grip[s.i_grasp] > 0.5 and s.grip[s.i_release - 1] > 0.5
+    # Greifphasen passen nicht zu den Schritten → keine Quellen
+    bad = traj.__class__(traj.control_mode, traj.dt, traj.actions,
+                         {**traj.meta, "task_desc": {**traj.meta["task_desc"], "steps": traj.meta["task_desc"]["steps"] * 2}})
+    assert step_sources_from_trajectory(bad, "bad")[0] == []
+    # Stapel-Schritt als Quelle für neue "auf Würfel"-Szenen
+    skills._kinit([stack])
+    jobs = [{"seed": s, "src": 0, "goal": "on", "cubes": 2, "tower": False, "start": False, "short": False}
+            for s in range(4)]  # fmt: skip
+    ok = [skills._krun(j)["success"] for j in jobs]
+    assert sum(ok) >= 3, ok
 
 
 # ------------------------------------------------------------------ Annotationen
@@ -520,3 +553,101 @@ def test_skill_scene_tower_and_goal_grounding():
     np.testing.assert_allclose(goal, b + [0, 0, 2 * CUBE_HALF], atol=0.003)  # Ziel = Ebene 2
     assert obs["tcp_pos"][2] > 0.08  # zufällige Startpose über dem Tisch
     env.close()
+
+
+def test_skill_scene_with_platform():
+    """Fähigkeitsdaten v6: Unterlage als Ziel, mit Würfel darauf als Ziel und als Nachbar – zusätzlich zu den
+    unveränderten Würfel-Aufträgen; die Beobachtung enthält die Objektmaße."""
+    from vidlearn.learn.skills import P_PLATFORM, SKILL_GROUNDING, job_desc, make_skill_jobs, setup_scene
+
+    jobs0, jobs = make_skill_jobs(300, 4, 0, p_platform=0.0), make_skill_jobs(300, 4, 0)
+    assert not any("platform" in j for j in jobs0)
+    assert jobs[:300] == jobs0 and len(jobs) == 300 + round(P_PLATFORM * 300)  # Würfel-Aufträge unverändert
+    assert all("platform" in j for j in jobs[300:]) and len({j["seed"] for j in jobs}) == len(jobs)
+    kinds = {j["plat_kind"]: j for j in jobs if "platform" in j}
+    assert set(kinds) == {"auf", "turm", "zone", "near"}
+    for kind in ("auf", "turm", "near"):
+        job = {**kinds[kind], "start": False}
+        env = TabletopEnv(task=job_desc(job), max_steps=None)
+        obs = setup_scene(env, job, np.random.default_rng(job["seed"] + 991))
+        n = len(env.task.scene.cubes)
+        plat, hp = env.task.cube_xyz(env.data, n - 1), env.task.half(n - 1)
+        assert abs(plat[2] - hp[2]) < 0.003 and (hp[:2] >= 0.035).all()  # flacher Quader auf dem Tisch
+        np.testing.assert_allclose(obs["object_half"][n - 1], hp, atol=1e-6)  # Maße in der Beobachtung
+        np.testing.assert_allclose(obs["object_half"][0], [CUBE_HALF] * 3, atol=1e-6)
+        goal = SKILL_GROUNDING.goal_from_obs(obs, env.task.scene.cubes)
+        if kind == "auf":  # Ziel = Oberseite der Unterlage
+            np.testing.assert_allclose(goal, plat + [0, 0, hp[2] + CUBE_HALF], atol=0.003)
+        if kind == "turm":  # Würfel 1 steht auf der Unterlage, Ziel = auf ihm
+            b = env.task.cube_xyz(env.data, 1)
+            assert (np.abs(env.task.on_offset(env.data, 1, n - 1)) <= hp[:2]).all() and abs(b[2] - 2 * hp[2] - CUBE_HALF) < 0.005
+            np.testing.assert_allclose(goal, b + [0, 0, 2 * CUBE_HALF], atol=0.003)
+        if kind == "near":  # Zielscheibe neben Würfel 1, frei von der Unterlage
+            assert np.linalg.norm(goal[:2] - plat[:2]) >= np.hypot(*hp[:2]) + 0.05 - 1e-6
+        env.close()
+
+
+# ------------------------------------------------------------------ Auswertung schneller, Ergebnisse gleich
+def _zone_task_and_plan(seed: int = 10003):
+    """Ein-Schritt-Aufgabe (Würfel in die Zielscheibe, zweiter Würfel ruht) und der offene Expertenplan dazu."""
+    from vidlearn.sim.scripted import plan_pick_place
+
+    desc = spec_task_desc(2, [{"obj": 0, "goal": "zone"}])
+    env = TabletopEnv(task=desc, control_mode="ee_abs", max_steps=None)
+    obs, _ = env.reset(seed=seed)
+    p = np.asarray(obs["object_poses"][0], float)
+    traj = plan_pick_place(obs["tcp_pos"], obs["tcp_quat"], p[:3], p[3:7], env.task.step_target(env.data, 0), env.dt, {})
+    return desc, env, traj
+
+
+def test_early_stop_only_when_object_of_current_step_fell_off_the_table():
+    """Frühabbruch nur, wenn sich das Ergebnis nicht mehr ändern kann: nötiges Objekt unter dem Tisch (Boden
+    unerreichbar). Eine gewöhnliche Episode läuft genau wie ohne Abbruch."""
+    from vidlearn.learn.sequencer import TrajectoryAgent, _hopeless, run_spec_episode
+
+    desc, env, traj = _zone_task_and_plan()
+    full = run_spec_episode(env, TrajectoryAgent(traj.actions), 10003, 400, early_stop=False)
+    fast = run_spec_episode(env, TrajectoryAgent(traj.actions), 10003, 400)
+    assert full == fast and full["success"]
+    env.close()
+
+    desc = spec_task_desc(2, [{"obj": 0, "goal": "zone"}, {"obj": 1, "goal": "on", "ref": 0}])
+    env = TabletopEnv(task=desc, control_mode="ee_abs", max_steps=None)
+    env.reset(seed=1)
+    assert _hopeless(env) is None
+    cubes = env.task.scene.cubes
+    env.task.set_cube(env.data, cubes[1], 0.5, 0.6, z=-0.7)  # nicht das Objekt des aktuellen Schritts
+    mujoco.mj_forward(env.model, env.data)
+    assert _hopeless(env) is None
+    env.task.set_cube(env.data, cubes[0], 0.5, -0.6, z=-0.7)
+    mujoco.mj_forward(env.model, env.data)
+    assert _hopeless(env) == "gefallen"
+    env.close()
+
+
+def test_eval_cache_and_worker_pool_give_the_same_result(tmp_path):
+    """Bestehende Arbeitsprozesse (auch für den nächsten Agenten wiederverwendet) und der Zwischenspeicher liefern
+    dasselbe wie der serielle Lauf."""
+    from vidlearn.learn.sequencer import close_pool, evaluate_spec
+
+    desc, env, traj = _zone_task_and_plan()
+    env.close()
+    spec = {"kind": "replay", "path": str(traj.save(tmp_path / "bahn.npz"))}
+    cache = tmp_path / "cache"
+
+    def key(r):
+        return [(e["seed"], e["success"], e["steps"], e["steps_done"]) for e in r.episodes]
+
+    try:
+        serial = evaluate_spec("a", spec, desc, 4, 10003, workers=1, max_steps=300)
+        pooled = evaluate_spec("b", spec, desc, 4, 10003, workers=2, max_steps=300, cache_dir=cache)
+        expert1 = evaluate_spec("e", {"kind": "seq_scripted"}, desc, 3, 10003, workers=1, max_steps=300)
+        expert2 = evaluate_spec("e", {"kind": "seq_scripted"}, desc, 3, 10003, workers=2, max_steps=300)
+    finally:
+        close_pool()
+    assert key(serial) == key(pooled) and key(expert1) == key(expert2)
+    assert len(list(cache.glob("*.json"))) == 1
+    again = evaluate_spec("c", spec, desc, 4, 10003, workers=2, max_steps=300, cache_dir=cache)
+    assert again.name == "c" and again.episodes == pooled.episodes and again.ci == pooled.ci
+    evaluate_spec("d", spec, desc, 2, 10003, workers=1, max_steps=300, cache_dir=cache)  # anderes n → neuer Eintrag
+    assert len(list(cache.glob("*.json"))) == 2

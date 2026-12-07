@@ -18,13 +18,12 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_multistep import STANDARD_TASKS, describe, n_cubes  # noqa: E402
+from run_multistep import STANDARD_TASKS, describe, standard_desc  # noqa: E402
 
 from vidlearn.learn.evaluate import TEST_SEED0  # noqa: E402
 from vidlearn.learn.rl import train_residual  # noqa: E402
 from vidlearn.learn.sequencer import evaluate_spec, mean_steps_done, video_scene_task  # noqa: E402
 from vidlearn.paths import DATA_DIR, VIDEO_OUT_DIR  # noqa: E402
-from vidlearn.sim.tasks import spec_task_desc  # noqa: E402
 from vidlearn.sim.trajectory import Trajectory  # noqa: E402
 
 V4 = DATA_DIR / "experiments" / "20261127_185012" / "policies" / "skill_flow_s0.pt"
@@ -32,8 +31,8 @@ V4 = DATA_DIR / "experiments" / "20261127_185012" / "policies" / "skill_flow_s0.
 
 def compare(agents: dict, n: int, workers, tasks_dir: Path | None, yield_n: int) -> dict:
     res = {}
-    for name, steps in STANDARD_TASKS.items():
-        desc = spec_task_desc(n_cubes(steps), steps)
+    for name in STANDARD_TASKS:
+        desc = standard_desc(name)
         for label, spec in agents.items():
             r = evaluate_spec(f"{name}: {label}", spec, desc, n, TEST_SEED0, workers)
             res.setdefault(name, {})[label] = (r.rate, mean_steps_done(r))
