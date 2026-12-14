@@ -1,164 +1,128 @@
-# Video_Learning – Roboter-Bewegungsabläufe aus Videos
+# Video Learning – teaching robots by letting them watch
 
-Ziel: Bewegungsabläufe für einen Roboter aus unbeschrifteten (YouTube-)Videos ableiten.
+The internet is full of videos of people doing what robots should learn: picking things up, putting them away, stacking
+them. But no video tells a robot which motor commands to use, and recording robot demonstrations by hand is slow and
+expensive.
 
-- **Phase 1:** Simulations- und Testumgebung, in der abgeleitete Bewegungen abgespielt und objektiv bewertet werden.
-- **Phase 2:** Video → Handbahn → Roboter-Trajektorie (Handerkennung mit MediaPipe, 3D-Rekonstruktion, Retargeting).
+This project turns ordinary, unlabeled videos into robot skills. It watches a person handle objects on a table, works
+out what the task was, and trains a policy that solves the same task in scenes it has never seen.
 
-- Simulator: [MuJoCo](https://mujoco.org) mit interaktivem Viewer
-- Roboter: Franka Emika Panda mit Greifer aus [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie)
-- Aufgaben: `reach`, `pick_place` (roten Würfel in grüne Zone), `stack` (rot auf blau)
-- Gymnasium-API (`vidlearn/Tabletop-v0`), damit später RL direkt aufsetzen kann
+## The idea
 
-## Setup (Windows, Python 3.13)
+A video shows **what** should change in the world: the cup ends up next to the book. That is the same for any body.
+**How** to get there depends on the robot, and the robot can learn that in simulation. So the system goes through three
+stages:
 
-Alles in einem Schritt (legt `.venv` an, installiert Pakete, lädt das Robotermodell, führt die Tests aus):
+1. **Understand.** Extract the task from the video: which objects are moved, in which order, and where they end up
+   (*next to X*, *on top of X*, *anywhere free*), together with the 3D path of the hand.
+2. **Transfer.** Rebuild the scene in a physics simulator and adapt the human motion to a robot arm in many randomized
+   scenes. Only attempts that actually succeed are kept, so a handful of videos becomes a large set of verified
+   demonstrations.
+3. **Act.** Train a policy on these demonstrations. It reacts to what is happening instead of replaying a recording.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File setup.ps1           # aktuelle kompatible Versionen
-powershell -ExecutionPolicy Bypass -File setup.ps1 -Locked   # exakt getestete Versionen (requirements-lock.txt)
-```
+One principle guides the design: **learn, don't hard-code**. Where a robot has to move differently from a human hand, it
+should discover that from the consequences in simulation, not from hand-written rules.
 
-Oder manuell:
+## The goal
 
-```powershell
-py -3.13 -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
-.venv\Scripts\python scripts\setup_assets.py     # lädt Panda-Modell + MediaPipe-Handmodell nach third_party/
-.venv\Scripts\python -m pytest -q                # alle Tests sollten grün sein
-```
+A robot that learns new tasks from YouTube videos, without labels and without task-specific programming, and whose
+skills carry over to different real robots. The final step is a **world model**: a system that predicts the consequences
+of its actions and can think a plan through before carrying it out.
 
-Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivieren: `.venv\Scripts\activate`).
+## What works today
 
-## Benutzung
+The full chain runs in simulation without any manual labeling, from video file to trained policy. It handles camera cuts
+and changes of viewpoint, estimates the camera geometry itself, and derives multi-step tasks such as building a tower
+without any task-specific code.
 
-| Befehl | Zweck |
-|---|---|
-| `python scripts/view_scene.py --task pick_place` | Szene interaktiv ansehen, Objekte anstoßen |
-| `python scripts/demo_scripted.py --task pick_place --episodes 3 --save` | Scripted Expert vorführen, Trajektorien nach `data/demos/` speichern |
-| `python scripts/play_trajectory.py data/demos/pick_place_000.npz` | Trajektorie abspielen und bewerten |
-| `python scripts/play_trajectory.py data/demos/pick_place_000.npz --seed 7` | Gegenprobe in anderer Szene (muss scheitern) |
-| `python scripts/play_trajectory.py <datei> --headless --episodes 20` | Erfolgsquote über viele Szenen |
-| `python scripts/play_trajectory.py <datei> --headless --record out.mp4 --camera side` | Video aufnehmen |
-| `python scripts/demo_scripted.py --task stack --episodes 50 --headless --save --with-images` | Datensatz mit Kamerabildern (front + wrist) erzeugen |
+Success rates for pick-and-place in 100 unseen simulated scenes:
 
-**Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
-Doppelklick = Objekt wählen, Strg + rechte Maus = gewähltes Objekt schieben,
-Leertaste = Pause, `N` = neue Szene (nur `view_scene.py`), Tab/Shift+Tab = Bedienfelder.
-Im Viewer: grün = Soll-Bahn des Greifers, orange = tatsächlich gefahrene Bahn.
-
-Kameras: `front` (Dritte-Person-Sicht, ähnlich Videoaufnahme), `side`, `top`, `overhead` (steil von oben,
-Roboter oben im Bild – passt zu Draufsicht-Videos), `wrist` (am Greifer).
-
-## Phase 2: Video → Handbahn → Roboter
-
-```powershell
-python scripts/video_to_trajectory.py --synthetic --play                                     # Vorführung ohne Video
-python scripts/video_to_trajectory.py Trainings_Videos/Video_1.mp4 --pitch 90 --preview --compare   # Draufsicht
-python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 35 --start 2 --end 12 --play     # schräg gegenüber
-python scripts/video_to_trajectory.py meinvideo.mp4 --object mark                           # Objekt per Maus markieren
-python scripts/play_trajectory.py data/from_video/Video_1.npz                               # später erneut abspielen
-```
-
-Ablauf:
-1. **Handerkennung** (MediaPipe HandLandmarker): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
-   Bei zwei Händen wird automatisch die aktivere gewählt (`--hand left|right` erzwingt eine).
-2. **Objekt finden und verfolgen** (`--object auto`, Standard): Das manipulierte Objekt ist der Bildbereich, der
-   sich zwischen Clipanfang und -ende verändert hat (Hand und Arm herausgerechnet) und den die Hand berührt –
-   kein trainiertes Modell nötig, aber feste Kamera. Danach verfolgt ein CSRT-Tracker das Objekt.
-   Alternativ `--object mark` (Rechteck ziehen) oder `--object-box x,y,w,h --object-time s`.
-3. **Greifen erkennen:** gegriffen ist, solange sich das Objekt bewegt und die Hand dran ist (vom Anlaufen bis
-   zur anhaltenden Ruhe). Das funktioniert unabhängig von der Griffart. Ohne Objekt (`--object none`) wird der
-   Daumen-Zeigefinger-Abstand verwendet – das klappt nur beim Pinzettengriff.
-4. **3D-Rekonstruktion:** Aus 2D-Bildpunkten und metrischer Handform wird pro Frame die Position der Hand
-   im Kameraraum bestimmt (lineares Ausgleichsproblem, Bildwinkel `--fov`). Greifpunkt = Mitte zwischen
-   Daumen- und Zeigefingerspitze.
-5. **Retargeting:** Kamera → Tischkoordinaten (Kameraneigung `--pitch`: 30 = schräg gegenüber, 90 = senkrecht
-   von oben), erster Greifpunkt → Würfelposition, letzter Ablegepunkt → Zielzone (Szene wird nachgestellt und
-   in der Trajektorie gespeichert). Dazu Anpassungen an den Roboter:
-   - Höhenkorrektur an allen Greif-/Ablegepunkten (dort steht das Objekt auf dem Tisch)
-   - **Sicherheitstrichter:** außerhalb der Tragephasen bleibt der Greifer über der Objektoberkante, solange er
-     nicht über dem Objekt zentriert ist (eine Hand darf sich seitlich nähern, ein Parallelgreifer würde schieben)
-   - vor jedem Greifereignis kurz beruhigen, danach Greifer schalten und halten; Anfahrt aus der Home-Pose
-6. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
-   `--preview` (Video mit Hand, Objektbox und Greifzustand), `--compare` (Video und Simulation nebeneinander;
-   bei `--pitch ≥ 60` mit der passenden Sim-Kamera `overhead`).
-
-Stand mit `Trainings_Videos/Video_1..5` (`--pitch 90`): Würfel in allen fünf Videos automatisch gefunden,
-Greifen/Loslassen korrekt erkannt, Pick & Place in der Simulation fünfmal erfolgreich.
-
-**Tipps für eigene Aufnahmen:** Kamera fest (Stativ oder angelehnt) und Neigung mit `--pitch` angeben;
-Hand und Objekt gut sichtbar; ein Objekt pro Clip, das am Ende an einer anderen Stelle liegt; Hand am Ende
-vom Objekt wegziehen. Normale Rückkamera verwenden; Selfie-Aufnahmen sind oft gespiegelt (`--mirror`).
-Eine YouTube-Quelle lässt sich z. B. mit `yt-dlp <URL>` herunterladen (Nutzungsbedingungen und Urheberrecht beachten).
-
-**Grenzen der aktuellen Version:** ein Objekt pro Clip; Kamera muss stillstehen; automatische Objektsuche nur,
-wenn das Objekt am Ende woanders liegt; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die
-Handdrehung); Tiefe/Höhe aus der Handgröße – bei Draufsicht mehrere cm unsicher (wird an den Greif-/
-Ablegepunkten korrigiert).
-
-## Schnittstelle für das Video-Modell: Trajektorienformat
-
-Ein späteres Modell (Video → Bewegung) muss nur eine `.npz`-Datei erzeugen:
-
-```python
-from vidlearn.sim.trajectory import Trajectory
-traj = Trajectory(control_mode="ee_abs", dt=1/30, actions=A, meta={"task": "pick_place", "source": "youtube:..."})
-traj.save("data/from_video/clip01.npz")   # dann: python scripts/play_trajectory.py data/from_video/clip01.npz
-```
-
-| `control_mode` | Aktion pro Schritt | Einsatz |
+| | Normal | Object shifted just before the grasp |
 |---|---|---|
-| `ee_abs` | TCP-Position x,y,z [m] + Quaternion w,x,y,z + Greifer [0 = offen, 1 = zu] | **Hauptschnittstelle** für aus Videos abgeleitete Hand-/Greiferbahnen |
-| `joint_pos` | 7 Gelenkwinkel [rad] + Greifer | direkte Gelenkvorgaben |
-| `ee_delta` | Δ-Position [m] + Δ-Rotation (Achse-Winkel) [rad] + Greifer | RL-Policies |
+| Replaying the recorded motion | 0 % | – |
+| Policy trained on a scripted expert | 96 % | 57 % |
+| **Policy trained on 11 videos** | **95 %** | **96 %** |
 
-- Koordinaten im Roboter-Basisframe: Ursprung = Roboterfuß, Tischoberfläche bei z = 0, x zeigt vom Roboter weg.
-- Andere Bildraten werden beim Abspielen automatisch auf den 20-Hz-Steuertakt umgerechnet (`Trajectory.resample`).
-- Die Szene lässt sich explizit setzen, z. B. um ein Video nachzustellen:
-  `env.reset(options={"cubes": {"red": [x, y, yaw]}, "goal": [x, y, 0]})`.
-  Steht diese Angabe als `meta["scene"]` in der Datei, verwendet `play_trajectory.py` sie automatisch.
+Learning from videos matches learning from a programmed expert and copes far better with disturbances, most likely because
+people show more variety than a script does. (Mean of 3 training runs; cubes stand in for the objects, and the policy
+receives object positions rather than images.)
 
-Bewertung: Erfolg der Aufgabe (z. B. Würfel liegt in der Zone *und* wurde losgelassen) sowie der
-TCP-Tracking-Fehler (Soll ↔ Ist). Der Scripted Expert erreicht 100 % Erfolg bei ca. 1 mm Tracking-Fehler.
+## Getting started
 
-## Projektstruktur
+You need Windows, [Python 3.13](https://www.python.org/downloads/), Git, about 11 GB of disk space and preferably an
+NVIDIA GPU (developed on an RTX 5060 with 8 GB). One script creates the environment, downloads all models and runs the
+tests:
 
-```
-vidlearn/sim/scene.py       Szenenaufbau (MjSpec): Panda, Tisch, Würfel, Zielzone, Kameras, TCP-Site
-vidlearn/sim/env.py         Gymnasium-Umgebung TabletopEnv (Steuermodi, Beobachtungen, Viewer, Rendering)
-vidlearn/sim/ik.py          Damped-Least-Squares-IK + Quaternion-Helfer
-vidlearn/sim/tasks.py       Aufgaben: Platzierung, Belohnung, Erfolgskriterium
-vidlearn/sim/scripted.py    Scripted Expert (Wegpunkte → ee_abs-Trajektorie)
-vidlearn/sim/trajectory.py  Trajektorienformat (.npz), Resampling
-vidlearn/sim/rollout.py     Abspielen + Metriken, MP4-Export
-vidlearn/sim/viz.py         Bahnmarker im Viewer
-vidlearn/video/hands.py     Handerkennung (MediaPipe) → HandTrack, Videozugriff
-vidlearn/video/objects.py   Objekt finden (Veränderungserkennung / Markierung) und verfolgen (CSRT) → ObjectTrack
-vidlearn/video/interaction.py  Greifen/Loslassen aus Objektbewegung + Handnähe
-vidlearn/video/geometry.py  Kameramodell, 3D-Rekonstruktion der Hand, Kamera → Tisch
-vidlearn/video/retarget.py  Handbahn → ee_abs-Trajektorie + nachgestellte Szene
-vidlearn/video/preview.py   Kontrollvideos (eingezeichnete Hand, Video ↔ Simulation)
-vidlearn/video/synthetic.py Synthetische Handbewegungen mit bekannter Wahrheit (Tests, Vorführung)
-scripts/                    Kommandozeilen-Werkzeuge (siehe oben)
-tests/                      pytest
+```powershell
+powershell -ExecutionPolicy Bypass -File setup.ps1          # add -Cpu if you have no NVIDIA GPU
 ```
 
-## Modellanpassungen gegenüber Menagerie
+All models run locally; after setup, no video leaves your machine. Command-line output is in German.
 
-- Gravitationskompensation an allen Armgliedern (wie der reale Franka-Controller).
-- Greiferregler 5× verstärkt (Menagerie-Original klemmt nur mit ca. 2,5 N, Würfel rutschten heraus).
-- In der Umgebung: Sollwert-Interpolation innerhalb des Steuerschritts + Geschwindigkeits-Feedforward
-  (reduziert den Nachlauf der Positionsregler von ca. 4 cm auf ca. 1 mm).
+**Try it without a video**, using a synthetic hand motion:
 
-## Nächste Phasen
+```powershell
+.venv\Scripts\python scripts\video_to_trajectory.py --synthetic --play
+```
 
-1. **Breit trainierte Objekterkennung:** Ein Open-Vocabulary-Detektor (z. B. Grounding DINO, OWLv2, YOLO-World)
-   liefert Objektkandidaten ohne manuelles Markieren und ohne Annahme „Objekt liegt am Ende woanders“; ein
-   Segmentierungs-Tracker (z. B. SAM 2) ersetzt CSRT und hält das Objekt auch bei starker Verdeckung. Andockpunkt
-   ist `objects.select_candidate` (Kandidaten rein, Auswahl über die Hand bleibt) bzw. `track_object`.
-   Läuft auf der RTX 5060 mit PyTorch/CUDA 12.8. Danach: mehrere Objekte, bewegte Kamera / Egoperspektive,
-   genauere 3D-Handmodelle (z. B. HaMeR), Objektgeometrie statt Standardwürfel in der Simulation.
-2. **Gelerntes Modell:** Latent Action Model / Inverse-Dynamics-Modell auf Videos; Decoder mit
-   Sim-Demos (`--with-images`) trainieren (PyTorch mit CUDA 12.8 für die RTX 5060).
-3. **RL-Feintuning** in `vidlearn/Tabletop-v0` mit Video-Prior.
+**Use your own video.** Film a person moving one or more solid objects on a table, with the hands and objects clearly
+visible and the camera standing still. Put the clip into `Trainings_Videos\` so that it can be used for training later:
+
+```powershell
+.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\my_clip.mp4 --object-prompt auto --preview --compare
+```
+
+With `auto`, a local vision-language model names the objects. You can also name them yourself: commas separate synonyms,
+slashes separate different objects (`--object-prompt "mug,cup / book"`). The results land in `data\from_video\`:
+
+| File | Content |
+|---|---|
+| `my_clip_task.json` | the task as understood from the video |
+| `my_clip.npz` | the robot trajectory |
+| `my_clip_preview.mp4` | the video with tracked hand and object |
+| `my_clip_compare.mp4` | video and simulated robot side by side |
+
+**Train a policy** on all clips processed this way, then watch it in new scenes:
+
+```powershell
+.venv\Scripts\python scripts\build_dataset.py --source video --episodes 1200
+.venv\Scripts\python scripts\train_policy.py --data data\datasets\pick_place_video
+.venv\Scripts\python scripts\eval_policy.py --policy data\policies\pick_place_video.pt --render human --n 3
+```
+
+For multi-step tasks, `scripts\run_multistep.py` trains and evaluates the skill policy. Every script explains its options
+with `--help`.
+
+## Under the hood
+
+| Step | Approach | Built with |
+|---|---|---|
+| Hands | 21 landmarks per hand, lifted to 3D using the size of the hand | [MediaPipe](https://github.com/google-ai-edge/mediapipe) |
+| Objects | The hand decides what matters: whatever it grasps is segmented and tracked, then recognized again after a cut | [SAM 2.1](https://github.com/facebookresearch/sam2), [DINOv2](https://github.com/facebookresearch/dinov2) |
+| Names and relations | Text-prompted detection; a local vision-language model supplies the words | [YOLOE-26](https://github.com/ultralytics/ultralytics), [Qwen3.5](https://huggingface.co/Qwen) |
+| Camera | Viewing angle and table plane from the image, separately for each shot | [MoGe-2](https://github.com/microsoft/moge), [PySceneDetect](https://www.scenedetect.com/) |
+| Simulation | Franka Panda arm at a table, with the scene rebuilt from the video | [MuJoCo](https://mujoco.org), [Menagerie](https://github.com/google-deepmind/mujoco_menagerie) |
+| Data generation | Motion mapped relative to the objects into new scenes, filtered by success (in the spirit of [MimicGen](https://mimicgen.github.io)) | own code |
+| Policy | Flow matching that predicts short chunks of motion; it reproduces one of the demonstrated styles instead of averaging them | PyTorch |
+| Multi-step tasks | One skill, trained on single steps, is executed step by step along the extracted task | own code |
+
+The code follows the three stages: `vidlearn/video` and `vidlearn/task` (understand), `vidlearn/sim` (simulator),
+`vidlearn/learn` (transfer and act). Command-line tools are in `scripts/`, tests in `tests/`.
+
+## Where this is going
+
+1. **Real YouTube footage.** Move from self-recorded clips to videos from the web. Progress is measured strictly: a clip
+   counts only if the whole task was understood correctly *and* the policy solves it.
+2. **Learning from consequences.** Fine-tune the policy with reinforcement learning, with rewards taken directly from the
+   task seen in the video, and replace the remaining built-in motion aids with learned behavior.
+3. **Seeing instead of being told.** Policies that work from camera images rather than known object positions.
+4. **One video, many robots.** Train different robot arms from the same videos, first in simulation, then in the real
+   world.
+5. **Latent actions.** Learn a representation of actions directly from large amounts of unlabeled video.
+6. **World model.** Predict what an action will cause, check plans before executing them, and practice in imagination. If
+   several models disagree about the outcome, the robot knows it is on unfamiliar ground and should slow down.
+
+## Licenses of the components
+
+Most components are under permissive licenses (MIT, BSD, Apache 2.0). The exception is Ultralytics (YOLOE), which is
+licensed under **AGPL-3.0**; keep this in mind if you redistribute the project or build on it.

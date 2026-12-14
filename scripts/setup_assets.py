@@ -1,6 +1,7 @@
 """Lädt externe Assets:
 - Franka-Panda-Modell aus MuJoCo Menagerie (Sparse-Checkout, nur benötigter Ordner)
 - MediaPipe-Handmodell (hand_landmarker.task) für die Video-Pipeline
+- optional: YOLOE-26 (Objekterkennung), MoGe-2 (Kamerageometrie) und Qwen3.5 (Bild-Sprach-Modell), falls installiert
 
 Aufruf:  python scripts/setup_assets.py
 """
@@ -53,9 +54,80 @@ def setup_hand_model() -> bool:
     return True
 
 
+def setup_detector() -> bool:
+    """YOLOE-26-Gewichte und Textencoder vorab laden (nur wenn Ultralytics installiert ist)."""
+    sys.path.insert(0, str(ROOT))
+    from vidlearn.video.detector import OpenVocabDetector, detector_available
+
+    if not detector_available():
+        print("Objekterkennung nicht installiert (optional) – übersprungen.")
+        return True
+    det = OpenVocabDetector()
+    det.set_prompts(["cube"])
+    print(f"Objekterkennung OK ({det.model_name} auf {det.device})")
+    return True
+
+
+def setup_geometry() -> bool:
+    """MoGe-2-Gewichte (Kamerageometrie) vorab laden (nur wenn MoGe installiert ist)."""
+    sys.path.insert(0, str(ROOT))
+    from vidlearn.video.camera import GeometryEstimator, geometry_available
+
+    if not geometry_available():
+        print("Kamerageometrie (MoGe) nicht installiert (optional) – übersprungen.")
+        return True
+    GeometryEstimator()
+    print("Kamerageometrie OK")
+    return True
+
+
+def setup_vlm() -> bool:
+    """Gewichte des lokalen Bild-Sprach-Modells (Qwen3.5) einmalig laden – nur wenn transformers installiert ist.
+    Danach arbeitet vidlearn.video.vlm vollständig offline."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import transformers  # noqa: F401
+    except ImportError:
+        print("Bild-Sprach-Modell (transformers) nicht installiert (optional) – übersprungen.")
+        return True
+    from vidlearn.video.vlm import DEFAULT_VLM, download_model, vlm_available
+
+    if not vlm_available():
+        print(f"Lade {DEFAULT_VLM} (einmalig, nur Download) ...")
+        download_model()
+    print(f"Bild-Sprach-Modell OK ({DEFAULT_VLM}, lokal)")
+    return True
+
+
+def setup_segment() -> bool:
+    """Gewichte für die greifzentrierte Objektverfolgung einmalig laden: SAM 2.1 (Segmentierung im Video) und
+    DINOv2-small (Aussehen), beide Apache-2.0 – nur wenn transformers installiert ist. Danach offline."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import transformers  # noqa: F401
+    except ImportError:
+        print("Segmentierung (transformers) nicht installiert (optional) – übersprungen.")
+        return True
+    from vidlearn.video.appearance import DEFAULT_ENCODER, download_encoder, encoder_available
+    from vidlearn.video.segment import DEFAULT_SEGMENTER, download_segmenter, segmenter_available
+
+    if not segmenter_available():
+        print(f"Lade {DEFAULT_SEGMENTER} (einmalig, nur Download) ...")
+        download_segmenter()
+    if not encoder_available():
+        print(f"Lade {DEFAULT_ENCODER} (einmalig, nur Download) ...")
+        download_encoder()
+    print(f"Segmentierung OK ({DEFAULT_SEGMENTER}, {DEFAULT_ENCODER}, lokal)")
+    return True
+
+
 def main() -> int:
     ok = setup_menagerie()
     ok = setup_hand_model() and ok
+    ok = setup_detector() and ok
+    ok = setup_geometry() and ok
+    ok = setup_vlm() and ok
+    ok = setup_segment() and ok
     return 0 if ok else 1
 
 

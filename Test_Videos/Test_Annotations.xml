@@ -1,0 +1,265 @@
+<?xml version="1.0"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:html="http://www.w3.org/TR/REC-html40">
+ <DocumentProperties xmlns="urn:schemas-microsoft-com:office:office">
+  <Author>Nicolas Wasserbäch</Author>
+  <LastAuthor>Nicolas Wasserbäch</LastAuthor>
+  <Created>2026-11-22T09:57:55Z</Created>
+  <LastSaved>2026-11-26T18:34:38Z</LastSaved>
+  <Version>16.00</Version>
+ </DocumentProperties>
+ <OfficeDocumentSettings xmlns="urn:schemas-microsoft-com:office:office">
+  <AllowPNG/>
+ </OfficeDocumentSettings>
+ <ExcelWorkbook xmlns="urn:schemas-microsoft-com:office:excel">
+  <WindowHeight>21120</WindowHeight>
+  <WindowWidth>32767</WindowWidth>
+  <WindowTopX>32767</WindowTopX>
+  <WindowTopY>32767</WindowTopY>
+  <ProtectStructure>False</ProtectStructure>
+  <ProtectWindows>False</ProtectWindows>
+ </ExcelWorkbook>
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal">
+   <Alignment ss:Vertical="Bottom"/>
+   <Borders/>
+   <Font ss:FontName="Aptos Narrow" x:Family="Swiss" ss:Size="11"
+    ss:Color="#000000"/>
+   <Interior/>
+   <NumberFormat/>
+   <Protection/>
+  </Style>
+  <Style ss:ID="s57">
+   <NumberFormat ss:Format="hh:mm:ss"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Tabelle1">
+  <Table ss:ExpandedColumnCount="7" ss:ExpandedRowCount="24" x:FullColumns="1"
+   x:FullRows="1" ss:DefaultColumnWidth="60" ss:DefaultRowHeight="15">
+   <Column ss:AutoFitWidth="0" ss:Width="201.75"/>
+   <Column ss:AutoFitWidth="0" ss:Width="187.5"/>
+   <Column ss:AutoFitWidth="0" ss:Width="165.75"/>
+   <Column ss:AutoFitWidth="0" ss:Width="547.5"/>
+   <Column ss:AutoFitWidth="0" ss:Width="333"/>
+   <Column ss:AutoFitWidth="0" ss:Width="141.75"/>
+   <Column ss:AutoFitWidth="0" ss:Width="112.5"/>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">Video</Data></Cell>
+    <Cell><Data ss:Type="String">Aufnahme 1.Lauf / 2. Lauf / 3. Lauf</Data></Cell>
+    <Cell><Data ss:Type="String">Ablage 1. Lauf / 2. Lauf / 3. Lauf</Data></Cell>
+    <Cell><Data ss:Type="String">Label</Data></Cell>
+    <Cell><Data ss:Type="String">Ziel 1 / Ziel 2 / Ziel 3</Data></Cell>
+    <Cell><Data ss:Type="String">Schnitt / Perspektivwechsel</Data></Cell>
+    <Cell><Data ss:Type="String">Besonderheiten</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T1</Data></Cell>
+    <Cell ss:StyleID="s57"><Data ss:Type="String">00:04.31</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.83</Data></Cell>
+    <Cell><Data ss:Type="String">Kopfhörer,Headset, Headphones</Data></Cell>
+    <Cell><Data ss:Type="String">neben Tasse</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T2</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.61</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.16</Data></Cell>
+    <Cell><Data ss:Type="String">cup, mug</Data></Cell>
+    <Cell><Data ss:Type="String">Neben Rubics cube</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T3</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.61 / 00:15.14</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.42 / 00:18.91</Data></Cell>
+    <Cell><Data ss:Type="String">cup, mug</Data></Cell>
+    <Cell><Data ss:Type="String">frei / frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T4</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.33</Data></Cell>
+    <Cell><Data ss:Type="String">00:09.48</Data></Cell>
+    <Cell><Data ss:Type="String">cup, mug</Data></Cell>
+    <Cell><Data ss:Type="String">frei </Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T5</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.41</Data></Cell>
+    <Cell><Data ss:Type="String">00:11.50</Data></Cell>
+    <Cell><Data ss:Type="String">pen, pencil</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T6</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.72</Data></Cell>
+    <Cell><Data ss:Type="String">00:10.86</Data></Cell>
+    <Cell><Data ss:Type="String">knife</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T7</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.80</Data></Cell>
+    <Cell><Data ss:Type="String">00:14.83</Data></Cell>
+    <Cell><Data ss:Type="String">white box</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T8</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.95</Data></Cell>
+    <Cell><Data ss:Type="String">00:13.45</Data></Cell>
+    <Cell><Data ss:Type="String">white box</Data></Cell>
+    <Cell><Data ss:Type="String">neben Kopfhörern</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T9</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.05</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.66</Data></Cell>
+    <Cell><Data ss:Type="String">white box</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T10</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.52</Data></Cell>
+    <Cell><Data ss:Type="String">00:10.32</Data></Cell>
+    <Cell><Data ss:Type="String">scissors</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T11</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.59</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.66</Data></Cell>
+    <Cell><Data ss:Type="String">hole punch, hole puncher, paper punch, perforator</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T12</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.79</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.50</Data></Cell>
+    <Cell><Data ss:Type="String">hole punch, hole puncher, paper punch, perforator</Data></Cell>
+    <Cell><Data ss:Type="String">frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T13</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.10</Data></Cell>
+    <Cell><Data ss:Type="String">00:10.69</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T14</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.29 / 00:12.52 / 00:19.07</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.94 / 00:15.32 / 00:24.79</Data></Cell>
+    <Cell><Data ss:Type="String">cup, mug /mobile phone packaging, cell phone packaging / rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">frei / frei / frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T15</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.71 / 00:10.70</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.25 / 00:13.35</Data></Cell>
+    <Cell><Data ss:Type="String">cup, mug / headphones, headset</Data></Cell>
+    <Cell><Data ss:Type="String">neben Kopfhörer / frei</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T16</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.84 / 00:12.34</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.55 / 00:17.00</Data></Cell>
+    <Cell><Data ss:Type="String">hole punch, hole puncher, paper punch, perforator / cup, mug</Data></Cell>
+    <Cell><Data ss:Type="String">frei / neben Bürolocher</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T17</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.65 / 00:15.70 / 00:26.98</Data></Cell>
+    <Cell><Data ss:Type="String">00:09.96 / 00:20.38 / 00:30.94</Data></Cell>
+    <Cell><Data ss:Type="String">mobile phone packaging, cell phone packaging / hole punch, hole puncher, paper punch, perforator / cup, mug</Data></Cell>
+    <Cell><Data ss:Type="String">frei / auf Handyverpackung / neben Computermaus</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T18</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.22 / 00:12.50</Data></Cell>
+    <Cell><Data ss:Type="String">00:08.03 / 00:15.28</Data></Cell>
+    <Cell><Data ss:Type="String">mobile phone packaging, cell phone packaging / rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">neben Computermaus / auf Handyverpackung</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T19</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.29 / 00:08.86</Data></Cell>
+    <Cell><Data ss:Type="String">00:04.66 / 00:12.63</Data></Cell>
+    <Cell><Data ss:Type="String">smartwatch, watch, apple watch / figurine, action figure</Data></Cell>
+    <Cell><Data ss:Type="String">frei / neben Computermaus</Data></Cell>
+    <Cell><Data ss:Type="Number">0</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T20_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.76</Data></Cell>
+    <Cell><Data ss:Type="String">00:09.49</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung</Data></Cell>
+    <Cell><Data ss:Type="Number">1</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T21_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:03.36 / 00:12.12</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.61 / 00:16.61</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube / small figurine, figurine</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung / auf rubics cube</Data></Cell>
+    <Cell><Data ss:Type="Number">2</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T22_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.94 / 00:10.55 / 00:17.72</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.24 / 00:12.95 / 00:21.25</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube / soap bubbles / rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">auf Handyverpackung / neben Handyverpackung mit Rubics cube drauf / frei</Data></Cell>
+    <Cell><Data ss:Type="Number">2</Data></Cell>
+    <Cell><Data ss:Type="String">Schnitte Zeitverzögert</Data></Cell>
+   </Row>
+   <Row ss:AutoFitHeight="0">
+    <Cell><Data ss:Type="String">T23_cutted</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.43 / 00:14.38</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.42 / 00:19.78</Data></Cell>
+    <Cell><Data ss:Type="String">rubics cube / blue rubics cube</Data></Cell>
+    <Cell><Data ss:Type="String">vor bzw neben blauen Rubics Cube / auf bunten Rubics cube</Data></Cell>
+    <Cell><Data ss:Type="Number">2</Data></Cell>
+   </Row>
+  </Table>
+  <WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel">
+   <PageSetup>
+    <Header x:Margin="0.3"/>
+    <Footer x:Margin="0.3"/>
+    <PageMargins x:Bottom="0.78740157499999996" x:Left="0.7" x:Right="0.7"
+     x:Top="0.78740157499999996"/>
+   </PageSetup>
+   <Unsynced/>
+   <Selected/>
+   <Panes>
+    <Pane>
+     <Number>3</Number>
+     <ActiveRow>22</ActiveRow>
+     <ActiveCol>6</ActiveCol>
+    </Pane>
+   </Panes>
+   <ProtectObjects>False</ProtectObjects>
+   <ProtectScenarios>False</ProtectScenarios>
+  </WorksheetOptions>
+ </Worksheet>
+</Workbook>
