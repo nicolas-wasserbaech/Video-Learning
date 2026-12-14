@@ -18,6 +18,22 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Objekterkennung per Text-Prompt (YOLOE-26). Ultralytics steht unter AGPL-3.0.
+# PyTorch mit CUDA vorher passend installieren (setup.ps1 erledigt das für RTX-50-Karten: cu128).
+detect = [
+    "ultralytics>=8.4",
+    # Textencoder-Tokenizer für YOLOE-Text-Prompts; Ultralytics würde ihn sonst beim ersten Aufruf
+    # selbst nachinstallieren (und einen Neustart verlangen).
+    "clip @ git+https://github.com/ultralytics/CLIP.git",
+]
+# Automatische Kamerageometrie (Neigung, Bildwinkel) aus einem Bild: MoGe-2 (Microsoft, MIT-Lizenz), und
+# Schnitterkennung (PySceneDetect, BSD-3). Beide ziehen eine andere OpenCV-Variante nach – setup.ps1 repariert das.
+geometry = ["moge @ git+https://github.com/microsoft/MoGe.git", "scenedetect>=0.7"]
+# Lokales Bild-Sprach-Modell (Qwen3.5, Apache-2.0) zum Benennen der Objekte ohne Annotation; Gewichte lädt
+# scripts/setup_assets.py einmalig, danach läuft alles offline (vidlearn/video/vlm.py).
+vlm = ["transformers>=5.5", "accelerate>=1.10"]
+# Greifzentrierte Objektverfolgung (SAM 2.1 + DINOv2, Apache-2.0); Gewichte wie beim VLM über setup_assets.py
+segment = ["transformers>=5.5"]
 
 [tool.setuptools.packages.find]
 include = ["vidlearn*"]

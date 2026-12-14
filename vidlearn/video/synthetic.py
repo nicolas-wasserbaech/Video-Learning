@@ -75,9 +75,13 @@ def make_synthetic_track(
     drop_rate: float = 0.0,
     seed: int = 0,
     side_approach: bool = False,
+    second_camera: tuple[float, float, float] | None = None,
 ) -> tuple[HandTrack, dict]:
     """Synthetischer Hand-Track. truth enthält u. a. die Objektbahn (`object_table`) und die passende
-    `object_track` (ObjectTrack mit projizierten Würfelboxen) für Tests der objektbasierten Greiferkennung."""
+    `object_track` (ObjectTrack mit projizierten Würfelboxen) für Tests der objektbasierten Greiferkennung.
+
+    second_camera = (Schnittzeit, Neigung, Abstand): ab der Schnittzeit filmt eine zweite Kamera (Schnitt wie in
+    YouTube-Videos). truth["shots"] (Indexbereiche) und truth["cameras"] ((R, cam_pos) je Einstellung)."""
     rng = np.random.default_rng(seed)
     keys = demo_keyframes(A, B, side_approach=side_approach)
     t = np.arange(0.0, keys[-1][0] + 1e-9, 1.0 / fps)
@@ -89,18 +93,28 @@ def make_synthetic_track(
         grasp[m] = p0 + s[:, None] * (p1 - p0)
         ap[m] = a0 + s * (a1 - a0)
 
-    R = cam_to_table_rotation(pitch_deg)  # Kamera → Tisch
     look = 0.5 * (np.asarray(A) + np.asarray(B))
-    s_, c_ = np.sin(np.radians(pitch_deg)), np.cos(np.radians(pitch_deg))
-    cam_pos = look + cam_distance * np.array([c_, 0.0, s_])
+
+    def camera(pitch, dist):
+        s_, c_ = np.sin(np.radians(pitch)), np.cos(np.radians(pitch))
+        return cam_to_table_rotation(pitch), look + dist * np.array([c_, 0.0, s_])
+
+    R, cam_pos = camera(pitch_deg, cam_distance)  # Kamera → Tisch
+    cams = [(R, cam_pos)]
+    i_cut = len(t)
+    if second_camera is not None:
+        t_cut, pitch2, dist2 = second_camera
+        i_cut = int(np.searchsorted(t, t_cut))
+        cams.append(camera(pitch2, dist2))
     K = Intrinsics.from_fov(width, height, fov_deg)
 
     n = len(t)
     image_lm = np.zeros((n, 21, 3), np.float32)
     world_lm = np.zeros((n, 21, 3), np.float32)
     for i in range(n):
+        Ri, ci = cams[1] if i >= i_cut else cams[0]
         P = grasp[i] + hand_template(ap[i])  # Handframe = Tischframe-Ausrichtung
-        p_cam = (P - cam_pos) @ R  # = R^T (P - cam_pos)
+        p_cam = (P - ci) @ Ri  # = R^T (P - cam_pos)
         uv = K.project(p_cam) + rng.normal(0.0, noise_px, (21, 2))
         image_lm[i, :, 0] = uv[:, 0] / width
         image_lm[i, :, 1] = uv[:, 1] / height
@@ -118,7 +132,8 @@ def make_synthetic_track(
 
     # Objekt (Würfel, 5 cm): liegt bei A, wird ab Greifende (2,5 s) mit der Hand getragen, liegt ab 5,2 s bei B
     obj = np.where((t < 2.5)[:, None], A, np.where((t > 5.2)[:, None], B, grasp))
-    p_cam = (obj - cam_pos) @ R
+    p_cam = np.array([(obj[i] - (cams[1] if i >= i_cut else cams[0])[1]) @ (cams[1] if i >= i_cut else cams[0])[0]
+                      for i in range(n)])  # fmt: skip
     center = K.project(p_cam)
     size = K.fx * 0.05 / p_cam[:, 2]
     boxes = np.column_stack([center - size[:, None] / 2, size, size])
@@ -126,7 +141,8 @@ def make_synthetic_track(
                                {"method": "synthetisch", "start": 0.0, "end": None, "stride": 1})  # fmt: skip
     truth = {"A": np.asarray(A, float), "B": np.asarray(B, float), "grasp_table": grasp, "aperture": ap,
              "cam_pos": cam_pos, "t_grasp": 2.0, "t_release": 5.2, "object_table": obj,
-             "object_track": object_track}  # fmt: skip
+             "object_track": object_track, "shots": [(0, i_cut)] + ([(i_cut, n)] if i_cut < n else []),
+             "cameras": cams, "K": K}  # fmt: skip
     return track, truth
 
 

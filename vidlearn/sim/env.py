@@ -29,7 +29,7 @@ from vidlearn.sim.scene import (
     WRIST_CAMERA,
     build_model,
 )
-from vidlearn.sim.tasks import TASKS
+from vidlearn.sim.tasks import make_task_class
 from vidlearn.sim.viz import Overlay
 
 CONTROL_MODES = ("joint_pos", "ee_abs", "ee_delta")
@@ -41,7 +41,7 @@ class TabletopEnv(gym.Env):
 
     def __init__(
         self,
-        task: str = "pick_place",
+        task: str | dict = "pick_place",
         control_mode: str = "ee_abs",
         render_mode: str | None = None,
         control_hz: float = 20.0,
@@ -54,15 +54,14 @@ class TabletopEnv(gym.Env):
         max_joint_speed: float = 2.0,
         terminate_on_success: bool = False,
     ):
-        if task not in TASKS:
-            raise ValueError(f"Unbekannte Aufgabe '{task}', verfügbar: {list(TASKS)}")
         if control_mode not in CONTROL_MODES:
             raise ValueError(f"Unbekannter Steuermodus '{control_mode}', verfügbar: {CONTROL_MODES}")
         if render_mode not in (None, *self.metadata["render_modes"]):
             raise ValueError(f"Unbekannter render_mode '{render_mode}'")
 
-        task_cls = TASKS[task]
-        self.task_name = task
+        task_cls = make_task_class(task)  # Name (TASKS) oder Mehrschritt-Beschreibung (tasks.spec_task_desc)
+        self.task_name = task if isinstance(task, str) else task_cls.name
+        self.task_desc = task
         self.control_mode = control_mode
         self.render_mode = render_mode
         self.model = build_model(task_cls.scene)
@@ -117,6 +116,9 @@ class TabletopEnv(gym.Env):
         }
         if self.task.scene.cubes:
             obs["object_poses"] = spaces.Box(-inf, inf, (len(self.task.scene.cubes), 7), np.float32)
+            # halbe Kanten je Objekt (5-cm-Würfel oder Quader aus SceneConfig.sizes) – fest je Aufgabe
+            self._object_half = np.array([self.task.scene.half(i) for i in range(len(self.task.scene.cubes))], np.float32)
+            obs["object_half"] = spaces.Box(0.0, 1.0, self._object_half.shape, np.float32)  # halbe Kanten in m
         if image_obs:
             h, w = image_size
             for cam in self.image_cameras:
@@ -254,6 +256,7 @@ class TabletopEnv(gym.Env):
             obs["object_poses"] = np.stack(
                 [d.qpos[self.task.cube_qadr[c] : self.task.cube_qadr[c] + 7] for c in self.task.scene.cubes]
             ).astype(np.float32)
+            obs["object_half"] = self._object_half.copy()
         if self.image_obs:
             for cam in self.image_cameras:
                 obs[f"image_{cam}"] = self.render_rgb(cam, self.image_size, overlay=False)
