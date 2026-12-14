@@ -11,8 +11,9 @@ Die Annotationstabelle braucht je Schritt eine Zeile (erste Spalte = Dateiname o
 auf <Objekt>). Mehrschritt-Videos: mehrere Zeilen mit demselben Namen. Videos ohne Prompt nutzen den
 Standard-Prompt (Würfel). Zwischenergebnisse werden mit scripts/video_to_trajectory.py geteilt (data/from_video/).
 Verglichen werden Zeitpunkte (Greifen/Ablegen), Zielrelation, Bezugs-Gegenstand und Schrittanzahl (aus der TaskSpec,
-<name>_task.json).
-Ergebnis: Tabelle in der Konsole und Bericht in data/eval/ (Markdown, CSV, JSON).
+<name>_task.json), dazu je Clip, ob er ganz verstanden ist (alle Schritte, Zeiten ±1 s, Relation).
+Ergebnis: Tabelle in der Konsole und Bericht in data/eval/ (Markdown, CSV, JSON). Die ehrliche Ende-zu-Ende-Zahl
+(verstanden und von der Policy gelöst) liefert scripts/end_to_end.py aus dem CSV-Bericht und der Ausbeute.
 """
 
 from __future__ import annotations
@@ -73,6 +74,8 @@ def main() -> int:
                     help="Objektverfolgung (siehe video_to_trajectory.py --tracker)")
     ap.add_argument("--static-objects", action="store_true",
                     help="nie bewegte Objekte in die Szene stellen (siehe video_to_trajectory.py --static-objects)")
+    ap.add_argument("--zustandswechsel", action=argparse.BooleanOptionalAction, default=True,
+                    help="Schritte über Schnitte absichern, Standard (siehe video_to_trajectory.py --zustandswechsel)")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 
@@ -103,7 +106,7 @@ def main() -> int:
             continue
         prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(ann.prompt))
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
-                               static_objects=args.static_objects)
+                               static_objects=args.static_objects, zustandswechsel=args.zustandswechsel)
         t0 = time.time()
         log = io.StringIO()
         try:
@@ -172,11 +175,11 @@ def main() -> int:
         w = csv.writer(f, delimiter=";")
         w.writerow(["video", "aufnahme_annotiert", "aufnahme_erkannt", "delta_aufnahme", "ablage_annotiert",
                     "ablage_erkannt", "delta_ablage", "ziel_annotiert", "ziel_erkannt", "simulation_erfolg", "hinweis",
-                    "bezug_erkannt", "bezug_richtig"])  # fmt: skip
+                    "bezug_erkannt", "bezug_richtig", "schritte_erkannt"])  # fmt: skip
         for r in rows:
             w.writerow([r.name, r.annotation.grasp, r.t_grasp, r.err_grasp, r.annotation.release, r.t_release,
                         r.err_release, r.annotation.goal, r.goal_detected, r.success, r.note, r.ref_detected,
-                        r.ref_correct])  # fmt: skip
+                        r.ref_correct, r.steps_detected])  # fmt: skip
     (out_dir / f"{prefix}_{stamp}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     print(f"\nBericht: {out_dir / f'{prefix}_{stamp}.md'}")
     return 0

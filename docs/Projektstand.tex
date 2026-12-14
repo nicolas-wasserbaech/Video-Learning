@@ -1,0 +1,962 @@
+% Projektstand Video_Learning, Stand 10. Dezember 2026
+% Kompilieren: pdflatex Projektstand.tex (zweimal, wegen Inhaltsverzeichnis) oder in Overleaf hochladen.
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[ngerman]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\setlist[itemize]{leftmargin=*,itemsep=1pt,topsep=3pt,parsep=0pt}
+\setlist[enumerate]{leftmargin=*,itemsep=1pt,topsep=3pt,parsep=0pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\renewcommand{\arraystretch}{1.15}
+
+% Kurzbefehle
+\newcommand{\pf}{\ensuremath{\rightarrow}}
+\newcommand{\q}[1]{\glqq #1\grqq{}}
+\newcommand{\pct}{\,\%}
+\newcommand{\tagbox}[2]{\textcolor{#1}{\textsf{\small[#2]}}}
+\newcommand{\Std}{\tagbox{green!45!black}{Standard}}
+\newcommand{\Opt}{\tagbox{blue!65!black}{Option}}
+\newcommand{\Verw}{\tagbox{red!65!black}{verworfen}}
+\newcommand{\Offen}{\tagbox{orange!85!black}{offen}}
+\newcommand{\Zur}{\tagbox{gray!70!black}{zurückgestellt}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\title{\textbf{Video\_Learning}\\[4pt]
+  \large Roboterbewegungen aus unbeschrifteten Videos\\
+  Projektstand, verfolgte und verworfene Ideen, Ergebnisse und Ausblick}
+\author{Projektdokumentation}
+\date{Stand: 10.~Dezember 2026}
+
+\begin{document}
+\maketitle
+
+\noindent\textbf{Legende.} \Std{} übernommen und heute Standard \quad
+\Opt{} umgesetzt, aber nur als Schalter \quad
+\Verw{} ausprobiert und nicht übernommen \quad
+\Zur{} vorerst ruhend \quad
+\Offen{} ungelöst.\\
+Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf die drei Videosets
+\emph{Training / T1--T23 / Set~B} (Abschnitt~\ref{sec:daten}).
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Auf einen Blick}
+%=====================================================================
+\begin{itemize}
+  \item \textbf{Ziel:} Aus unbeschrifteten Videos (langfristig YouTube) ableiten, was ein Roboter tun soll, und
+        daraus eine Policy lernen, die die Aufgabe in neuen Szenen löst. Vorerst in der Simulation (Franka Panda am
+        Tisch, MuJoCo), später übertragbar auf verschiedene echte Roboter. Endziel: ein \textbf{Weltmodell}.
+  \item \textbf{Phase~1} (Simulation und Bewertung) ist fertig.
+  \item \textbf{Phase~2} (Video \pf{} Roboterbahn) läuft vollautomatisch: Schnitte, Hände, Objekte, Kamerageometrie,
+        3D-Rekonstruktion, Retargeting und nachgestellte Szene. Die Szene wird in der Simulation geprüft.
+  \item \textbf{Phase~3} (Video \pf{} Aufgabe \pf{} Policy): Meilenstein~3.1 (Pick-and-Place) und 3.2
+        (mehrstufige Aufgaben ohne Aufgabencode) sind umgesetzt.
+  \item \textbf{Wichtigste Ergebnisse:}
+  \begin{itemize}
+    \item Eine Policy nur aus 11 Videos erreicht Expertenniveau (95 vs.\ 96\pct) und ist robuster als die Policy aus
+          dem programmierten Experten (Objekt versetzt: 96 vs.\ 57\pct).
+    \item Die Videobahn gelingt in der Simulation heute bei 21/22, 21/23 und 13/16 Clips.
+    \item Die \textbf{Ausbeute} (die gelernte Policy löst die Aufgabe in der nachgestellten Videoszene) liegt bei
+          76 / 68 / 54\pct\ (Fähigkeitsdaten v7), mit mehr Daten bei 81 / 72 / 55\pct.
+    \item Die Ausbeute prüft aber nicht, ob die Aufgabe richtig verstanden wurde. Die \textbf{ehrliche
+          Ende-zu-Ende-Zahl} (seit 10.12.\ Leitkennzahl) zählt den Policy-Erfolg nur in ganz verstandenen Clips: alle
+          Schritte, Zeiten $\pm$1\,s, Relation. Ganz verstanden sind 12/22, 10/23 und 1/16 Clips, Ende-zu-Ende
+          \textbf{43 / 32 / 3\pct}. Ohne Labels (YouTube-Modus) praktisch gleich: 11/22, 11/23, 0/16 Clips,
+          \textbf{40 / 37 / 0\pct}. Seit 14.12.\ (\q{auf X} aus dem Bild, Schritte über Schnitte) steht Set~B bei
+          3/16 Clips und \textbf{13\pct}, ohne Labels bei 2/16 und \textbf{11\pct}; Training und T1--T23 unverändert.
+  \end{itemize}
+  \item \textbf{Kernbefund:} Der Engpass ist das \emph{Verstehen} des Videos, nicht das \emph{Handeln}. Auf
+        annotierten (also richtig verstandenen) Abläufen gelingt das Handeln meist zu 81--98\pct. Auf ungesehenem Material
+        (Set~B) fällt das Verstehen deutlich ab. Auf Set~B, dem YouTube-ähnlichsten Material, sind nur 3 von 16 Clips
+        ganz verstanden. Schritte, durch die ein Schnitt läuft, waren dort in der Diagnose vom 10.12.\ nur zu 2 von 16
+        richtig (ohne Schnitt 7 von 14).
+  \item \textbf{Größter Einzelhebel:} Die greifzentrierte Objektverfolgung (\q{die Hand bestimmt, welches Objekt
+        zählt}) mit SAM~2.1 und DINOv2. Auf Set~B stiegen die richtig erkannten Schritte von 4 auf 8 von 16, die
+        Griffe innerhalb $\pm$0,5\,s von 21 auf 44\pct.
+  \item \textbf{Verworfen bzw.\ ohne Gewinn:} Selbstverbesserung der Policy, Residual-RL mit PPO, Datensteuerung
+        über Ensemble-Uneinigkeit, größeres Erkennungsmodell, Ablegehöhe aus der Handbahn, metrischer Maßstab aus
+        MoGe, Farbprofile zur Objektidentität, DART-Rauschen.
+  \item \textbf{Als Nächstes:}
+  \begin{itemize}
+    \item YouTube-Pilot (entschieden 10.12.): 20--30 Clips, per Zufall in Entwicklung und ungesehenen Test geteilt,
+          gemessen ohne Labels mit der ehrlichen Ende-zu-Ende-Zahl;
+    \item Verstehen auf Set~B: verbleibende \q{auf X}-Fehler (TT6, TT16, TT4) und Zeiten in langen Schnitt-Clips;
+    \item Handeln (RL, Fähigkeitsdaten, Weltmodell) ruht, bis die Verstehens-Decke steigt.
+  \end{itemize}
+\end{itemize}
+
+%=====================================================================
+\section{Ausgangspunkt, Ziel und Leitprinzipien}
+%=====================================================================
+\subsection{Forschungsfrage (Recherche vom 16.11.2026)}
+\begin{itemize}
+  \item \textbf{Problem:} Aufgaben mit schwerer Exploration sind per RL kaum lösbar, Belohnungsfunktionen sind schwer
+        zu entwerfen, Roboter-Expertendaten sind knapp und teuer.
+  \item \textbf{Chance:} Expertenvideos gibt es massenhaft, aber ohne Aktionslabels.
+  \item \textbf{Kerngedanke:} Das \emph{Was} (wie soll sich die Welt verändern?) steckt im Video und ist unabhängig
+        vom Körper. Das \emph{Wie} (Gelenkwinkel, Kräfte) ist roboterspezifisch und muss mit wenig Roboterdaten bzw.\
+        in der Simulation gelernt werden.
+  \item \textbf{Ansätze in der Literatur:}
+  \begin{itemize}
+    \item Inverse Dynamics / Pseudo-Labels (VPT);
+    \item Latent-Action-Modelle (LAPA, UniVLA, Moto, CLAM);
+    \item Zwischenrepräsentationen (Track2Act, ATM);
+    \item Videogenerierung als Planer (UniPi, Gen2Act);
+    \item Retargeting menschlicher Bewegung (DexMV, HumanPlus);
+    \item Belohnung aus Video (R3M, VIP);
+    \item Weltmodelle (V-JEPA~2, Cosmos, Dreamer~4).
+  \end{itemize}
+  \item \textbf{Offene Probleme laut Recherche:} Lücke zwischen menschlichem und Roboterkörper (Embodiment-Gap),
+        fehlende Kraftinformation, Segmentierung unstrukturierter Videos, verlässliche Evaluation. Rohe
+        YouTube-Videos für feine Manipulation gelten als ungelöst.
+  \item \textbf{Gewählter Einstieg:}
+  \begin{itemize}
+    \item Retargeting der menschlichen Hand auf den Greifer;
+    \item objektbezogene Datenvermehrung (MimicGen-artig), bei der die Simulation falsche Pseudo-Labels aussortiert;
+    \item darauf eine zielkonditionierte Policy.
+  \end{itemize}
+  Latente Aktionen und Weltmodelle sind als spätere Stufen eingeplant.
+\end{itemize}
+
+\subsection{Leitprinzipien (im Projektverlauf entstanden)}
+\begin{itemize}
+  \item \textbf{Lernen statt festschreiben} (entschieden am 26.11.): Was der Roboter wegen seines Körpers anders machen
+        muss als die Hand, soll er aus den Folgen in der Simulation lernen. Fest eingebaute Hilfen sind als
+        \q{vorgeschrieben} markiert und sollen ersetzt werden: der Sicherheitstrichter im Retargeting und das feste
+        Anheben beim Schrittwechsel im Sequenzer.
+  \item \textbf{Leitkennzahl ehrlich Ende-zu-Ende} (seit 10.12.): Mittel über \emph{alle} Clips aus dem Policy-Erfolg
+        in der nachgestellten Videoszene, wenn der Clip ganz verstanden ist, sonst 0. Ein Clip ohne Szene zählt 0.
+        Die frühere Leitkennzahl \emph{Ausbeute} prüfte das Verstehen nicht und ließ Clips ohne Szene aus dem Nenner.
+        Sie misst heute nur noch das Handeln.
+  \item \textbf{Messdisziplin:}
+  \begin{itemize}
+    \item jede Änderung auf allen drei Sets messen, alt gegen neu mit demselben Code;
+    \item ein Gate vor jeder Übernahme als Standard;
+    \item kein Code-Umbau während laufender Messungen.
+  \end{itemize}
+  \item \textbf{Ehrlichkeit:} Ein Testset, an dem verbessert wurde, gilt danach als Abstimmungsdatensatz. Ungesehene
+        Messungen werden nicht nachträglich angefasst.
+  \item \textbf{Lokal und offline:} Alle Modelle laufen lokal und werden nur einmal heruntergeladen: MediaPipe,
+        YOLOE-26, MoGe-2, SAM~2.1, DINOv2 und Qwen3.5-2B. Zu den Lizenzen:
+  \begin{itemize}
+    \item YOLOE steht unter AGPL-3.0, die übrigen Modelle unter Apache-2.0 bzw.\ MIT.
+    \item SAM~3 wurde bewusst nicht genutzt: eigene Lizenz, Zugangsbeschränkung, zu groß für 8\,GB.
+  \end{itemize}
+  \item \textbf{Annotationen} pflegt der Nutzer selbst. Der Code ändert sie nie; Tippfehler werden per
+        Kommandozeilen-Korrektur behandelt.
+  \item \textbf{Rechner:} Windows-PC mit RTX~5060 (8\,GB) und Ryzen~7~5700X.
+\end{itemize}
+
+%=====================================================================
+\section{Daten und Messgrößen}\label{sec:daten}
+%=====================================================================
+\begin{itemize}
+  \item \textbf{Trainings- bzw.\ Abstimmungsclips (22):} eigene Aufnahmen, feste Kamera.
+  \begin{itemize}
+    \item Video\_1--5: Würfel, Kamera steil mit 66--72$^\circ$;
+    \item Video\_30Grad: Hochformat, flach;
+    \item Video\_1\_Figure: Actionfigur liegend gegriffen, stehend neben einer Maus abgestellt;
+    \item Video\_6\_hard: zwei Hände und eine eingeblendete Nahaufnahme;
+    \item Video\_7--15: Kopfhörer, Schlüssel, Controller, Spielzeugauto u.\,a., teils mit Perspektivwechsel;
+    \item Video\_16--20: mehrstufig (Stapel, Turm, Würfel mit Etui).
+  \end{itemize}
+  \item \textbf{Testset T1--T23} (25./26.11.):
+  \begin{itemize}
+    \item neue Objekte, Tische und Neigungen;
+    \item Mehrschritt-Clips mit neuen Kombinationen (der eigentliche Test, ob neue Aufgaben ohne neuen Code gehen);
+    \item Schnitt-Clips T20--T23.
+  \end{itemize}
+  Einmal ungesehen gemessen, danach für \q{Verstehen~2.0} genutzt, seitdem Abstimmungsdaten.
+  \item \textbf{Set~B, TT1--TT16} (29.11.): 12 mehrstufig, 15 mit Schnitten, viele Unterlagen (\q{auf X}). Zweimal
+        ungesehen gemessen (mit und ohne Labels), seitdem Abstimmungsdaten.
+  \item \textbf{Annotation je Schritt:} Greif- und Ablagezeit, Objektname, Ziel (frei / neben X / auf X), Zahl der
+        Schnitte, Besonderheiten.
+  \item \textbf{Messgrößen:}
+  \begin{itemize}
+    \item \emph{Verstehen:} Greifen bzw.\ Ablegen innerhalb $\pm$0,5\,s, Schritte richtig, Relation richtig und seit
+          4.12.\ \q{Bezug richtig} (der richtige Gegenstand).
+    \item \emph{Übertragen:} Die Videobahn gelingt in der nachgestellten Szene (\q{Videobahn}).
+    \item \emph{Handeln:} Standardaufgaben in zufälligen Szenen (3 Trainings-Seeds, 100 Testszenen) und die Ausbeute
+          in den Videoszenen.
+    \item \emph{Ende zu Ende} (seit 10.12., \texttt{scripts/end\_to\_end.py}): \q{ganz verstanden} heißt, alle
+          annotierten Schritte sind erkannt, jedes Greifen und Ablegen liegt innerhalb $\pm$1\,s, und jede Relation
+          stimmt. \q{Frei} und \q{neben} gelten dabei als gleich, weil der Ablageort derselbe ist; die strenge
+          Fassung trennt sie. Ehrlich Ende-zu-Ende = Policy-Erfolg in ganz verstandenen Clips, sonst 0, gemittelt
+          über alle Clips. Dazu ein Trichter, der zeigt, an welcher Stufe jeder Clip scheitert.
+  \end{itemize}
+\end{itemize}
+
+%=====================================================================
+\section{Zeitlicher Überblick}
+%=====================================================================
+\begin{longtable}{@{}L{2.0cm}L{14.0cm}@{}}
+\toprule
+\textbf{Datum} & \textbf{Schritt} \\ \midrule
+\endhead
+21.11. & Recherche als Ausgangspunkt; Phase~1 (Simulation); Start Phase~2 (Hand \pf{} Bahn);
+         objektbasierte Greiferkennung; Entscheidung für YOLOE-26. \\
+21./22.11. & Automatische Kamerageometrie (MoGe-2), Schnitterkennung (PySceneDetect), annotiertes Evaluationsset und
+         Auswerteskript. \\
+22./23.11. & Plan Phase~3, Meilenstein~3.1 (Pick-and-Place aus Video), Flow-Matching-Kopf statt L1-Regression. \\
+23./24.11. & Video\_7--15 freigegeben, Mehrobjekt-Verfolgung, Meilenstein~3.2 (mehrstufig ohne Aufgabencode). \\
+25./26.11. & Testset T1--T23 inkl.\ Schnitt-Clips; \q{Verstehen 2.0} (Kameras bei Schnitten und Einblendungen,
+         Objekte über Schnitte). \\
+26./27.11. & Fähigkeitsdaten v3/v4, Kennzahl Ausbeute (v4: 81\pct). \\
+29.11. & Set~B; lokales Sprachbildmodell Qwen benennt Objekte ohne Annotation; \q{Verstehen 3.0};
+         Selbstverbesserung und Residual-RL (beide ohne Gewinn). \\
+30.11./1.12. & \q{Verfolgung 2.0} (greifzentriert, SAM~2.1 + DINOv2) wird Standard; Szenen-Entzerrung;
+         Erkennung zeitverzögerter Schnitte; Relationen ohne Ablegehöhe. \\
+2./3.12. & Gemeinsame Verfolgung beider Hände; Prüfung gehaltener Objekte; Unterlagen (\q{auf X}) mit Maßen. \\
+4.12. & Kennzahl \q{Bezug richtig}; Bezugswahl und \q{auf vs.\ dahinter} untersucht (nicht übernommen). \\
+5.12. & Fähigkeitsdaten v5/v6 (Unterlagen), Merkmale v2 (Ausdehnungen), Bewertung echter 3D-Formen. \\
+6.12. & Fähigkeitsdaten v7 (Schritte der Mehrschritt-Videos), schnellere Messung, Ensemble-Warnsignal; Weltmodell als
+         Endziel festgelegt. \\
+7.12. & Datensteuerung über Ensemble-Uneinigkeit (nicht besser als Zufall). \\
+10.12. & Ehrliche Ende-zu-Ende-Zahl als neue Leitkennzahl (43 / 32 / 3\pct\ statt Ausbeute 75 / 68 / 54\pct;
+         ohne Labels 40 / 37 / 0\pct);
+         Entscheidung YouTube-Pilot; Diagnose der Schritt-Segmentierung (Schnitte als Haupttreiber). \\
+13./14.12. & \q{Auf X} entscheidet das Bild (S3a) und Schritte über Schnitte hinweg (\texttt{--zustandswechsel}) werden
+         Standard: Set~B ehrlich 3 \pf{} 13\pct\ (ohne Labels 0 \pf{} 11\pct). \\
+\bottomrule
+\end{longtable}
+
+%=====================================================================
+\section{Phase 1: Simulation und Bewertung}
+%=====================================================================
+\textbf{Umgesetzt}
+\begin{itemize}
+  \item \textbf{Grundaufbau:} MuJoCo mit Franka Panda aus MuJoCo Menagerie. Die Szene wird im Code gebaut, nicht über
+        XML-Dateien. Aufgaben: \texttt{reach}, \texttt{pick\_place}, \texttt{stack}; dazu eine Gymnasium-API.
+  \item \textbf{Steuerung} mit 20\,Hz, differentieller IK und drei Aktionsräumen (absolute bzw.\ relative TCP-Pose,
+        Gelenkwinkel).
+  \item \textbf{Trajektorienformat} (\texttt{.npz} mit Metadaten) als Vertrag zwischen Videomodell und Simulator.
+  \item \textbf{Programmierter Experte} (offen abgespielt) mit Gegenprobe: In einer anderen Szene muss dieselbe Bahn
+        scheitern.
+  \item \textbf{Werkzeuge:} Viewer, Soll- und Ist-Bahn als Overlay, Vergleichsvideos Video $\leftrightarrow$
+        Simulation.
+  \item \textbf{Später ergänzt:} generische mehrstufige Aufgaben aus einer Beschreibung, ohne Aufgabencode je Video.
+        Prädikate: Zone, \q{auf}, \q{neben} mit Versatz, Unterlagen als Quader mit Maßen.
+\end{itemize}
+\textbf{Was funktioniert hat}
+\begin{itemize}
+  \item \textbf{Geschwindigkeits-Vorsteuerung} plus Sollwert-Interpolation: Der Nachlauf der Positionsregler sank von
+        ca.\ 4\,cm auf ca.\ 1\,mm. Ohne sie ist kein präzises Abspielen möglich.
+  \item \textbf{Greiferregler 5$\times$ verstärkt:} Das Menagerie-Original klemmt nur mit ca.\ 2,5\,N, Würfel rutschten
+        heraus.
+  \item \textbf{Erfolgskriterien verlangen das Loslassen:} Ein Objekt über dem Ziel festzuhalten zählt nicht.
+  \item \textbf{Tests} sichern ab, dass der Experte mindestens 90\pct\ Erfolg bei unter 1\,cm Bahnfehler erreicht.
+\end{itemize}
+\textbf{Grenzen (bewusst):} Jedes Objekt wird durch einen Würfel bzw.\ Quader vertreten; der Greifer steht senkrecht;
+die Policy sieht Zustände (Objektposen), keine Bilder.
+
+%=====================================================================
+\section{Phase 2: Vom Video zur Roboterbahn (Verstehen)}
+%=====================================================================
+\subsection{Die Pipeline heute}
+\begin{enumerate}
+  \item \textbf{Schnitte und Kameragruppen:}
+  \begin{itemize}
+    \item Schnitterkennung mit PySceneDetect;
+    \item Einstellungen derselben Kamera werden über den Bildhintergrund erkannt und teilen ein Koordinatensystem;
+    \item eingeblendete Hochkant-Aufnahmen (schwarze Balken) werden erkannt;
+    \item zeitverzögerte Wiederholungen nach Schnitten werden erkannt und übersprungen.
+  \end{itemize}
+  \item \textbf{Hände:}
+  \begin{itemize}
+    \item MediaPipe, beide Hände gemeinsam verfolgt;
+    \item je Einstellung zählt die Hand, die \emph{an einem Objekt und in Bewegung} ist.
+  \end{itemize}
+  \item \textbf{Objekte, greifzentriert:}
+  \begin{itemize}
+    \item Greif-Kandidaten aus dem Verweilen der Hand;
+    \item SAM~2.1 markiert das Objekt im letzten freien Bild vor dem Greifen;
+    \item eine Tragephase gilt nur, wenn sich die Maske mit der Hand bewegt;
+    \item DINOv2 liefert das Aussehen, alle Tragephasen werden gemeinsam Objekten zugeordnet;
+    \item Namen kommen aus YOLOE-26 (Text-Prompt) oder vom lokalen Qwen.
+  \end{itemize}
+  \item \textbf{Kamera:}
+  \begin{itemize}
+    \item MoGe-2 schätzt je Einstellung Tischebene und Bildwinkel, mit Plausibilitätsprüfung;
+    \item den metrischen Maßstab liefert die Handgröße.
+  \end{itemize}
+  \item \textbf{3D-Hand:} Die Position im Kameraraum folgt aus 2D-Landmarks und metrischer Handform als lineares
+        Ausgleichsproblem.
+  \item \textbf{Retargeting:}
+  \begin{itemize}
+    \item je Einstellung, an Schnitten stetig verbunden;
+    \item Arbeitsraum-Anpassung und Höhenkorrektur an Greif- und Ablagepunkten;
+    \item Sicherheitstrichter (\q{vorgeschrieben});
+    \item Entzerrung enger Szenen;
+    \item Bezüge und Unterlagen per Bildprojektion in der Szene.
+  \end{itemize}
+  \item \textbf{TaskSpec:} Objekte, Schritte und Zielrelation (frei / neben X / auf X) samt Bezugsobjekt. Danach wird
+        die Videobahn in der nachgestellten Szene simuliert.
+\end{enumerate}
+
+\subsection{Verfolgte Ideen und Entscheidungen}
+
+\subsubsection*{Greiferkennung und Zeitpunkte}
+\begin{itemize}
+  \item \Verw{} \textbf{Greifen aus dem Daumen-Zeigefinger-Abstand:}
+  \begin{itemize}
+    \item Bei Video\_1 greift die ganze Hand den Würfel, die Simulation verhielt sich sichtbar falsch.
+    \item Ersetzt durch \textbf{objektbasierte Greiferkennung}: Das Objekt bewegt sich, also ist es in der Hand.
+    \item Der Fingerabstand bleibt nur als Rückfall.
+  \end{itemize}
+  \item \Std{} \textbf{Zeitpunkte wie annotiert:} Gemessen werden Kontaktereignisse, nicht die Objektbewegung.
+  \begin{itemize}
+    \item Greifen = Mitte der Ruhephase der Hand am Objekt;
+    \item Ablegen = Moment, in dem sich die Hand löst;
+    \item das Objekt steht meist 0,3--1,3\,s vor dem Loslassen still.
+  \end{itemize}
+  Ergebnis auf den ersten Clips: mittlerer Fehler 0,23\,s (Greifen) und 0,14\,s (Ablegen).
+\end{itemize}
+
+\subsubsection*{Objekterkennung}
+\begin{itemize}
+  \item \Verw{} \textbf{Veränderungserkennung + CSRT-Tracker:}
+  \begin{itemize}
+    \item Verlangt eine feste Kamera und dass das Objekt am Ende woanders liegt.
+    \item Versagte bei anderem Blickwinkel (Video\_30Grad).
+    \item CSRT driftete mit der Hand auf die Computermaus (Video\_1\_Figure).
+  \end{itemize}
+  Heute nur noch Rückfall.
+  \item \Std{} \textbf{YOLOE-26 mit Text-Prompt}, gewählt statt YOLO-World. Begründung des Nutzers: Beim echten Roboter
+        ist mit \q{Bewege den Würfel} der Prompt ohnehin gegeben. YOLOE liefert Masken und erlaubt mehrere
+        Prompt-Arten. Mehrere Umschreibungen sind nötig: \q{cube} allein findet den bunten Würfel von oben kaum.
+  \item \Opt{} \textbf{Lokales Sprachbildmodell (Qwen3.5-2B)} benennt bewegte Objekte ohne Annotation. Ergebnis
+        etwa gleich wie mit Labels: Videobahn 75 vs.\ 75\pct\ (Training), 13 vs.\ 14/23 und 3 vs.\ 5/16.
+  \item \Verw{} \textbf{Größeres Modell \texttt{yoloe-26l}:}
+  \begin{itemize}
+    \item erkennt schwierige Objekte besser (Set~B Videobahn 4 \pf{} 6/16);
+    \item auf den Trainingsclips aber schlechter (Videobahn 75 \pf{} 62\pct, Schritte 19 \pf{} 14/22);
+    \item die Verfolgung ist auf das kleine Modell abgestimmt.
+  \end{itemize}
+\end{itemize}
+
+\subsubsection*{Objektverfolgung}
+\begin{itemize}
+  \item \Verw{} (heute Rückfall) \textbf{Zustands-Tracker:} eine Viterbi-Zustandsfolge mit physikalischen Regeln.
+  \begin{itemize}
+    \item \emph{Regeln:} Ein Objekt bewegt sich nur mit der Hand; ein Ort ist nach dem Greifen leer und vor dem
+          Ablegen frei; Farbprofile müssen passen; ein Ruheort muss einmal frei sichtbar sein.
+    \item \emph{Ergebnis:} Funktionierte auf den Trainingsclips, z.\,B.\ Figur statt Maus.
+    \item \emph{Grenzen auf Set~B:}
+    \begin{itemize}
+      \item \q{In der Hand, unsichtbar} war zu billig: Der Schwamm in TT14 blieb 21\,s über drei Schnitte
+            \q{in der Hand}.
+      \item Farbprofile trennen schlecht: Dieselbe Tasse hatte Abstand 0,6 bei einer Schwelle von 0,55.
+      \item Fehlt der Name im Prompt, fehlt das Objekt.
+      \item Objekte werden nacheinander statt gemeinsam gewählt.
+    \end{itemize}
+  \end{itemize}
+  \item \Std{} \textbf{Verfolgung~2.0, greifzentriert} (Vorgabe des Nutzers am 30.11.): Die Hand bestimmt, welches
+        Objekt relevant ist; der Name kommt danach. Bausteine:
+  \begin{itemize}
+    \item SAM-2.1-Maske an der späteren Greifstelle;
+    \item eine Tragephase nur mit Objekt-Evidenz an der Hand;
+    \item DINOv2-Aussehen auch über Kamerawechsel;
+    \item gemeinsame Zuordnung aller Tragephasen per Strahlsuche.
+  \end{itemize}
+  Vergleich mit demselben Code (alt \pf{} neu):
+  \begin{itemize}
+    \item Schritte richtig: 19 \pf{} 20/22, 14 \pf{} 20/23, 4 \pf{} 8/16;
+    \item Greifen $\pm$0,5\,s: 68 \pf{} 78\pct, 58 \pf{} 76\pct, 21 \pf{} 44\pct.
+  \end{itemize}
+  \item \textbf{Was dabei wichtig war:}
+  \begin{itemize}
+    \item SAM wählt allein oft Teile, etwa ein einzelnes Farbfeld des Zauberwürfels. Die YOLOE-Box an der Greifstelle
+          wählt die passende Maskengröße.
+    \item Tragephasen unter 0,5\,s werden verworfen (der Arm verdeckt kurz einen Gegenstand im Hintergrund).
+    \item Ein gehaltenes Objekt muss sich mit der Hand bewegen. Falsche \q{gehaltene} Masken (Hintergrund, Schatten)
+          wandern 2,4--22,7 Handgrößen gegenüber der Hand, echte höchstens 1,6.
+    \item \Verw{} Eine Fingermasken-Prüfung schon beim Markieren schadete: Gehaltene Objekte liegen in Nahaufnahmen
+          ebenfalls fast ganz in der Hand. Geblieben ist nur der Schutz gegen Abwandern während der Verfolgung.
+  \end{itemize}
+\end{itemize}
+
+\subsubsection*{Kamera, Schnitte und Perspektivwechsel}
+\begin{itemize}
+  \item \Std{} \textbf{Automatische Kamerageometrie} mit MoGe-2 je Einstellung statt manuell vorgegebener Neigung.
+        Alle Trainingsclips laufen ohne Vorgabe (z.\,B.\ 66--72$^\circ$ bzw.\ 26$^\circ$ geschätzt).
+  \item \Verw{} \textbf{Metrischer Maßstab aus MoGe:} Auf diesen Tisch-Nahaufnahmen lag er ca.\ 2,7$\times$ daneben.
+        Genutzt werden nur Richtungen und Bildwinkel, den Maßstab liefert die Handgröße.
+  \item \Verw{} \textbf{Strenge Kameraprüfung} (Ebenenanteil mindestens 0,6, Rollwinkel höchstens 45$^\circ$):
+  \begin{itemize}
+    \item Sie verwarf 6 von 11 normalen Tischansichten und alle Einblendungen (MoGe sah die schwarzen Balken).
+    \item T20 brach deshalb ab.
+    \item Jetzt werden Balken erkannt, verworfen wird nur ohne erkennbare Tischebene und nie alle Einstellungen.
+  \end{itemize}
+  \item \Std{} \textbf{Plausibilität:} Eine aufrechte Kamera sieht den Tisch von oben. MoGe hatte die Hauptkamera von
+        TT1 auf den Kopf gestellt, links und rechts waren vertauscht.
+  \item \Std{} \textbf{Stetigkeit an Schnitten:} Kehrt das Video nach einer Nahaufnahme zur bekannten Kamera zurück,
+        wird der Versatz über die eingeschobene Einstellung verteilt. Vorher sprang die Bahn um 30--45\,cm, mit dem
+        Objekt in der Hand. Über Schnitte wird nicht interpoliert.
+  \item \Std{} \textbf{Benachbarte Einstellungen derselben Kamera zusammenfassen:} Falsche Schnitte durch Belichtung
+        oder Armschatten fallen weg (TT14: 9 \pf{} 5 Schnitte).
+  \item \Std{} \textbf{Zeitverzögerte Schnitte}, bei denen die neue Einstellung ein Stück der Handlung wiederholt:
+  \begin{itemize}
+    \item Bewegung allein trennt nicht, denn kurze Fenster korrelieren auch an normalen Schnitten mit 0,8 und mehr.
+    \item Verlangt werden deshalb \emph{zwei} Belege: ein doppeltes Ereignis (abgelegt, dann gleich wieder in der Hand)
+          \emph{und} passende 3D-Handbewegung.
+    \item Unter 24 Schnitt-Clips schlägt nur TT2 an. Der Roboter steht während der Wiederholung still (0,2\,cm statt
+          75\,cm Weg).
+    \item \Offen{} Wiederholungen ohne Ablegen vor dem Schnitt (T22) werden nicht erkannt.
+  \end{itemize}
+  \item \Std{} \textbf{Schritte über Schnitte} (14.12., \texttt{--zustandswechsel}):
+  \begin{itemize}
+    \item Ist am Schnitt ein Objekt in der Hand und danach keine Hand erkannt, wird das Objekt selbst gesucht und bis
+          zum Abstellen verfolgt, statt es am Schnitt abzulegen.
+    \item Zeigt die neue Einstellung nur das schon erfolgte Ablegen noch einmal, entfällt der doppelte Schritt.
+    \item Set~B ohne Labels: richtige Schritte 8 \pf{} 10, überzählige 6 \pf{} 3 (nach Zeitüberlappung); kein Clip
+          verliert einen richtigen Schritt. Der Gewinn der ehrlichen Zahl hängt an einem Clip (TT8).
+  \end{itemize}
+  \item \Verw{} \textbf{Schwarzer Rand ums Bild}, damit MediaPipe angeschnittene Hände findet (TT13): Die Hand wurde
+        öfter erkannt (18 statt 1\pct), aber die Landmarks sprangen.
+\end{itemize}
+
+\subsubsection*{Hände}
+\begin{itemize}
+  \item \textbf{Nutzerfrage \q{MediaPipe strikt auf zwei Hände?}:} Es lief schon mit zwei Händen. Das Problem ist die
+        Identität über die Zeit, nicht die Anzahl.
+  \item \Std{} \textbf{Beide Hände gemeinsam verfolgen:}
+  \begin{itemize}
+    \item Nach einer Lücke sprang die Spur der greifenden Hand in 12 Clips auf die ruhende Hand.
+    \item MediaPipe meldet dieselbe Hand oft doppelt; Duplikate werden zusammengefasst.
+    \item Das Links/Rechts-Label dient nur zum Start.
+    \item Die handelnde Hand muss am Objekt \emph{und} in Bewegung sein, sonst wählte T23 am Schnitt die ruhende Hand.
+  \end{itemize}
+  \item \textbf{Robuste Handgröße} (eine zur Kamera zeigende Hand wirkt bis 3,8$\times$ kürzer, TT8):
+  \begin{itemize}
+    \item \Verw{} überall eingesetzt: Greifzeitpunkte verschoben sich um Sekunden (T1--T23 Greifen 76 \pf{} 48\pct);
+    \item \Std{} nur für Größenschranken; Bewegungsschwellen behalten das alte Maß mit einer Untergrenze.
+  \end{itemize}
+  \item \Verw{} \textbf{Symmetrisches \q{freier Blick}-Fenster:} verbot mehr, als seine Begründung trägt.
+        \Std{} Ersetzt durch ein asymmetrisches Fenster, das nur eine herankommende Hand stören lässt.
+  \item \Offen{} \textbf{Körperpose (MediaPipe Pose) als Identitätsanker:} gedacht für Bewegungsunschärfe (TT11)
+        und als Option für YouTube-Material mit sichtbarem Oberkörper.
+\end{itemize}
+
+\subsubsection*{Szene, Relationen und Bezüge}
+\begin{itemize}
+  \item \Std{} \textbf{Bezugsobjekte (\q{neben X}):}
+  \begin{itemize}
+    \item Ein breites Tisch-Vokabular sucht nach dem Ablegen;
+    \item die Projektion auf den Tisch nutzt dieselbe Transformation wie die Handbahn;
+    \item X wird als ruhender Würfel aufgestellt;
+    \item gemessen wird nur in Bildern derselben Kamera wie das Ablegen (TT1: das Buch lag sonst 24\,cm daneben).
+  \end{itemize}
+  \item \Verw{} \textbf{Ablegehöhe aus der Handbahn als Hinweis für \q{auf}:} reines Rauschen. Über 30 Ablagen
+        überlappen die Werte vollständig: \q{auf} $-$9,5 bis $+$1,9\,cm, \q{neben} $-$7,7 bis $+$8,5\,cm,
+        \q{frei} $-$7,8 bis $+$8,6\,cm.
+  \item \Std{} \textbf{Unterlagen (\q{auf X}) geometrisch:}
+  \begin{itemize}
+    \item Regel: Die Box ragt unter dem Objekt hervor, ist breiter und höchstens 3$\times$ so groß, und das Objekt
+          liegt waagerecht darin.
+    \item In der Szene wird X ein Quader mit gemessener Grundfläche.
+    \item Set~B Relationen 7 \pf{} 13/28.
+  \end{itemize}
+  \item \Std{} \textbf{Szenen-Entzerrung:}
+  \begin{itemize}
+    \item Echte Objekte stehen dicht, und der Maßstab aus der Handgröße fällt ca.\ 0,6$\times$ zu klein aus.
+    \item Die Stellvertreter rücken deshalb mindestens 9\,cm auseinander, Platz für die offenen Finger.
+    \item Videobahn T1--T23 15 \pf{} 18, Set~B 5 \pf{} 8.
+  \end{itemize}
+  \item \Opt{} \textbf{Nie bewegte Objekte als Hindernisse:}
+  \begin{itemize}
+    \item treuer zur echten Szene;
+    \item aber die Ausbeute sinkt (81 / 67 / 56 \pf{} 75 / 67 / 51\pct), weil die Policy höchstens drei Objekte
+          kennt und zusätzliche anstößt.
+  \end{itemize}
+  \item \Verw{} \textbf{Andere Rangfolge der Bezugskandidaten} (Bildzahl, Lücke, Score, metrischer Abstand): Alle
+        Varianten kommen auf 14/51. Der annotierte Gegenstand ist überhaupt nur in 17/51 Fällen Kandidat; die
+        Ursache ist die Benennung (Schneidebrett \q{block}, Heft \q{toy}).
+  \item \Verw{} \textbf{\q{Auf} gegen \q{dahinter} prüfen:}
+  \begin{itemize}
+    \item Qwen als Veto bringt netto 0.
+    \item Das Höhenverhältnis aus der MoGe-Punktwolke trennt die Fälle, aber 7 von 42 Ebenen-Fits sind unbrauchbar.
+    \item Beides wurde nicht eingebaut, es wäre auf Einzelfälle abgestimmt.
+  \end{itemize}
+  \item \Zur{} \textbf{Echte 3D-Formen statt Würfel} (Nutzerfrage 5.12.):
+  \begin{itemize}
+    \item Die Maße sind zu ungenau: Derselbe Zauberwürfel (real 5,7\,cm) wurde mit 5,6--23\,cm geschätzt.
+    \item Höhen sind nicht messbar; nur 7 von 40 Bezügen haben eine Grundfläche.
+    \item Echte Formen bräuchten eine Griffplanung.
+  \end{itemize}
+  Empfohlen wurde: zuerst Ausdehnungen in die Policy-Merkmale, einfache Grundformen erst nach besserem Maßstab.
+  \item \textbf{Bewusst nicht korrigiert:}
+  \begin{itemize}
+    \item Fall T1: Beim tiefen seitlichen Wegfahren schiebt ein offener Finger den Tassen-Stellvertreter weg.
+    \item Einschätzung des Nutzers: Das ist realistisch, weil der Arm mehr Platz braucht als eine Hand. Der Roboter
+          soll das lernen, nicht per Regel vermeiden.
+    \item Die gelernte Policy löst dieselbe Szene zu 90\pct.
+  \end{itemize}
+\end{itemize}
+
+\subsection{Entwicklung der Kennzahlen}
+Gleicher Code je Zeile; Training (22) / T1--T23 (23) / Set~B (16).
+
+\begin{center}\small
+\begin{tabularx}{\textwidth}{@{}Y L{2.4cm} L{2.4cm} L{2.4cm} L{2.4cm}@{}}
+\toprule
+\textbf{Stand} & \textbf{Videobahn} & \textbf{Schritte richtig} & \textbf{Greifen $\pm$0,5\,s} & \textbf{Relation} \\
+\midrule
+Zustands-Tracker (Vergleich 1.12.)            & 19 / 14 / 5  & 19 / 14 / 4 & 68 / 58 / 21\pct & -- \\
+Verfolgung 2.0 (greifzentriert)               & 20 / 15 / 5  & 20 / 20 / 8 & 78 / 76 / 44\pct & -- \\
++ Entzerrung, Wiederholungen, Relation ohne Ablegehöhe & 20 / 18 / 8 & 20 / 20 / 9 & -- & 26 / 18 / 10 \\
++ Handverfolgung, Haltetest (3.12.)           & 21 / 21 / 11 & 21 / 20 / 9 & 81 / 76 / 50\pct & 24 / 17 / 7 \\
++ Unterlagen (4.12.)                          & 21 / 21 / 12 & 21 / 20 / 9 & 81 / 76 / 50\pct & 24 / 17 / 13 \\
++ \q{auf} aus dem Bild, über Schnitte (heute)  & \textbf{21 / 21 / 13} & \textbf{21 / 20 / 11} & \textbf{81 / 76 / 57\pct} & \textbf{24 / 17 / 16} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\begin{itemize}
+  \item Nenner der Relationen: 32 / 33 / 28.
+  \item \textbf{Ablegen} $\pm$0,5\,s heute: 62 / 52 / 37\pct.
+  \item \textbf{Bezug richtig} (seit 4.12.): 6/8, 5/17, 15/27.
+  \item \textbf{Ganz verstanden} (seit 10.12., Stand der Berichte vom 4.12.): 12/22, 10/23, 1/16; streng (frei
+        $\neq$ neben) 9 / 5 / 1. Ehrlich Ende-zu-Ende mit Policies v7 43 / 32 / 3\pct, streng 34 / 14 / 3\pct.
+        Mit $\pm$2\,s Toleranz wären es 58 / 48 / 5\pct. \textbf{Ohne Labels} (10.12., Objektnamen von Qwen):
+        ganz verstanden 11/22, 11/23, 0/16 (streng 9 / 5 / 0), Ende-zu-Ende 40 / 37 / 0\pct, streng
+        34 / 18 / 0\pct, mit $\pm$2\,s 55 / 48 / 2\pct. Die Benennung ist also nicht der Engpass.
+        Stand 14.12.: Set~B ganz verstanden 3/16 und Ende-zu-Ende 13\pct, ohne Labels 2/16 und 11\pct.
+  \item \textbf{Erste ungesehene Messungen:}
+  \begin{itemize}
+    \item T1--T19 (25.11.): Videobahn 8/12 Einzelschritt- und 5/7 Mehrschritt-Clips, Relationen 12/25.
+    \item Set~B (29.11.): Schritte 4/16, Greifen $\pm$0,5\,s 17\pct, Relationen 5/24, Videobahn 5/16.
+  \end{itemize}
+\end{itemize}
+
+%=====================================================================
+\section{Phase 3: Vom Video zum Handeln}
+%=====================================================================
+\subsection{Ansatz: drei Glieder mit eigener Messgröße}
+\begin{enumerate}
+  \item \textbf{Verstehen:} Aus dem Video entsteht eine TaskSpec mit Objekten, Schrittfolge und Zielrelation.
+  \item \textbf{Übertragen:}
+  \begin{itemize}
+    \item Grounding: Videoobjekt \pf{} Simulationsobjekt.
+    \item Objektbezogene Umrechnung der Videobahn auf zufällige Szenen, MimicGen-artig.
+    \item Die \textbf{Simulation behält nur Erfolge}; sie filtert falsche Pseudo-Labels.
+  \end{itemize}
+  \item \textbf{Handeln:}
+  \begin{itemize}
+    \item zielkonditionierte Policy mit 20 objektzentrierten Merkmalen;
+    \item Aktions-Chunks: 16 Schritte geplant, 8 ausgeführt;
+    \item geschlossener Regelkreis.
+  \end{itemize}
+\end{enumerate}
+
+\subsection{Meilenstein 3.1: Pick-and-Place aus Video}
+11 Videos, 1200 Szenen je Datensatz, 100 ungesehene Testszenen, 3 Trainings-Seeds (Mittel, in Klammern die Spanne).
+
+\begin{center}\small
+\begin{tabularx}{\textwidth}{@{}Y L{2.6cm} L{2.9cm} L{2.6cm}@{}}
+\toprule
+\textbf{Variante} & \textbf{ohne Störung} & \textbf{Objekt versetzt} & \textbf{Posen verrauscht} \\ \midrule
+Videobahn unverändert abspielen                 & 0\pct & -- & -- \\
+objektbezogen umgerechnet, offen abgespielt     & 99\pct & 10\pct & 93\pct \\
+Policy aus programmiertem Experten, L1          & 96\pct & 27\pct & 53\pct \\
+Policy aus programmiertem Experten, Flow        & 96\pct & 57\pct & 73\pct \\
+Policy nur aus den Original-Videobahnen         & 0\pct & -- & -- \\
+Policy aus vermehrten Videodaten, L1            & 94\pct & 88\pct & 80\pct \\
+\textbf{Policy aus vermehrten Videodaten, Flow} & \textbf{95\pct\ (91--97)} & \textbf{96\pct\ (93--98)} & \textbf{89\pct\ (84--92)} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Hypothesen}
+\begin{itemize}
+  \item \textbf{H1 bestätigt:} Ohne programmierten Experten erreicht die Policy Expertenniveau. Ohne objektbezogene
+        Vermehrung liegt sie bei 0\pct.
+  \item \textbf{H2 bestätigt:} Wird das Objekt versetzt, regelt die Policy nach. Sie ist robuster als die
+        Experten-Policy, weil die verschiedenen menschlichen Stile mehr Zustände abdecken.
+  \item \textbf{H3 teilweise:}
+  \begin{itemize}
+    \item Mehr Episoden helfen (Flow 45 \pf{} 80 \pf{} 95\pct\ bei 109 / 218 / 436 Episoden).
+    \item Mehr \emph{verschiedene} Videos bei gleich wenigen Episoden schaden (1 / 2 / 4 / 8 / 11 Videos:
+          98 / 91 / 52 / 41 / 27\pct).
+  \end{itemize}
+\end{itemize}
+
+\textbf{Was funktioniert hat}
+\begin{itemize}
+  \item \textbf{Retiming ist entscheidend:} Menschliches Zögern wird gekürzt, die Zeit nach Greifwechseln bleibt.
+        Ohne Retiming bleibt die Policy am Würfel stehen (0\pct), mit Retiming erreicht sie 78\pct.
+  \item \textbf{Tragen entlang der Linie Greifpunkt \pf{} Ablagepunkt} statt Überblenden. Sonst folgt das Tragen
+        anfangs der Richtung des Videos.
+  \item \textbf{Flow Matching statt L1-Regression:} L1 mittelt widersprüchliche Stile, bleibt Millimeter über dem
+        Ziel stehen und lässt nie los. Flow braucht etwa ein Drittel der Daten und ist über Seeds stabil (Stapeln aus
+        Pick-and-Place-Videos: 97\pct\ gegen 51\pct\ mit Spanne 0--99\pct).
+  \item \textbf{Rausch-Temperatur 0,5:} Mit 1,0 flackert der Greifer (15,6 Wechsel je Episode). Mit 0 werden exakt
+        symmetrische Stile gemittelt.
+\end{itemize}
+\textbf{Verworfen:} \Verw{} DART-Bahnrauschen (79 statt 94\pct); \Verw{} Hysterese am Greifer (keine Wirkung).
+
+\subsection{Meilenstein 3.2: Mehrstufige Aufgaben ohne Aufgabencode}
+\begin{itemize}
+  \item \textbf{Ablauf:} Mehrere Objekte werden verfolgt, daraus Schritte mit Relation (frei, neben, auf/stapeln).
+  \begin{itemize}
+    \item Die Simulation baut die Aufgabe aus einer Beschreibung, ohne Code je Video.
+    \item Ein \textbf{Sequenzer} gibt einer \textbf{Fähigkeits-Policy} Schritt für Schritt das Ziel vor.
+    \item Die Policy ist nur aus \emph{Einzelschritten} trainiert.
+  \end{itemize}
+  \item \textbf{Lehren:}
+  \begin{itemize}
+    \item Ein festes Anheben beim Schrittwechsel hebt den 3er-Turm von 17 auf 47\pct. Es ist als
+          \q{vorgeschrieben} markiert und soll durch Gelerntes ersetzt werden.
+    \item Die programmierte Obergrenze muss jeden Plan zu Ende führen (40 \pf{} 100\pct).
+    \item Häufigster Fehler: früher abgelegte Objekte umstoßen. Deshalb werden Trainingsepisoden nur behalten, wenn
+          kein anderes Objekt verschoben wird.
+  \end{itemize}
+  \item \textbf{Ergebnis (25.11.):}
+  \begin{itemize}
+    \item 2er-Stapel 77, 3er-Turm 56, zwei Objekte ablegen 73, \q{neben X} 81, stapeln-dann-daneben 21\pct;
+    \item programmierter Sequenz-Experte 96--100\pct, unveränderte Videobahn 0\pct.
+  \end{itemize}
+  \item \textbf{Handeln auf annotierten Abläufen} (T1--T23): einfache Fälle 81--98\pct, neue Kombinationen 47--75\pct.
+        Damit liegt der Engpass beim Verstehen.
+\end{itemize}
+
+\subsection{Fähigkeitsdaten: Versionen und Wirkung}
+\begin{center}\small
+\begin{tabularx}{\textwidth}{@{}L{1.0cm} Y L{3.3cm} L{2.0cm}@{}}
+\toprule
+\textbf{Vers.} & \textbf{Änderung} & \textbf{Wirkung (Ausbeute)} & \textbf{Status} \\ \midrule
+v1 & Einzelschritte aus Einzelschritt-Videos in sequenzähnlichen Szenen & -- & ersetzt \\
+v2 & dazu Episoden \q{neben X} & \q{neben X} 81\pct & ersetzt \\
+v3 & Rückzug-Varianten: Scheitert die Videobewegung, werden Varianten probiert (Verkörperung aus Folgen lernen) &
+     nur 24 von 282 gestörten Szenen gerettet & \Opt \\
+v4 & kurze Wege: Ziel 4--12\,cm vom Objekt, wie in vielen Videos & eigene Szenen 8 / 3 / 22 \pf{} 98--100\pct;
+     Ausbeute 81 / 67 / 56\pct & ersetzt \\
+v5 & Unterlagen-Quader \emph{statt} 35\pct\ der Aufträge & 71 / 65 / 54\pct\ (wie v4-Rezept auf heutigen Quellen) &
+     \Verw \\
+v6 & Unterlagen-Quader \emph{zusätzlich} & 73 / 66 / 54\pct & ersetzt \\
+v7 & einzelne Schritte der Mehrschritt-Videos als Bewegungsquellen & 76 / 68 / 54\pct; Stapel-Clips 31 \pf{} 46\pct &
+     \Std \\
+v7+ & 800 zusätzliche zufällige Szenen & 81 / 72 / 55\pct & Gate offen \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\begin{itemize}
+  \item Die Policies vom 27.11.\ (v4) lagen bei 81 / 67 / 56\pct. Alle späteren Fassungen liegen darunter, bis v7 mit
+        mehr Daten. Grund sind geänderte Quellbahnen: Video\_20 ist jetzt mehrstufig, Video\_12 kam hinzu, und die
+        Bahnen änderten sich mit den Verbesserungen am Verstehen.
+  \item \textbf{Standardaufgaben mit v7:} 2er-Stapel 70, 3er-Turm 51, \q{neben X} 76, \q{dicht neben X} 57,
+        stapeln-dann-daneben 23, auf Unterlage 87, Turm auf Unterlage 73\pct.
+  \item \Opt{} \textbf{Merkmale v2} (Nachbar als nächste Oberfläche eines Quaders, mit Ausdehnung):
+  \begin{itemize}
+    \item Der erste Lauf hatte einen Fehler: Ohne Nachbarobjekt lag ein Merkmal 6,7\,$\sigma$ außerhalb der
+          Trainingsdaten, und jede Einzelwürfel-Szene scheiterte zu 0\pct.
+    \item Der Fehler fiel erst über die Ausbeute auf; das war der Anlass für das Ensemble-Warnsignal.
+    \item Korrigiert kein Gewinn (69 / 64 / 52 gegen 73 / 66 / 54\pct), daher nur Option.
+  \end{itemize}
+\end{itemize}
+
+\subsection{Lernverfahren, die nicht geholfen haben}
+\begin{itemize}
+  \item \Verw{} \textbf{Selbstverbesserung:} Die Policy handelt selbst, behalten wird, was gelingt, ohne etwas zu
+        verschieben; danach wird neu trainiert.
+  \begin{itemize}
+    \item Das verschlechtert die Policy (Runde 0/1/2: 2er-Stapel 70 / 64 / 50, Turm 43 / 38 / 17\pct).
+    \item 83\pct\ der eigenen Episoden werden behalten; die Auswahl ist zu schwach, und die Policy imitiert ihr eigenes
+          Rauschen und Zögern.
+  \end{itemize}
+  \item \Zur{} \textbf{Residual-RL (PPO)}, eine Korrektur von $\pm$1,5\,cm auf die feste Flow-Policy:
+  \begin{itemize}
+    \item In Einzelschritt-Szenen wird genau das Belohnte gelernt: \q{dicht neben X} 30 \pf{} 44\pct, Ausbeute
+          82 \pf{} 85\pct.
+    \item Mehrschritt-Aufgaben werden schlechter (Turm 43 \pf{} 32\pct).
+    \item Training in Mehrschritt-Aufgaben (v1 und v2 mit Formung) war überall schlechter. Bei etwa 1 Mio.\ Schritten
+          ist der Ansatz hier nicht produktiv.
+  \end{itemize}
+  \item \Opt{} \textbf{Datensteuerung über Ensemble-Uneinigkeit} (Szenen wählen, in denen die drei Seed-Policies
+        uneinig sind):
+  \begin{itemize}
+    \item Die Auswahl trifft: 56\pct\ Erfolg in den \q{uneinigen} Szenen gegen 87\pct\ in zufälligen.
+    \item Sie ist aber nicht besser als eine zufällige Auswahl gleicher Größe (0,8--2,7 Punkte darunter, innerhalb
+          der Streuung).
+    \item Vermutung: Die Uneinigkeit spiegelt vor allem verschiedene Videostile. Die Fehlschläge entstehen in
+          Mehrschritt-Lagen, die der Szenenvorrat nicht enthält.
+    \item Nebenbefund: \textbf{Mehr Daten helfen} ($+$4,6 / $+$3,9 / $+$1,0 Punkte). Der Stillstand einer Seed-Policy
+          bei sehr kurzen Wegen verschwindet dabei ohne eigene Regel.
+  \end{itemize}
+\end{itemize}
+
+\subsection{Ensemble-Warnsignal (Diagnose)}
+\begin{itemize}
+  \item \textbf{Idee des Nutzers:} Weichen die drei Seed-Policies stark voneinander ab, ist die Lage neu für sie. Auf
+        dem echten Roboter wird daraus ein Sicherheitsmerkmal: anhalten oder vorsichtiger fahren.
+  \item \textbf{Umsetzung:}
+  \begin{itemize}
+    \item Alle drei Policies planen mit demselben Startrauschen. Gemessen wird die Abweichung der geplanten Chunks,
+          dazu eine Prüfung, ob die Eingangsmerkmale im gesehenen Bereich liegen.
+    \item Die Episoden bleiben bitgleich; die Messung kostet $+$25--35\pct\ Rechenzeit.
+  \end{itemize}
+  \item \textbf{Ergebnis:}
+  \begin{itemize}
+    \item Uneinigkeit relativ zur Planweite sagt Fehlschläge voraus (AUC 0,83--0,90 auf allen Sets).
+    \item Fehlalarme betreffen 3--10\pct\ der Erfolge, etwa 4 von 5 Warnungen gehen einem Fehlschlag voraus.
+    \item Gewarnt werden aber nur 30--53\pct\ der Fehlschläge.
+    \item Der nachgestellte Einzelwürfel-Fehler wird in 70--80\pct\ der Episoden gewarnt.
+  \end{itemize}
+  \item \textbf{Grenze:} Gemeinsam gelernte Fehler sieht das Signal nicht: Alle drei Policies planen dasselbe
+        Schweben. Ein kNN-Abstand zu den Trainingslagen erkennt sie auch nicht (AUC 0,51). Nötig wäre ein
+        Fortschrittsmaß.
+  \item \textbf{Bewusst offen:} Was bei einer Warnung passiert, ist nicht fest eingebaut. Es bleibt eine Messung bzw.\
+        Sicherheitsgrenze.
+\end{itemize}
+
+\subsection{Messinfrastruktur}
+\begin{itemize}
+  \item \textbf{Profil einer Episode:} Die Umgebung braucht 86\pct\ der Zeit (Physik 34\pct, IK 40\pct), die Policy
+        13\pct.
+  \item \textbf{Umgesetzt:}
+  \begin{itemize}
+    \item Zwischenspeicher für policy-unabhängige Läufe;
+    \item dauerhafter Prozess-Pool mit 12 Prozessen;
+    \item exakter Frühabbruch, wenn das Objekt vom Tisch fällt.
+  \end{itemize}
+  T1--T23 läuft jetzt in 19 bzw.\ 14\,min statt 34\,min, alle 5000 Episoden identisch.
+  \item \Zur{} \textbf{GPU:}
+  \begin{itemize}
+    \item Gebündelte Policy-Inferenz lohnt erst mit Ensemble oder Bild-Policy.
+    \item MuJoCo Warp läuft nativ unter Windows, verlangt aber einen großen Umbau (IK, Steuerung, Aufgaben gebündelt).
+    \item Vorgesehen als Machbarkeitsprobe, wenn RL oder Weltmodell viele Millionen Schritte brauchen.
+  \end{itemize}
+\end{itemize}
+
+%=====================================================================
+\section{Was funktioniert hat und was nicht: die wichtigsten Lehren}
+%=====================================================================
+\textbf{Funktioniert}
+\begin{itemize}
+  \item Die Simulation als Filter für Pseudo-Labels, zusammen mit objektbezogener Vermehrung: Videos allein reichen für
+        Expertenniveau, die Policy ist dabei robuster als die Experten-Policy.
+  \item Flow Matching für die vieldeutigen menschlichen Bewegungsstile.
+  \item Die Hand bestimmt das Objekt (greifzentriert), statt nach Namen zu suchen. Das war der größte Sprung auf
+        ungesehenem Material.
+  \item Kamerageometrie je Einstellung inkl.\ Schnitten, Einblendungen und Rückkehr zur Hauptkamera; vollautomatisch,
+        ohne Vorgaben.
+  \item Mehrstufige Aufgaben ohne Aufgabencode: TaskSpec, Sequenzer und eine Policy aus Einzelschritten.
+  \item Mehr und passendere Daten: kurze Wege, Schritte aus Mehrschritt-Videos, schlicht mehr Episoden.
+  \item Die Messdisziplin mit Gates und gleichem Code. Sie hat mehrere Scheinverbesserungen aufgedeckt, etwa die
+        robuste Handgröße überall oder die Fingermasken-Prüfung.
+\end{itemize}
+\textbf{Funktioniert nicht bzw.\ nicht hier}
+\begin{itemize}
+  \item Größen aus der Bahn ableiten: Ablegehöhe aus der Handbahn, metrischer Maßstab aus der Tiefenschätzung.
+  \item Farbprofile als Objektidentität, Verfolgung abhängig vom Text-Prompt, Objekte nacheinander statt gemeinsam
+        wählen.
+  \item Selbstverbesserung durch Imitation eigener Erfolge, Residual-PPO bei etwa 1 Mio.\ Schritten, Datensteuerung
+        über Uneinigkeit, DART-Rauschen, L1-Kopf bei gemischten Stilen.
+  \item Regeln, die mehr verbieten, als ihre Begründung trägt: symmetrischer \q{freier Blick}, Fingermasken-Test beim
+        Markieren, strenge Kameraprüfung.
+  \item Einzelfall-Schwellen ohne allgemeine Begründung. Sie wurden auch dann nicht übernommen, wenn sie den
+        Einzelfall lösten (z.\,B.\ \q{auf vs.\ dahinter}).
+  \item Eine Leitkennzahl, die nur einen Teil misst: Die Ausbeute prüfte das Verstehen nicht. Deshalb flossen gut zwei
+        Wochen in das Handeln (Fähigkeitsdaten v5--v7, Datensteuerung, RL), obwohl die Verstehens-Decke die ehrliche
+        Zahl begrenzt.
+\end{itemize}
+
+%=====================================================================
+\section{Ideenregister}
+%=====================================================================
+\small
+\begin{longtable}{@{}L{4.2cm}L{9.0cm}L{2.5cm}@{}}
+\toprule
+\textbf{Idee} & \textbf{Ergebnis / Grund} & \textbf{Status} \\ \midrule
+\endhead
+Greifen aus Fingerabstand & versagt bei Griff mit ganzer Hand & \Verw{} (Rückfall) \\
+Objektbasierte Greiferkennung & Grundlage aller Zeitpunkte & \Std \\
+Veränderungserkennung + CSRT & feste Kamera nötig, Drift auf Nachbarobjekt & \Verw{} (Rückfall) \\
+YOLOE-26 per Text-Prompt & Prompt beim Roboter ohnehin gegeben; Masken & \Std \\
+\texttt{yoloe-26l} & Set~B besser, Training deutlich schlechter & \Verw \\
+Zustands-Tracker (Viterbi) & gut auf Training, scheitert an langen Schnitt-Clips & \Verw{} (Rückfall) \\
+Greifzentrierte Verfolgung (SAM~2.1, DINOv2) & größter Gewinn auf Set~B & \Std \\
+Farbprofile als Identität & trennen dieselbe Tasse nicht & \Verw \\
+Qwen benennt Objekte (ohne Labels) & etwa gleich gut wie Labels (Ende-zu-Ende 40 / 37 / 0 gegen 43 / 32 / 3\pct) & \Opt \\
+MoGe-2 für Neigung und Bildwinkel & alle Clips automatisch & \Std \\
+MoGe-2 metrischer Maßstab & ca.\ 2,7$\times$ daneben & \Verw \\
+Strenge Kameraprüfung & verwarf gültige Ansichten & \Verw \\
+Wiederholungen nach Schnitten (zwei Belege) & TT2 gelöst, keine Fehlmeldung & \Std \\
+Schritte über Schnitte (Objekt statt Hand, doppelte Ablage) & Set~B richtige Schritte 8 \pf{} 10, überzählige 6 \pf{} 3 & \Std \\
+Wiederholung nur über Bewegung & trennt nicht von normalen Schnitten & \Verw \\
+Beide Hände gemeinsam verfolgen & Handwechsel 12 \pf{} 5 Clips & \Std \\
+Robuste Handgröße überall & Greifzeiten um Sekunden verschoben & \Verw \\
+Robuste Handgröße nur für Größen & TT1-Bezug richtig; Untergrenze in den Bewegungsschwellen löst TT8 & \Std \\
+Körperpose als Identitätsanker & für Unschärfe und YouTube gedacht & \Offen \\
+Schwarzer Rand für angeschnittene Hände & Landmarks springen & \Verw \\
+Ablegehöhe als Hinweis für \q{auf} & Rauschen & \Verw \\
+Unterlagen geometrisch (\q{auf X}) & Set~B Relationen 7 \pf{} 13 & \Std \\
+\q{Auf} aus dem Bild statt aus dem gemessenen Abstand (S3a) & Set~B Relationen 13 \pf{} 15, ehrlich 3 \pf{} 8\pct & \Std \\
+Szenen-Entzerrung (9\,cm) & Videobahn $+$3 bzw.\ $+$3 Clips & \Std \\
+Nie bewegte Objekte als Hindernisse & treuer, aber Ausbeute sinkt & \Opt \\
+Andere Rangfolge der Bezüge & keine Variante besser, Ursache Benennung & \Verw \\
+Qwen bzw.\ MoGe-Höhe für \q{auf/dahinter} & netto 0 bzw.\ unzuverlässige Ebenen & \Verw \\
+Echte 3D-Formen statt Würfel & Maße zu ungenau, bräuchte Griffplanung & \Zur \\
+Retarget-Regel gegen Schieben (T1) & widerspricht \q{lernen statt festschreiben} & \Verw \\
+Retiming der Videobahnen & 0 \pf{} 78\pct & \Std \\
+DART-Bahnrauschen & 79 statt 94\pct & \Verw \\
+L1-Regressionskopf & mittelt Stile, lässt nicht los & \Opt \\
+Flow Matching, Temperatur 0,5 & stabil, datensparsam & \Std \\
+Greifer-Hysterese & keine Wirkung & \Verw \\
+Festes Anheben beim Schrittwechsel & 17 \pf{} 47\pct, aber \q{vorgeschrieben} & \Std{} (zu ersetzen) \\
+Rückzug-Varianten in der Datenmaschine & kaum gerettete Szenen & \Opt \\
+Kurze Wege in den Fähigkeitsdaten (v4) & eigene Videoszenen fast 100\pct & \Std \\
+Unterlagen statt Aufträgen (v5) & kein Gewinn & \Verw \\
+Schritte der Mehrschritt-Videos (v7) & Stapel-Clips deutlich besser & \Std \\
+Merkmale v2 (Ausdehnungen) & kein Gewinn & \Opt \\
+Selbstverbesserung & verschlechtert & \Verw \\
+Residual-RL (PPO) & Einzelschritt besser, Mehrschritt schlechter & \Zur \\
+Ensemble-Warnsignal & AUC 0,83--0,90, Diagnose & \Std{} (Messung) \\
+Datensteuerung über Uneinigkeit & nicht besser als Zufall & \Opt \\
+Mehr Fähigkeitsdaten & $+$1 bis $+$4,6 Punkte & Gate offen \\
+Schnellere Messung (Cache, Pool, Frühabbruch) & 34 \pf{} 14--19\,min, identisch & \Std \\
+GPU-Physik (MuJoCo Warp) & großer Umbau, erst für RL/Weltmodell & \Zur \\
+Ehrliche Ende-zu-Ende-Zahl & zeigt die Verstehens-Decke (43 / 32 / 3\pct) & \Std{} (Messung) \\
+Ablegen = letzter Kontakt vor Trennung (2D-Box) & Set~B $+$, T1--T23 85 \pf{} 61\pct: Hand überdeckt die Box beim Wegziehen & \Verw \\
+\bottomrule
+\end{longtable}
+\normalsize
+
+%=====================================================================
+\section{Offene Probleme}
+%=====================================================================
+\begin{itemize}
+  \item \textbf{Verstehen auf neuem Material:} Auf Set~B gelingen Schritte 11/16, Greifen $\pm$0,5\,s 57\pct, Ablegen
+        37\pct, Relationen 16/28.
+  \item \textbf{Keine ehrliche Messung seit Set~B:} Alle drei Sets sind inzwischen Abstimmungsdaten.
+  \item \textbf{Schritte über Schnitte} (Diagnose 10.12.): In Set~B scheitern 14 von 16 Schritten, durch die ein Schnitt
+        läuft. \q{Am Schnitt abgelegt} und doppelte Ablagen sind seit 14.12.\ zum Teil behoben (TT4, TT6, TT8, TT15);
+        offen bleiben TT14 und zerfallende Schritte (TT11).
+  \item \textbf{Langsames Loslassen:} In 8 von 18 zu frühen Ablagen in Set~B ruht das Objekt schon, die Hand bleibt aber
+        noch 1,5--3,5\,s daran. Erkannt wird das Zur-Ruhe-Kommen, annotiert das Loslassen. Für den Roboter ist das
+        fast gleichwertig. Ein genaueres Kontaktsignal fehlt: Fingeröffnung oder ein gelerntes Kontaktmodell.
+  \item \textbf{Mehrobjekt-Verfolgung} in langen Clips mit vielen Schnitten; ähnliche Objekte verwechselt (zwei
+        Würfel in T23, zwei Controller).
+  \item \textbf{Hände:}
+  \begin{itemize}
+    \item Identität bei Bewegungsunschärfe (TT11);
+    \item angeschnittene Hände (TT13);
+    \item die Hand liegt vor dem Greifen am Objekt, ohne freien Blick (TT8/TT10);
+    \item gehaltene Fingermasken (TT4) und Ärmelmasken (Video\_14).
+  \end{itemize}
+  \item \textbf{Schnitte:} Wiederholungen ohne vorheriges Ablegen werden nicht erkannt (T22).
+  \item \textbf{Szene:}
+  \begin{itemize}
+    \item Der Maßstab aus der Handgröße ist ca.\ 0,6$\times$ zu klein.
+    \item Objekte sind Würfel bzw.\ Quader; die Policy kennt höchstens drei Objekte.
+    \item \q{Auf} und \q{dahinter} sind aus der 2D-Box nicht trennbar.
+    \item Bezüge werden oft falsch benannt (Schneidebrett als \q{block}).
+  \end{itemize}
+  \item \textbf{Handeln:}
+  \begin{itemize}
+    \item 3er-Turm (51\pct) und stapeln-dann-daneben (23\pct) bleiben schwach.
+    \item Szenen mit Unterlagen fallen ab.
+    \item Treu nachgefahrene Handbahnen kollidieren mitunter (TT1, TT5, T2, TT11).
+  \end{itemize}
+  \item \textbf{Vorgeschriebene Hilfen} sind noch im System: Sicherheitstrichter und festes Anheben.
+  \item \textbf{Warnsignal:} Gemeinsam gelernte Fehler bleiben unsichtbar; ein Fortschrittsmaß fehlt.
+\end{itemize}
+
+%=====================================================================
+\section{Wohin es gehen soll}
+%=====================================================================
+\subsection{Unmittelbar}
+\begin{itemize}
+  \item \textbf{YouTube-Pilot} (Nutzer sammelt und annotiert): Vorprüfung und Zufallsteilung mit
+        \texttt{scripts/clip\_check.py --teilung}. Die Entwicklungshälfte wird ohne Labels gemessen, die Testhälfte
+        einmal am Ende.
+  \item \textbf{Schritte über bleibende Zustandswechsel:} Ein Schritt ist eine bleibende Änderung der Ruhelage eines
+        Objekts zwischen handfreien Schnappschüssen. Die Kontinuität über Schnitte und der Wegfall doppelter Ablagen sind
+        seit 14.12.\ Standard; zu prüfen auf der YouTube-Entwicklungshälfte.
+  \item \textbf{\q{Auf X}} aus dem Schnappschuss nach dem Ablegen (Maske der Unterlage, Verdeckung).
+  \item Mit niedriger Priorität: Gate \q{mehr Fähigkeitsdaten} (etwa 3000 statt 2400 Aufträge gegen v7), Körperpose als
+        Identitätsanker.
+\end{itemize}
+
+\subsection{Mittelfristig (Roadmap)}
+\begin{enumerate}
+  \item \textbf{YouTube-Sammlung ausbauen}, sobald der Pilot zeigt, dass das Verstehen trägt; Grundlage für
+        Latent-Action-Modell und Weltmodell.
+  \item \textbf{RL-Feintuning (Meilenstein 3.4):}
+  \begin{itemize}
+    \item Belohnung je erreichtem Schritt aus der TaskSpec, Strafe für verschobene Objekte;
+    \item eher die Flow-Policy direkt feintunen bzw.\ deutlich länger trainieren, auch in Mehrschritt-Lagen;
+    \item danach die vorgeschriebenen Hilfen abschalten.
+  \end{itemize}
+  \item \textbf{Warnsignal nutzen:}
+  \begin{itemize}
+    \item in der Simulation messen, ob Langsamer-Fahren oder Neu-Planen bei Warnung Störungen senkt;
+    \item ein Fortschrittsmaß ergänzen;
+    \item Lagen mitten im Ablauf gezielt sammeln (DAgger-artig);
+    \item auf dem echten Roboter als Sicherheitsstopp.
+  \end{itemize}
+  \item \textbf{Treuere Szene:} Ausdehnungen in die Merkmale und einfache Grundformen, sobald der Maßstab besser ist;
+        mehr Objekte je Szene in den Trainingsdaten.
+  \item \textbf{Bildbasierte Policy (Meilenstein 3.3):} Front- und Handgelenkkamera, Domain-Randomisierung.
+  \item \textbf{Übertragbarkeit:} einen zweiten Roboter aus Menagerie mit denselben Videos trainieren.
+  \item \textbf{Latent-Action-Modell (Meilenstein 3.5)}, sobald eine YouTube-Sammlung vorliegt.
+  \item \textbf{GPU-Physik} (MuJoCo Warp) als Machbarkeitsprobe, Voraussetzung für RL im großen Stil und für das
+        Weltmodell.
+\end{enumerate}
+
+\subsection{Endziel: Weltmodell}
+\begin{itemize}
+  \item Ein Modell sagt die Folgen von Handlungen voraus (nächster Zustand bzw.\ nächstes Bild), gelernt aus Video und
+        Simulation.
+  \item \textbf{Nutzen:}
+  \begin{itemize}
+    \item Pläne vor der Ausführung prüfen (\q{stößt diese Bewegung den Turm um?});
+    \item in der Vorstellung planen und lernen;
+    \item echte Szenen ohne handgebaute Simulation.
+  \end{itemize}
+  \item \textbf{Stufen:}
+  \begin{enumerate}
+    \item zustandsbasiert in der Simulation, zum Prüfen von Policy-Vorschlägen;
+    \item latente Aktionen aus unbeschrifteten Videos;
+    \item bildbasiert, als Brücke zum echten Roboter.
+  \end{enumerate}
+  \item \textbf{Fortsetzung des Warnsignals:} Uneinigkeit mehrerer Weltmodelle zeigt an, wo das Modell der Welt nicht
+        trauen darf.
+  \item \textbf{Am Ende:} Übertragung auf echte Roboter verschiedener Bauart.
+\end{itemize}
+
+%=====================================================================
+\appendix
+\section{Wo die Details stehen}
+%=====================================================================
+\begin{itemize}
+  \item \texttt{docs/README\_ausfuehrlich\_de.md}: Benutzung, Pipeline, alle Messungen mit Berichtspfaden (Deutsch);
+        \texttt{README.md} ist die englische Kurzfassung.
+  \item \texttt{CLAUDE.md}: technische Architektur und Verlauf (Englisch).
+  \item Plandatei der Arbeitssitzungen (\texttt{\textasciitilde/.claude/plans/}): Pläne, Gates, Zwischenstände.
+  \item Aktuelle Ausgangsberichte des Verstehens: \texttt{data/eval/train\_report\_20261204\_202211.md},
+        \texttt{test\_report\_20261204\_202457.md}, \texttt{setb\_report\_20261204\_202946.md}.
+  \item Ehrliche Ende-zu-Ende-Zahl: Ausgangswerte mit Labels \texttt{data/eval/e2e\_ausgang\_mit\_labels.md}, ohne
+        Labels \texttt{data/eval/e2e\_ausgang\_ohne\_labels.md} (Berichte \texttt{data/eval/*\_report\_20261210\_*.md},
+        Ausgaben \texttt{data/eval\_ohne\_labels/}).
+  \item Stand 14.12.: \texttt{setb\_report\_20261213\_222555.md} (mit Labels),
+        \texttt{setb\_report\_20261214\_145120.md} und \texttt{e2e\_ohne\_labels\_20261214.md} (ohne).
+  \item Ausbeute v7 und Warnsignal: \texttt{data/experiments/20261206\_170846/} (mit Auswertung), Datensteuerung:
+        \texttt{data/experiments/20261207\_175135/datensteuerung\_auswertung.md}.
+\end{itemize}
+
+\end{document}

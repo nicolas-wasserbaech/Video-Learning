@@ -83,6 +83,25 @@ def test_spec_from_synthetic_pipeline_result():
     assert np.linalg.norm(s.displacement_xy) > 0.05
 
 
+def test_hand_extent_of_the_camera_after_a_cut():
+    """Schnitt auf eine doppelt so nahe Kamera: die Größenschranke für Bezüge zählt die Hand dieser Kamera (TT6: Buch in
+    der nahen Ansicht galt als zu groß); ohne genug Bilder mit Hand dort gilt der ganze Clip."""
+    from vidlearn.video.object_states import hand_extent
+    from vidlearn.video.synthetic import make_synthetic_track
+
+    track, _ = make_synthetic_track(noise_px=0.0, seed=3)
+    far = hand_extent(track)
+    i = int(len(track) * 0.7)  # ab hier nahe Kamera
+    c = track.image_lm[i:, :, :2].mean(axis=1, keepdims=True)
+    track.image_lm[i:, :, :2] = c + 2.0 * (track.image_lm[i:, :, :2] - c)
+    t_cut = float(track.t[i])
+    near = hand_extent(track, lambda t: t >= t_cut)
+    assert near == pytest.approx(2 * far, rel=0.2)
+    assert hand_extent(track) < 1.3 * far  # über den ganzen Clip zählt die Mehrheit
+    track.valid[i + 3 :] = False
+    assert hand_extent(track, lambda t: t >= t_cut) == hand_extent(track)
+
+
 # ------------------------------------------------------------------ Grounding
 def test_grounding_maps_relations_to_tasks():
     g = ground(_spec("free"), "pick_place")
