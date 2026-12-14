@@ -68,6 +68,41 @@ class DemoData:
         return x, y
 
 
+def concat_datasets(datasets: list[DemoData]) -> DemoData:
+    """Mehrere Datensätze mit gleichem Grounding und gleichen Würfeln zu einem (z. B. Fähigkeitsdaten + gezielt erzeugte
+    Zusatzdaten). meta: das des ersten, dazu "name" = Namen mit "+", "parts" = Einzelnamen, Statistiken summiert."""
+    if len(datasets) == 1:
+        return datasets[0]
+    first = datasets[0]
+    for d in datasets[1:]:
+        if d.meta.get("grounding") != first.meta.get("grounding") or d.meta.get("cubes") != first.meta.get("cubes"):
+            raise ValueError(f"Datensatz {d.meta.get('name')} passt nicht zu {first.meta.get('name')} (Grounding/Würfel)")
+    keys = [k for k in first.obs if all(k in d.obs for d in datasets)]
+    eps, episode, n0, e0 = [], [], 0, 0
+    for d in datasets:
+        eps += [{**e, "start": e["start"] + n0, "end": e["end"] + n0} for e in d.episodes]
+        episode.append(np.asarray(d.episode) + e0)
+        n0 += len(d.target)
+        e0 += len(d.episodes)
+    stats: dict = {}
+    per_source: dict = {}
+    for d in datasets:
+        for k, st in (d.meta.get("stats") or {}).items():
+            acc = stats.setdefault(k, {})
+            for f, v in st.items():
+                acc[f] = acc.get(f, 0) + v
+        for s, (tries, ok) in (d.meta.get("per_source") or {}).items():
+            c = per_source.setdefault(s, [0, 0])
+            c[0] += tries
+            c[1] += ok
+    names = [str(d.meta.get("name")) for d in datasets]
+    step_sources = sorted({s for d in datasets for s in d.meta.get("step_sources", [])})
+    meta = {**first.meta, "name": "+".join(names), "parts": names, "stats": stats, "per_source": per_source,
+            "step_sources": step_sources}  # fmt: skip
+    return DemoData({k: np.concatenate([d.obs[k] for d in datasets]) for k in keys},
+                    np.concatenate([d.target for d in datasets]), np.concatenate(episode), eps, meta)  # fmt: skip
+
+
 def save_dataset(path: str | Path, episodes: list[dict], meta: dict) -> Path:
     """episodes: je Episode {"obs": {key: (T, …)}, "target": (T, 5), "source", "seed", …}."""
     path = Path(path)

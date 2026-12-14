@@ -263,9 +263,24 @@ def build_skill_dataset(out: str | Path, video_paths, episodes: int = 2400, seed
                         variants: int = VARIANTS, progress: bool = True, step_paths=()) -> Path:  # fmt: skip
     """Fähigkeitsdatensatz aus Videobahnen erzeugen und speichern (Format wie dataset.save_dataset). step_paths:
     Mehrschritt-Videobahnen, deren einzelne Schritte zusätzliche Quellen werden (datagen.load_step_sources)."""
-    steps = load_step_sources(step_paths, verbose=progress)
-    sources = load_sources(video_paths) + steps
+    sources, steps = skill_sources(video_paths, step_paths, progress)
     jobs = [{**j, "variants": int(variants)} for j in make_skill_jobs(episodes, len(sources), seed0)]
+    t0 = time.time()
+    res = run_skill_jobs(sources, jobs, workers, progress)
+    meta = {"kind": "skill", "videos": [n for n, _ in video_paths], "step_sources": [s.name for s in steps],
+            "time_s": time.time() - t0}
+    return _save_skill_episodes(out, res, meta)
+
+
+def skill_sources(video_paths, step_paths=(), progress: bool = True) -> tuple[list, list]:
+    """Bewegungsquellen der Fähigkeitsdaten: Einzelschritt-Videobahnen + Schritte der Mehrschritt-Videos.
+    Gibt (alle Quellen, nur die Schritt-Quellen) zurück."""
+    steps = load_step_sources(step_paths, verbose=progress)
+    return load_sources(video_paths) + steps, steps
+
+
+def run_skill_jobs(sources, jobs: list[dict], workers: int | None = None, progress: bool = True) -> list[dict]:
+    """Aufträge (make_skill_jobs) parallel ausführen: Szene aufbauen, Videobewegung übertragen, aufzeichnen (_krun)."""
     workers = workers or max(1, min(8, (os.cpu_count() or 2) - 2))
     t0 = time.time()
     res = []
@@ -274,9 +289,17 @@ def build_skill_dataset(out: str | Path, video_paths, episodes: int = 2400, seed
             res.append(r)
             if progress and (i + 1) % max(1, len(jobs) // 10) == 0:
                 print(f"  {i + 1}/{len(jobs)} Episoden, {sum(x['success'] for x in res)} erfolgreich ({time.time() - t0:.0f} s)", flush=True)
-    meta = {"kind": "skill", "videos": [n for n, _ in video_paths], "step_sources": [s.name for s in steps],
-            "time_s": time.time() - t0}
-    return _save_skill_episodes(out, res, meta)
+    return res
+
+
+def job_kind(job: dict) -> str:
+    """Art eines Auftrags (für Statistiken): auf Würfel, auf Turm, neben Würfel, Zielscheibe, kurzer Versatz, Unterlagen."""
+    if job.get("plat_kind"):
+        return {"auf": "auf Unterlage", "turm": "auf Würfel auf Unterlage", "zone": "Zielscheibe, Unterlage daneben",
+                "near": "neben Würfel, Unterlage daneben"}[job["plat_kind"]]  # fmt: skip
+    if job.get("short"):
+        return "kurzer Versatz"
+    return "auf Turm" if job["tower"] else {"on": "auf Würfel", "near": "neben Würfel"}.get(job["goal"], "Zielscheibe")
 
 
 def _save_skill_episodes(out: str | Path, res: list[dict], meta: dict) -> Path:
@@ -286,12 +309,7 @@ def _save_skill_episodes(out: str | Path, res: list[dict], meta: dict) -> Path:
            for r in res if r["success"]]  # fmt: skip
     stats: dict[str, dict] = {}
     for r in res:
-        key = "auf Turm" if r["tower"] else {"on": "auf Würfel", "near": "neben Würfel"}.get(r["goal"], "Zielscheibe")
-        if r.get("short"):
-            key = "kurzer Versatz"
-        if r.get("plat_kind"):
-            key = {"auf": "auf Unterlage", "turm": "auf Würfel auf Unterlage", "zone": "Zielscheibe, Unterlage daneben",
-                   "near": "neben Würfel, Unterlage daneben"}[r["plat_kind"]]  # fmt: skip
+        key = job_kind(r)
         st = stats.setdefault(key, {"tries": 0, "ok": 0, "disturbed": 0, "first_disturbed": 0, "rescued": 0})
         st["tries"] += 1
         st["ok"] += int(r["success"])
@@ -395,3 +413,91 @@ def build_self_dataset(out: str | Path, policy_path, episodes: int = 2000, seed0
                       f"({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
     meta = {"kind": "self", "policy": str(policy_path), "videos": [], "time_s": time.time() - t0}
     return _save_skill_episodes(out, res, meta)
+
+
+# ---------------------------------------------------------------------------------------------- Datensteuerung
+# Fähigkeitsdaten gezielt dort erzeugen, wo die Policies eines Laufs uneinig sind (ensemble.EnsembleMonitor, 06.12.:
+# die relative Uneinigkeit rel_max trennt Fehlschläge von Erfolgen mit AUC 0,83–0,90). Ein Vorrat neuer Szenen (gleiche
+# Mischung wie make_skill_jobs, eigene Seeds) wird von den Policies selbst gespielt – je Szene handelt eine von ihnen,
+# die übrigen werden nebenbei befragt; die Szenen mit der größten Uneinigkeit bekommen Demos aus den Videobahnen wie
+# sonst (_krun, Übertragung der Videobewegung). Gegenprobe: gleich viele zufällig gewählte Szenen aus demselben Vorrat
+# (trennt „mehr Daten“ von „Daten an der richtigen Stelle“). Ob die Policy dabei Erfolg hatte, wird nur berichtet, nicht
+# zur Auswahl genutzt – die Uneinigkeit braucht kein Erfolgsurteil (auf dem echten Roboter gäbe es keins).
+STEER_SEED0 = 90000  # Szenen-Seeds des Vorrats (Daten 0…, Test 10000…, Selbstverbesserung 50000…, RL 70000…)
+STEER_SCORES = ("rel_max", "d_max", "d_mean", "z_max", "z_feat")
+
+_S: dict = {}
+
+
+def _sinit(policy_paths: list[str]) -> None:
+    import torch
+
+    from vidlearn.learn.sequencer import make_seq_agent
+
+    torch.set_num_threads(1)
+    _S["agents"] = [make_seq_agent({"kind": "seq_bc", "path": p, "ensemble": list(policy_paths)}) for p in policy_paths]
+
+
+def _srun(job: dict) -> dict:
+    agent = _S["agents"][job["act"] % len(_S["agents"])]
+    env = _env_for(job_desc(job))
+    try:
+        setup_scene(env, job, np.random.default_rng(job["seed"] + 991))
+        n = len(env.task.scene.cubes)
+        others0 = np.array([env.task.cube_xyz(env.data, i) for i in range(1, n)])
+        ep = record_policy_episode(env, agent)
+        others1 = np.array([env.task.cube_xyz(env.data, i) for i in range(1, n)])
+        disturbed = bool(len(others0)) and float(np.abs(others1 - others0).max()) > MAX_DISTURB
+    except Exception as e:  # einzelne fehlerhafte Szene soll die Bewertung nicht abbrechen
+        return {**job, "error": str(e), "rel_max": None}
+    w = agent.monitor.summary() if agent.monitor is not None else {}
+    return {**job, "success": bool(ep["success"]), "disturbed": disturbed, "steps": len(ep["target"]),
+            **{k: w.get(k) for k in STEER_SCORES}}  # fmt: skip
+
+
+def score_skill_jobs(policy_paths, jobs: list[dict], workers: int | None = None, progress: bool = True) -> list[dict]:
+    """Jede Szene des Vorrats einmal von den Policies spielen lassen (handelnde Policy reihum, die übrigen messen die
+    Uneinigkeit). Ergebnis je Auftrag: Auftrag + act + success, disturbed, steps, rel_max, d_max, d_mean, z_max, z_feat."""
+    from vidlearn.learn.sequencer import default_workers
+
+    paths = [str(p) for p in policy_paths]
+    if len(paths) < 2:
+        raise ValueError("Datensteuerung braucht mindestens zwei Policies (Uneinigkeit)")
+    jobs = [{**j, "act": i % len(paths)} for i, j in enumerate(jobs)]
+    workers = workers or default_workers()
+    t0 = time.time()
+    res = []
+    with ProcessPoolExecutor(max_workers=workers, initializer=_sinit, initargs=(paths,)) as ex:
+        for i, r in enumerate(ex.map(_srun, jobs, chunksize=4)):
+            res.append(r)
+            if progress and (i + 1) % max(1, len(jobs) // 10) == 0:
+                print(f"  {i + 1}/{len(jobs)} Szenen bewertet, Policy-Erfolg "
+                      f"{np.mean([bool(x.get('success')) for x in res]) * 100:.0f} % ({time.time() - t0:.0f} s)", flush=True)
+    return res
+
+
+def select_jobs(scored: list[dict], k: int, mode: str = "uneinig", seed: int = 0) -> list[dict]:
+    """k Szenen aus dem bewerteten Vorrat: "uneinig" = größte relative Uneinigkeit (rel_max), "zufall" = zufällig
+    (Gegenprobe, gleicher Vorrat). Rückgabe ohne die Bewertungsfelder, in der Reihenfolge des Vorrats."""
+    ok = [i for i, r in enumerate(scored) if r.get("rel_max") is not None]
+    k = min(k, len(ok))
+    if mode == "uneinig":
+        chosen = sorted(sorted(ok, key=lambda i: -scored[i]["rel_max"])[:k])
+    elif mode == "zufall":
+        chosen = sorted(np.random.default_rng(seed).choice(ok, k, replace=False).tolist())
+    else:
+        raise ValueError(f"unbekannte Auswahl '{mode}' (uneinig | zufall)")
+    drop = {"act", "success", "disturbed", "steps", "error", *STEER_SCORES}
+    return [{x: v for x, v in scored[i].items() if x not in drop} for i in chosen]
+
+
+def build_jobs_dataset(out: str | Path, sources, jobs: list[dict], workers: int | None = None, progress: bool = True,
+                       meta: dict | None = None) -> tuple[Path, list[dict]]:  # fmt: skip
+    """Fähigkeitsdatensatz für vorgegebene Aufträge (z. B. select_jobs) mit schon geladenen Quellen (skill_sources).
+    meta: z. B. videos, step_sources, Auswahl. Gibt (Pfad, Ergebnisse je Auftrag ohne Aufzeichnung) zurück."""
+    if max(j["src"] for j in jobs) >= len(sources):
+        raise ValueError("Aufträge passen nicht zu den Quellen (src außerhalb)")
+    t0 = time.time()
+    res = run_skill_jobs(sources, jobs, workers, progress)
+    path = _save_skill_episodes(out, res, {"kind": "skill", "time_s": time.time() - t0, **(meta or {})})
+    return path, [{k: v for k, v in r.items() if k not in ("obs", "target")} for r in res]

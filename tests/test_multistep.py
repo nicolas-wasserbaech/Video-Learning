@@ -461,6 +461,30 @@ def test_support_platform_from_image_box_is_placed_and_trajectory_puts_on_top():
     env.close()
 
 
+def test_platform_far_from_release_stays_on_if_seen_in_image():
+    """Unterlage laut Projektion weit neben dem Ablagepunkt: "auf" aus dem Bild bleibt "auf" (Unterlage wird unter den
+    Ablagepunkt geschoben, TT5/TT6/TT8), "auf" nur aus dem gemessenen Abstand (max_shift) wird "neben"."""
+    from types import SimpleNamespace as NS
+
+    from vidlearn.video.pipeline import PLATFORM_MAX_SHIFT, _platform
+    from vidlearn.video.retarget import RetargetConfig, retarget
+    from vidlearn.video.synthetic import make_synthetic_track
+
+    track, truth = make_synthetic_track(pitch_deg=50, seed=1)
+    obj = truth["object_track"]
+    res = retarget(track, RetargetConfig(pitch_deg=50), closed_override=obj.state == -1 if obj.state is not None else None)
+    x, y, w, h = obj.boxes[-1]
+    step = NS(goal={"ref_box": [x - 1.2 * w, y + 0.2 * h, 3.4 * w, 1.6 * h], "ref_t": float(track.t[-1])})
+    result = NS(retarget=res, track=track)
+    center = _platform(result, step, res.trajectory.actions[-1, :2], "box", [])[0]
+    release = center + np.array([0.0, 0.30])  # 30 cm neben der Mitte
+    notes = []
+    c, yaw, hx, hy, _ = _platform(result, step, release, "box", notes)
+    local = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]]) @ (release - c)
+    assert (np.abs(local) <= np.array([hx, hy]) - 0.03 + 1e-6).all() and "verschoben" in notes[0]
+    assert _platform(result, step, release, "box", [], max_shift=PLATFORM_MAX_SHIFT) == "neben"
+
+
 def test_clear_obstacles_lifts_path_over_reference_but_not_release_beside_it():
     from vidlearn.sim.ik import topdown_quat
     from vidlearn.video.retarget import GRASP_Z, clear_obstacles

@@ -283,6 +283,62 @@ def test_no_held_candidate_after_skipped_replay(monkeypatch):
     assert ranges[2][0] not in held_at()
 
 
+def test_object_continuation_across_cut_when_hand_is_not_detected(monkeypatch):
+    """Option zustandswechsel: Trägt die Hand das Objekt über einen Schnitt und ist danach nicht erkannt (nur Finger am
+    Bildrand – TT6, TT15), wird das Objekt über die Objekterkennung weiterverfolgt und erst beim Abstellen
+    losgelassen; ohne Option gilt es als am Schnitt abgelegt."""
+    from vidlearn.video.object_states import FrameDetections
+
+    track, truth = make_synthetic_track()
+    W, H = track.width, track.height
+    n = len(track)
+    t = track.t
+    cut = int(np.searchsorted(t, 3.0))  # mitten im Tragen (greifen 2,0 s, ablegen 5,2 s)
+    back = int(np.searchsorted(t, 5.05))  # Hand erst > 2 s nach dem Schnitt wieder erkannt
+    track.valid[cut:back] = False
+    ranges = [(0, cut), (cut, n)]
+    boxes = truth["object_track"].boxes
+    dets = FrameDetections(t, np.arange(n), boxes.astype(float), boxes[:, :2] + boxes[:, 2:] / 2, np.full(n, 0.9),
+                           np.zeros(n, int), np.zeros((n, 4)), {"prompts": ["cube"], "groups": [["cube"]]})  # fmt: skip
+
+    def frames_with_index(video, frame_indices):
+        for i in frame_indices:
+            img = np.zeros((H, W, 3), np.uint8)
+            img[..., 0], img[..., 1] = i % 256, i // 256
+            yield img
+
+    monkeypatch.setattr(C, "_read_frames", frames_with_index)
+    seg = _FakeSegmenter(boxes, min(1.0, 960 / W))
+    old = C.find_carries("egal.mp4", track, ranges, seg=seg, verbose=False, dets=dets)
+    assert [abs(r - t[cut]) < 1e-6 for _, r, _ in C.steps_of(old)] == [True]  # am Schnitt abgelegt
+    new = C.find_carries("egal.mp4", track, ranges, seg=seg, verbose=False, dets=dets, by_object=True)
+    steps = C.steps_of(new)
+    assert len(steps) == 1 and len(steps[0][2]) == 2  # eine Tragephase über den Schnitt fortgesetzt
+    assert abs(steps[0][0] - truth["t_grasp"]) < 0.6
+    assert abs(steps[0][1] - truth["t_release"]) < 0.9, steps[0][1]
+
+
+def test_repeated_release_after_cut_is_dropped():
+    """Option zustandswechsel: Beginnt eine Einstellung mit dem Objekt in der Hand, obwohl dasselbe Objekt kurz vor dem
+    Schnitt abgelegt wurde (zeitverzögerter Schnitt – TT6), ist das eine Wiederholung: der doppelte Schritt entfällt.
+    Es bleiben: ein anderes Objekt (genau am Schnitt gegriffen – Video_8), normal gegriffene Objekte, am Schnitt
+    abgelegte (offene) Tragephasen und Objekte, die vor dem Schnitt lange ruhten."""
+    t = np.round(np.arange(200) * 0.1, 6)
+    ranges = [(0, 100), (100, 200)]  # Schnitt bei 10,0 s
+    c0 = float(t[100])
+    first = _carry(0, 4.0, 8.0, [100, 100, 50, 50], [300, 100, 50, 50])
+    again = _carry(1, c0, 12.5, [500, 300, 60, 60], [700, 300, 60, 60])  # ab Einstellungsbeginn in der Hand
+    other = _carry(1, 14.0, 17.0, [200, 400, 50, 50], [400, 400, 50, 50])
+    assert C.repeated_at_cut([first, again, other], [0, 0, 1], ranges, t) == {1}
+    assert C.repeated_at_cut([first, again, other], [0, 1, 2], ranges, t) == set()  # anderes Objekt
+    late = _carry(1, 10.5, 12.5, [500, 300, 60, 60], [700, 300, 60, 60])  # nach dem Schnitt gegriffen
+    assert C.repeated_at_cut([first, late], [0, 0], ranges, t) == set()
+    at_cut = _carry(0, 4.0, c0, [100, 100, 50, 50], [300, 100, 50, 50])  # am Schnitt abgelegt = offen
+    assert C.repeated_at_cut([at_cut, again], [0, 0], ranges, t) == set()
+    long_ago = _carry(0, 0.5, 1.5, [100, 100, 50, 50], [300, 100, 50, 50])  # Ruhe 8,5 s vor dem Schnitt
+    assert C.repeated_at_cut([long_ago, again], [0, 0], ranges, t) == set()
+
+
 def test_free_view_ignores_hand_that_already_left():
     """Freier Blick: eine erkannte Hand, die die Stelle eben verlassen hat, stört nicht (Video_12); eine herankommende
     Hand innerhalb des Fensters danach schon; eine im Bild nicht erkannte Hand muss auch davor weg sein (TT1)."""

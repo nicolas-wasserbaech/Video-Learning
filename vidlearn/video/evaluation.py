@@ -334,6 +334,173 @@ def summarize(rows: list[EvalRow], tolerance: float = 0.5) -> dict:
     out["steps"] = {"n": len(st), "correct": int(sum(st)), "accuracy": float(np.mean(st)) if st else None}
     ob = [r.obj_correct for r in rows if r.obj_correct is not None]
     out["objects"] = {"n": len(ob), "correct": int(sum(ob)), "accuracy": float(np.mean(ob)) if ob else None}
+    out["clips"] = funnel(clips_from_rows(rows))
+    return out
+
+
+# ------------------------------------------------------------------ Ende-zu-Ende: ist der Clip ganz verstanden?
+# Die Ausbeute (run_multistep.py) misst, ob die Policy die *verstandene* Aufgabe in der nachgestellten Szene löst –
+# nicht, ob diese Aufgabe stimmt. Die ehrliche Ende-zu-Ende-Zahl zählt einen Clip nur, wenn er ganz verstanden ist
+# (alle Schritte, Zeitpunkte, Relationen), und rechnet Clips ohne Szene als 0.
+E2E_TOL = 1.0  # s – Greifen und Ablegen je Schritt (Kontaktzeitpunkte; die feine Trefferquote bleibt ±0,5 s)
+
+
+def physical_goals(goals) -> set[str]:
+    """frei und neben gelten physikalisch als gleich: Der Ablageort ist derselbe, es fehlt nur ein Bezug bzw. es steht
+    einer zu viel in der Szene. „auf“ ist ein anderer Endzustand (das Objekt liegt oben)."""
+    return {"free" if g == "next_to" else g for g in goals}
+
+
+@dataclass
+class ClipStep:
+    err_grasp: float | None  # erkannt − annotiert [s], None = nicht erkannt
+    err_release: float | None
+    goal: str | None  # annotiertes Ziel (Freitext)
+    goal_detected: str | None  # "free" | "next_to" | "on"
+
+
+@dataclass
+class ClipVerdict:
+    """Urteil über einen Clip: Schritte vollständig, Zeitpunkte innerhalb ±tol, Relationen (physisch bzw. streng);
+    dazu Videobahn und Ausbeute (mittlerer Policy-Erfolg in der nachgestellten Szene, None = keine Szene)."""
+
+    name: str
+    steps: list[ClipStep]
+    n_detected: int | None  # erkannte vollständige Schritte (TaskSpec), None = Fehler/unbekannt
+    replay: bool | None = None
+    policy: float | None = None
+    tol: float = E2E_TOL
+    has_yield: bool = False  # Ausbeute angehängt (attach_yield) – erst dann heißt policy None "keine Szene"
+
+    @property
+    def steps_ok(self) -> bool:
+        return self.n_detected == len(self.steps)
+
+    @property
+    def times_ok(self) -> bool:
+        return all(e is not None and abs(e) <= self.tol for s in self.steps for e in (s.err_grasp, s.err_release))
+
+    def _relation_ok(self, physical: bool) -> bool:
+        for s in self.steps:
+            g = parse_goals(s.goal)
+            if g is None:  # unbekannt / nicht annotiert – nicht bewertet
+                continue
+            if s.goal_detected is None:
+                return False
+            if physical and not (physical_goals({s.goal_detected}) <= physical_goals(g)):
+                return False
+            if not physical and s.goal_detected not in g:
+                return False
+        return True
+
+    @property
+    def relation_ok(self) -> bool:
+        return self._relation_ok(physical=True)
+
+    @property
+    def relation_strict_ok(self) -> bool:
+        return self._relation_ok(physical=False)
+
+    @property
+    def understood(self) -> bool:
+        return self.steps_ok and self.times_ok and self.relation_ok
+
+    @property
+    def stage(self) -> str:
+        """Erste Stufe, an der der Clip scheitert (Verlust-Trichter)."""
+        if not self.steps_ok:
+            return "Schritte"
+        if not self.times_ok:
+            return "Zeiten"
+        if not self.relation_ok:
+            return "Relation"
+        if self.has_yield and self.policy is None:
+            return "keine Szene"
+        return "verstanden"
+
+    @property
+    def end_to_end(self) -> float:
+        """Policy-Erfolg, wenn der Clip ganz verstanden ist, sonst 0 (keine Szene = 0)."""
+        return float(self.policy) if self.understood and self.policy is not None else 0.0
+
+
+def _clip_name(row_name: str) -> str:
+    return row_name.split(" #")[0]
+
+
+def clips_from_rows(rows: list[EvalRow], tol: float = E2E_TOL) -> list[ClipVerdict]:
+    """Zeilen der Auswertung (Mehrschritt: eine je Schritt, "Name #k") → ein Urteil je Clip."""
+    out: dict[str, ClipVerdict] = {}
+    for r in rows:
+        name = _clip_name(r.name)
+        if name not in out:  # erste Zeile trägt Schrittzahl und Simulationsergebnis
+            out[name] = ClipVerdict(name, [], r.steps_detected, r.success, tol=tol)
+        out[name].steps.append(ClipStep(r.err_grasp, r.err_release, r.annotation.goal, r.goal_detected))
+    return list(out.values())
+
+
+def _num(x) -> float | None:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def clips_from_csv(path: str | Path, tol: float = E2E_TOL) -> list[ClipVerdict]:
+    """Wie clips_from_rows, aber aus dem CSV-Bericht von evaluate_videos.py. Ältere Berichte ohne Spalte
+    "schritte_erkannt": Zahl aus dem Hinweis "N Greifphasen", sonst die Zeilen mit erkanntem Ablegen."""
+    groups: dict[str, list[dict]] = {}
+    for r in csv.DictReader(Path(path).read_text(encoding="utf-8").splitlines(), delimiter=";"):
+        groups.setdefault(_clip_name(r["video"]), []).append(r)
+    out = []
+    for name, rs in groups.items():
+        first = rs[0]
+        if first.get("schritte_erkannt") not in (None, ""):
+            n_det = int(float(first["schritte_erkannt"]))
+        elif (first.get("hinweis") or "").startswith("Fehler"):
+            n_det = None
+        else:
+            m = re.search(r"(\d+) Greifphasen", first.get("hinweis") or "")
+            n_det = int(m.group(1)) if m else sum(1 for r in rs if (r.get("ablage_erkannt") or "").strip())
+        sim = {"True": True, "False": False}.get(first.get("simulation_erfolg") or "")
+        steps = [ClipStep(_num(r["delta_aufnahme"]), _num(r["delta_ablage"]), r.get("ziel_annotiert") or None,
+                          r.get("ziel_erkannt") or None) for r in rs]  # fmt: skip
+        out.append(ClipVerdict(name, steps, n_det, sim, tol=tol))
+    return out
+
+
+def attach_yield(verdicts: list[ClipVerdict], yield_rows: list[dict]) -> list[ClipVerdict]:
+    """Ausbeute aus yield.json (run_multistep.py) je Clip eintragen (Name = Videoname der TaskSpec); Clips ohne
+    Eintrag haben keine nachgestellte Szene (policy None)."""
+    by_name = {y["video"]: y for y in yield_rows}
+    for v in verdicts:
+        v.has_yield = True
+        y = by_name.get(v.name)
+        if y is not None:
+            v.policy = float(np.mean(y["policy"]))
+            if y.get("replay") is not None:
+                v.replay = bool(y["replay"])
+    return verdicts
+
+
+def funnel(verdicts: list[ClipVerdict]) -> dict:
+    """Verlust-Trichter: Clips → Schritte richtig → + Zeiten → + Relation (= verstanden); mit Ausbeute zusätzlich die
+    berichtete Ausbeute (nur Clips mit Szene), die Ausbeute über alle Clips und die ehrliche Ende-zu-Ende-Zahl."""
+    n = len(verdicts)
+    out = {"n": n,
+           "steps": sum(v.steps_ok for v in verdicts),
+           "times": sum(v.steps_ok and v.times_ok for v in verdicts),
+           "understood": sum(v.understood for v in verdicts),
+           "understood_strict": sum(v.steps_ok and v.times_ok and v.relation_strict_ok for v in verdicts),
+           "tol": verdicts[0].tol if verdicts else E2E_TOL}  # fmt: skip
+    pol = [v.policy for v in verdicts if v.policy is not None]
+    if pol:
+        out["with_scene"] = len(pol)
+        out["yield_reported"] = float(np.mean(pol))
+        out["yield_all"] = float(sum(pol) / n)
+        out["end_to_end"] = float(np.mean([v.end_to_end for v in verdicts]))
+        out["policy_understood"] = (float(np.mean([v.policy for v in verdicts if v.understood and v.policy is not None]))
+                                    if any(v.understood and v.policy is not None for v in verdicts) else None)  # fmt: skip
     return out
 
 
@@ -387,5 +554,10 @@ def format_markdown(rows: list[EvalRow], summary: dict) -> str:
     os_ = summary.get("objects", {})
     if os_.get("n"):
         lines.append(f"- **Objekt je Schritt (Verstehen, mehrere Objekte):** {os_['correct']}/{os_['n']} richtig")
+    cl = summary.get("clips", {})
+    if cl.get("n"):
+        lines.append(f"- **Clips ganz verstanden** (alle Schritte, Greifen und Ablegen ±{cl['tol']:g} s, Relation mit "
+                     f"frei = neben): **{cl['understood']}/{cl['n']}** – Schritte richtig {cl['steps']}, dazu Zeiten "
+                     f"{cl['times']}; Relation streng {cl['understood_strict']}")  # fmt: skip
     lines += ["", "Δ = erkannt − annotiert (positiv = zu spät). Mehrschritt-Videos: eine Zeile je Schritt (#1, #2, …)."]
     return "\n".join(lines)

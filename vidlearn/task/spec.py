@@ -496,7 +496,7 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                 # Die Ablegehöhe aus der Handbahn ist Rauschen (30 annotierte Ablagen: "auf" −9,5…+1,9 cm, "neben"
                 # −7,7…+8,5 cm, "frei" −7,8…+8,6 cm, bei jeder Kameraneigung) – sie zählt nicht mehr, nur das Bild
                 raised = None
-                he = hand_extent(res.track)
+                he = hand_extent(res.track, same_camera(tr))  # in der Kamera des Ablegens
                 ref = choose_reference(box, frames, REF_MAX_HANDS * he, raised, own_terms(oi), max_dim=REF_MAX_DIM * he)
                 if ref is not None:
                     # ein anderes verfolgtes Objekt? (dann darauf verweisen statt ein neues Bezugsobjekt anzulegen)

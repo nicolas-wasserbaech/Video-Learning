@@ -78,6 +78,60 @@ def test_reference_object_is_rated_by_annotated_name():
     assert "Bezug 'computer mouse' **falsch**" in md and "1/3 richtig (1 ohne erkannten Bezug)" in md
 
 
+def test_clip_verdict_funnel_and_end_to_end(tmp_path):
+    """Ganz verstanden = alle Schritte, Zeiten ±1 s, Relation (frei = neben physisch gleich, „auf“ nicht); ehrliche
+    Ende-zu-Ende-Zahl = Policy-Erfolg nur verstandener Clips, Clip ohne Szene = 0; CSV-Bericht liefert dasselbe."""
+    import csv
+
+    from vidlearn.video.evaluation import Annotation, AnnStep, attach_yield, clips_from_csv, clips_from_rows, funnel
+
+    def rows(name, steps, n_det):  # steps: (Fehler Greifen, Fehler Ablegen, Ziel annotiert, Ziel erkannt)
+        anns = [AnnStep(1.0, 3.0, g) for _, _, g, _ in steps]
+        out = []
+        for k, (eg, er, goal, det) in enumerate(steps):
+            nm = name if len(steps) == 1 else f"{name} #{k + 1}"
+            a = Annotation(nm, 1.0, 3.0, None, goal, anns)
+            out.append(EvalRow(nm, a, None if eg is None else 1.0 + eg, None if er is None else 3.0 + er, True,
+                               goal_detected=det, steps_detected=n_det if k == 0 else None))  # fmt: skip
+        return out
+
+    all_rows = (rows("frei_neben", [(0.2, -0.3, "frei", "next_to"), (0.1, 0.4, "auf Buch", "on")], 2)  # physisch ok
+                + rows("auf_verfehlt", [(0.0, 0.0, "auf Teller", "next_to")], 1)  # auch physisch falsch
+                + rows("zeit", [(0.1, 1.6, "frei", "free")], 1)  # Ablegen 1,6 s daneben
+                + rows("schritt_fehlt", [(0.0, 0.0, "frei", "free"), (None, None, "frei", None)], 1)
+                + rows("ohne_szene", [(0.0, 0.1, "neben Maus", "next_to")], 1))  # fmt: skip
+    clips = clips_from_rows(all_rows)
+    assert [c.stage for c in clips] == ["verstanden", "Relation", "Zeiten", "Schritte", "verstanden"]
+    assert clips[0].relation_ok and not clips[0].relation_strict_ok
+    attach_yield(clips, [{"video": "frei_neben", "policy": [0.8, 0.6], "replay": True},
+                         {"video": "auf_verfehlt", "policy": [1.0]}, {"video": "zeit", "policy": [1.0]},
+                         {"video": "schritt_fehlt", "policy": [1.0]}])  # fmt: skip
+    assert clips[4].stage == "keine Szene" and clips[4].end_to_end == 0.0
+    f = funnel(clips)
+    assert (f["n"], f["steps"], f["times"], f["understood"], f["understood_strict"]) == (5, 4, 3, 2, 1)
+    assert f["yield_reported"] == pytest.approx(0.925) and f["yield_all"] == pytest.approx(0.74)
+    assert f["end_to_end"] == pytest.approx(0.7 / 5)  # nur "frei_neben" zählt
+    assert summarize(all_rows)["clips"]["understood"] == 2
+    assert "Clips ganz verstanden" in format_markdown(all_rows, summarize(all_rows))
+
+    def write(path, with_column):  # Format von evaluate_videos.py; alte Berichte ohne "schritte_erkannt"
+        head = ["video", "delta_aufnahme", "delta_ablage", "ablage_erkannt", "ziel_annotiert", "ziel_erkannt",
+                "simulation_erfolg", "hinweis"] + (["schritte_erkannt"] if with_column else [])  # fmt: skip
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh, delimiter=";")
+            w.writerow(head)
+            for r in all_rows:
+                first = not r.name.endswith("#2")
+                note = "2 Greifphasen" if r.name == "frei_neben #1" else ""
+                w.writerow([r.name, r.err_grasp, r.err_release, r.t_release, r.annotation.goal, r.goal_detected,
+                            r.success, note] + ([r.steps_detected if first else ""] if with_column else []))  # fmt: skip
+
+    for with_column in (True, False):
+        p = tmp_path / f"r{with_column}.csv"
+        write(p, with_column)
+        assert [c.stage for c in clips_from_csv(p)] == ["verstanden", "Relation", "Zeiten", "Schritte", "verstanden"]
+
+
 # ------------------------------------------------------------------ Kontaktzeitpunkte
 def _profile(segments, dt=1 / 30):
     """Geschwindigkeitsprofil aus (Dauer, Wert)-Abschnitten."""

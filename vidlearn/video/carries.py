@@ -182,6 +182,9 @@ class Candidate:
     why: str = ""  # Grund, falls keine Tragephase (Diagnose)
     box: np.ndarray | None = None  # Ortsbox (Kandidat aus der Objekterkennung) – Markierung als Box
     alts: list | None = None  # Ersatz-Markierungen, falls die erste Maske unplausibel ist (z. B. Tisch statt Würfel)
+    # Fortsetzung über das Objekt (Option zustandswechsel): gehaltenes Objekt nach einem Schnitt, markiert über seine
+    # Erkennungsbox statt über die Hand – die tragende Hand ist dann oft angeschnitten und nicht erkannt
+    by_object: bool = False
 
 
 def grasp_candidates(hand: HandTrack, pts: np.ndarray, have: np.ndarray, a: int, b: int, hs: float, views=None,
@@ -260,6 +263,90 @@ def place_candidates(dets, views, a: int, b: int, hs: float, t, size_hs: float |
                 k -= 1
             last_seen = a + int(np.flatnonzero(seen[: s])[-1])
             out.append(Candidate(last_seen, i, p.center.copy(), free if free is not None else last_seen, box=p.box.copy()))
+    return out
+
+
+CONT_SEARCH = 2.0  # Fortsetzung über das Objekt: Erkennungen so lange nach dem Schnitt als Markierung [s]
+CONT_MAX = 3  # höchstens so viele Objekt-Markierungen je Schnitt
+
+
+def object_continuations(dets, prev: "Carry", a: int, b: int, hs: float, size_hs: float | None,
+                         hand: int = 0) -> list[Candidate]:  # fmt: skip
+    """Markierungen für die Fortsetzung einer am Schnitt offenen Tragephase über das Objekt selbst: Erkennungen der
+    ersten CONT_SEARCH s der neuen Einstellung mit derselben Begriffsgruppe wie das getragene Objekt (falls bekannt) und
+    plausibler Größe, über die Zeit zu Spuren verkettet (Box überlappt die letzte der Spur). Spuren, die sich bewegen,
+    zuerst (das getragene Objekt wird noch abgesenkt), dann nach Score; markiert wird die früheste Erkennung der Spur
+    (später ruht es oft schon – TT15). Nach einem Schnitt hält die Hand das Objekt oft vom Bildrand her (nur Finger
+    sichtbar – TT6, TT14, TT15); MediaPipe erkennt sie nicht, die Objekterkennung das Objekt schon. Ob es wirklich
+    getragen wird, entscheidet die Verfolgung (bewegt und kommt zur Ruhe)."""
+    from vidlearn.video.object_states import MAX_SIZE_HANDS, _iou_boxes
+
+    if dets is None or len(dets.box) == 0 or b - a < 3:
+        return []
+    t = dets.t
+    g_prev = None
+    if prev.box_before is not None and prev.prompt is not None and prev.t_grasp is not None:
+        g_prev = _detected_group(dets, prev.box_before, prev.prompt[0], prev.t_grasp)
+    if g_prev is None and prev.boxes is not None:  # (selbst schon Fortsetzung) – zuletzt gesehene Maske
+        ok = np.flatnonzero(np.isfinite(prev.boxes).all(1))
+        if len(ok):
+            k = ok[-1]
+            g_prev = _detected_group(dets, prev.boxes[k], prev.t_track[k] - 1.0, prev.t_track[k])
+    groups, owner, prompts = _label_groups(dets)
+    sel = np.flatnonzero((dets.frame >= a) & (dets.frame < b) & (t[np.clip(dets.frame, 0, len(t) - 1)] <= t[a] + CONT_SEARCH))
+    size_max = MAX_SIZE_HANDS * max(hs, size_hs or 0.0)
+    chains: list[list[int]] = []  # Erkennungen je Spur (zeitlich)
+    for m in sel[np.argsort(dets.frame[sel], kind="stable")]:
+        gs = owner.get(prompts[dets.label[m]], []) if 0 <= dets.label[m] < len(prompts) else []
+        if g_prev is not None and g_prev not in gs:
+            continue
+        if not (OBJ_HANDS[0] * hs <= dets.size[m] <= size_max):
+            continue
+        ious = [(_iou_boxes(dets.box[m], dets.box[ch[-1]]), k) for k, ch in enumerate(chains)
+                if dets.frame[ch[-1]] < dets.frame[m]]  # fmt: skip
+        best = max(ious, default=(0.0, -1))
+        if best[0] > 0.3:
+            chains[best[1]].append(m)
+        else:
+            chains.append([m])
+
+    def moved(ch):  # Weg der Spur in Objektgrößen
+        c0, c1 = dets.center[ch[0]], dets.center[ch[-1]]
+        return float(np.linalg.norm(c1 - c0)) / max(float(np.median(dets.size[ch])), 1.0)
+
+    ranked = sorted(chains, key=lambda ch: (-(moved(ch) >= MOVE_SIZES), -float(dets.score[ch].sum())))
+    out: list[Candidate] = []
+    for ch in ranked[:CONT_MAX]:
+        m = ch[0]
+        j = int(dets.frame[m])
+        box = dets.box[m].astype(float)
+        out.append(Candidate(j, j, box[:2] + box[2:] / 2, j, held=True, hand=hand, box=box.copy(), by_object=True))
+    return out
+
+
+REPEAT_MAX = 8.0  # Wiederholung ohne neues Greifen: Ruhe vor dem Schnitt höchstens so lange zurück [s] (= replay.REPLAY_MAX)
+
+
+def repeated_at_cut(carries: list["Carry"], assign: list[int], ranges: list[tuple[int, int]], t: np.ndarray) -> set[int]:
+    """Option zustandswechsel: Tragephasen, die eine Einstellung mit dem Objekt in der Hand beginnen, obwohl am Schnitt
+    nichts offen war (find_carries: „genau am Schnitt gegriffen“), während dasselbe Objekt (gemeinsame Zuordnung) in der
+    Einstellung davor kurz vor dem Schnitt abgelegt wurde. In einer durchgehenden Szene ist das unmöglich – das Objekt
+    müsste im Schnitt selbst wieder gegriffen worden sein; die neue Einstellung wiederholt das Ablegen aus einer anderen
+    Sicht (zeitverzögerter Schnitt: TT6 10,0 s, TT4 9,3 s). replay.detect_replays verlangt zusätzlich übereinstimmende
+    Handbewegung und überspringt die Wiederholung im Retargeting; hier entfällt nur der doppelte Schritt.
+    Gibt die Indizes der entfallenden Tragephasen zurück."""
+    starts = [float(t[a]) for a, _ in ranges]
+    out: set[int] = set()
+    for j, cn in enumerate(carries):
+        if cn.shot == 0 or cn.shot >= len(starts) or cn.t_grasp is None or abs(cn.t_grasp - starts[cn.shot]) > 1e-6:
+            continue
+        c = starts[cn.shot]
+        for i, ck in enumerate(carries):
+            if ck.shot != cn.shot - 1 or assign[i] != assign[j] or ck.t_release is None or ck.t_release >= c - 0.05:
+                continue  # (am Schnitt abgelegt = offene Tragephase, kein doppeltes Ereignis)
+            rest = ck.t_stop if ck.t_stop is not None else ck.t_release
+            if c - rest <= REPEAT_MAX:
+                out.add(j)
     return out
 
 
@@ -455,7 +542,9 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
 
     def prompt_for(q):
         neg_q = []
-        if cand.held:  # Objekt in der Hand: Handteller gehört nicht dazu
+        if cand.by_object:  # über die Erkennungsbox markiert: die Hand ist hier nicht (sicher) erkannt
+            pass
+        elif cand.held:  # Objekt in der Hand: Handteller gehört nicht dazu
             neg_q = [tuple(P[k] * s) for k in (WRIST, 5, MIDDLE_MCP, 17)]
         elif cand.box is None:  # Hand-Landmarks in der Nähe (nicht an der Stelle) als Gegenbeispiele
             for k in (WRIST, 5, MIDDLE_MCP, 17, THUMB_TIP, INDEX_TIP):
@@ -724,7 +813,9 @@ def _analyse(video, hands, cand, shot, a, b, hs, o, ts, boxes, near, seen, near_
     t_lift = onset if cand.held else min(t_lift, onset)
     win = (ts >= t_lift - LIFT_WINDOW) & (ts <= t_lift + LIFT_WINDOW)
     n_at = int(near[win].sum())
-    if n_at < ONSET_NEAR_FRAMES:
+    if n_at < ONSET_NEAR_FRAMES and not cand.by_object:
+        # (Fortsetzung über das Objekt: dass es in der Hand ist, belegt die am Schnitt offene Tragephase – die Hand
+        # selbst ist nach dem Schnitt oft nur angeschnitten zu sehen)
         cand.why = f"ohne Hand bewegt ({n_at} Bilder mit Hand am Anheben, insgesamt {100 * co:.0f} %)"
         return None
     win = win & valid
@@ -736,7 +827,7 @@ def _analyse(video, hands, cand, shot, a, b, hs, o, ts, boxes, near, seen, near_
     w_h = win & (near_hand >= 0)
     gh = int(np.bincount(near_hand[w_h]).argmax()) if w_h.any() else cand.hand
     hand = hands[gh]
-    if cand.held:
+    if cand.held and (w_h.any() or not cand.by_object):  # (prüfbar nur an einer Hand, die an der Maske ist)
         why = _held_problem(ci, valid, palms[:, gh], k_end, hs)
         if why is not None:
             cand.why = why
@@ -790,10 +881,14 @@ def _analyse(video, hands, cand, shot, a, b, hs, o, ts, boxes, near, seen, near_
 
 # ---------------------------------------------------------------------------------------------- alle Einstellungen
 def find_carries(video, hand: HandTrack, ranges: list[tuple[int, int]], seg=None, stride: int = STRIDE,
-                 verbose: bool = True, dets=None, ignore=None) -> list[Carry]:  # fmt: skip
+                 verbose: bool = True, dets=None, ignore=None, by_object: bool = False) -> list[Carry]:  # fmt: skip
     """Alle Tragephasen des Clips (je Einstellung), zeitlich sortiert. seg = VideoSegmenter (sonst wird einer
     geladen und danach wieder freigegeben). ignore: Einstellungen, die nur Wiederholungen zeigen (replay.py) – dort
-    keine Tragephasen; eine offene Tragephase davor wird in der Einstellung danach fortgesetzt."""
+    keine Tragephasen; eine offene Tragephase davor wird in der Einstellung danach fortgesetzt.
+    by_object (Option zustandswechsel): findet sich für eine am Schnitt offene Tragephase keine Fortsetzung an einer
+    erkannten Hand, wird das Objekt in der neuen Einstellung über die Objekterkennung gesucht (object_continuations),
+    statt es am Schnitt abzulegen – die Hand hält es dort oft vom Bildrand her und wird nicht erkannt. Die Fortsetzung
+    zählt nur, wenn das Objekt in der neuen Einstellung abgestellt wird."""
     ignore = set(ignore or ())
     own = seg is None
     if own:
@@ -816,7 +911,8 @@ def find_carries(video, hand: HandTrack, ranges: list[tuple[int, int]], seg=None
                 if hsz[k] is not None:
                     cands += grasp_candidates(h, p, hv, a, b, hsz[k], views, k)
             hs_max = max(x for x in hsz if x)
-            cands += place_candidates(dets, views, a, b, hs_max, hand.t, size_hs=_shot_hand_extent(hands, views, a, b))
+            size_hs = _shot_hand_extent(hands, views, a, b)
+            cands += place_candidates(dets, views, a, b, hs_max, hand.t, size_hs=size_hs)
             cands.sort(key=lambda c: c.i_start)
             # nach einer übersprungenen Wiederholung ist der Beginn kein Kamerawechsel: Die Hand hält dort, was sie am
             # Schnitt hielt (Ende der Wiederholung = Zustand am Schnitt) – gehalten nur, wenn dort etwas offen war
@@ -847,6 +943,24 @@ def find_carries(video, hand: HandTrack, ranges: list[tuple[int, int]], seg=None
                         tr = "Schnitt" if r.t_release is None else f"{r.t_release:5.2f}"
                         print(f"  Tragephase: Einstellung {si + 1}, greifen {tg} s, ablegen {tr} s "
                               f"(Verschiebung {r.displacement:.1f} Objektgrößen, Hand dran {100 * r.evidence:.0f} %)")  # fmt: skip
+            if by_object and open_carry and out and not any(r.t_grasp is None for r in found):
+                # keine Fortsetzung an einer erkannten Hand: das getragene Objekt selbst in der neuen Einstellung suchen
+                for c in object_continuations(dets, out[-1], a, b, hs_max, size_hs, hand=out[-1].hand):
+                    r = follow_candidate(video, hands, views, seg, c, a, b, hs_max, si, stride, hs_max, dets)
+                    if r is not None and r.t_release is None:
+                        # ohne Ablegen in dieser Einstellung belegt die Fortsetzung nichts – dann bleibt es beim Ablegen
+                        # am Schnitt (Video_14: Maske der schon ruhenden Verpackung, offen bis Videoende)
+                        r, c.why = None, "ohne Ablegen"
+                    if verbose == 2:
+                        print(f"    Kandidat Objekt {hand.t[c.i_start]:.2f} s bei {c.point.round().tolist()}: "
+                              f"{c.why or 'Fortsetzung'}")  # fmt: skip
+                    if r is not None:
+                        found.append(r)
+                        if verbose:
+                            tr = "Schnitt" if r.t_release is None else f"{r.t_release:5.2f}"
+                            print(f"  Fortsetzung über das Objekt: Einstellung {si + 1}, ablegen {tr} s "
+                                  f"(Verschiebung {r.displacement:.1f} Objektgrößen)")  # fmt: skip
+                        break
             found = dedupe(found)
             for r in found:
                 if r.t_grasp is None and not open_carry:
@@ -1166,30 +1280,41 @@ def hand_at_objects(hand: HandTrack, carries: list[Carry], ranges: list[tuple[in
 
 
 # ---------------------------------------------------------------------------------------------- Gesamtablauf
-def carry_labels(carries: list[Carry], dets, window: float = 1.0) -> list[tuple[int | None, int | None]]:
-    """Begriffsgruppe (Index in dets.meta["groups"]) der Objekterkennung an jeder Tragephase: vor dem Greifen
-    (Box vorher) und nach dem Ablegen (Box nachher); None, wenn dort nichts Eindeutiges erkannt wurde."""
-    from vidlearn.video.object_states import _iou_boxes
-
-    if dets is None or len(dets.box) == 0:
-        return [(None, None)] * len(carries)
+def _label_groups(dets) -> tuple[list, dict, list]:
+    """(Begriffsgruppen, Begriff → Gruppen, Begriffe) der Objekterkennung."""
     groups = dets.meta.get("groups") or [dets.meta.get("prompts", [])]
     prompts = dets.meta.get("prompts", [])
     owner = {p: [g for g, terms in enumerate(groups) if p in terms] for p in prompts}
-    t = dets.t
+    return groups, owner, prompts
+
+
+def _detected_group(dets, box, t0: float, t1: float) -> int | None:
+    """Begriffsgruppe, die die Objekterkennung an der Box zwischen t0 und t1 sieht (Score-gewichtete Mehrheit von
+    mindestens 60 %, nur eindeutig einer Gruppe zugeordnete Begriffe), sonst None."""
+    from vidlearn.video.object_states import _iou_boxes
+
+    if box is None:
+        return None
+    groups, owner, prompts = _label_groups(dets)
+    fr = np.flatnonzero((dets.t >= t0) & (dets.t <= t1))
+    S = np.zeros(len(groups))
+    for m in np.flatnonzero(np.isin(dets.frame, fr)):
+        gs = owner.get(prompts[dets.label[m]], []) if 0 <= dets.label[m] < len(prompts) else []
+        if len(gs) == 1 and _iou_boxes(dets.box[m], box) > 0.3:
+            S[gs[0]] += dets.score[m]
+    if S.sum() <= 0 or S.max() < 0.6 * S.sum():
+        return None
+    return int(np.argmax(S))
+
+
+def carry_labels(carries: list[Carry], dets, window: float = 1.0) -> list[tuple[int | None, int | None]]:
+    """Begriffsgruppe (Index in dets.meta["groups"]) der Objekterkennung an jeder Tragephase: vor dem Greifen
+    (Box vorher) und nach dem Ablegen (Box nachher); None, wenn dort nichts Eindeutiges erkannt wurde."""
+    if dets is None or len(dets.box) == 0:
+        return [(None, None)] * len(carries)
 
     def vote(box, t0, t1):
-        if box is None:
-            return None
-        fr = np.flatnonzero((t >= t0) & (t <= t1))
-        S = np.zeros(len(groups))
-        for m in np.flatnonzero(np.isin(dets.frame, fr)):
-            gs = owner.get(prompts[dets.label[m]], []) if 0 <= dets.label[m] < len(prompts) else []
-            if len(gs) == 1 and _iou_boxes(dets.box[m], box) > 0.3:
-                S[gs[0]] += dets.score[m]
-        if S.sum() <= 0 or S.max() < 0.6 * S.sum():
-            return None
-        return int(np.argmax(S))
+        return _detected_group(dets, box, t0, t1)
 
     out = []
     for c in carries:
@@ -1242,11 +1367,16 @@ def load_carries(path: Path, key: dict):
 
 def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[int, int]], groups: list[int] | None = None,
                              verbose: bool = True, cache: Path | None = None, key: dict | None = None,
-                             ignore=None):  # fmt: skip
+                             ignore=None, by_object: bool = False, drop_repeats: bool | None = None):  # fmt: skip
     """Greifzentrierte Objektverfolgung: Tragephasen finden (SAM 2), Aussehen vergleichen (DINOv2, falls vorhanden),
     gemeinsam Objekten zuordnen, benennen (Begriffsgruppen der Objekterkennung) und im Format des bisherigen Trackers
     ausgeben. Gibt (ObjectTrack | None, Handspur fürs Retargeting, Handwahl je Einstellung, Tragephasen) zurück.
-    cache/key: Zwischenspeicher der Tragephasen (save_carries) – bei passendem Schlüssel ohne Segmentierer."""
+    cache/key: Zwischenspeicher der Tragephasen (save_carries) – bei passendem Schlüssel ohne Segmentierer.
+    by_object (Option zustandswechsel): Fortsetzung offener Tragephasen über das Objekt (find_carries) und Wegfall
+    wiederholter Ablagen nach einem Schnitt (repeated_at_cut). drop_repeats (Standard = by_object) schaltet nur den
+    Wegfall: die Wiederholungserkennung (replay.detect_replays) braucht das doppelte Ereignis noch und läuft vorher."""
+    if drop_repeats is None:
+        drop_repeats = by_object
     from vidlearn.video.object_states import combine_objects, object_names
 
     found = load_carries(cache, key or {}) if cache is not None else None
@@ -1255,7 +1385,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
         if verbose:
             print(f"Tragephasen aus Cache: {cache}")
     else:
-        carries = find_carries(video, hand, ranges, dets=dets, verbose=verbose, ignore=ignore)
+        carries = find_carries(video, hand, ranges, dets=dets, verbose=verbose, ignore=ignore, by_object=by_object)
         eb, ea = embed_carries(carries)
         if cache is not None:
             save_carries(cache, key or {}, carries, eb, ea)
@@ -1263,6 +1393,18 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
         return None, hand, ["haupt"] * len(ranges), carries
     labels = carry_labels(carries, dets)
     assign = link_carries(carries, groups, eb, ea, labels)
+    drop = repeated_at_cut(carries, assign, ranges, hand.t) if drop_repeats else set()
+    if drop:  # Wiederholung des Ablegens nach einem Schnitt: doppelter Schritt entfällt, Zuordnung neu
+        if verbose:
+            for i in sorted(drop):
+                print(f"  Wiederholung nach dem Schnitt (Objekt kurz davor abgelegt): Tragephase "
+                      f"{carries[i].t_grasp:.2f} s entfällt")  # fmt: skip
+        keep = [i for i in range(len(carries)) if i not in drop]
+        carries = [carries[i] for i in keep]
+        eb = [eb[i] for i in keep] if eb is not None else None
+        ea = [ea[i] for i in keep] if ea is not None else None
+        labels = [labels[i] for i in keep]
+        assign = link_carries(carries, groups, eb, ea, labels)
     results = object_results(carries, assign, hand, ranges, groups)
     hand_track, choice = hand_at_objects(hand, carries, ranges)
     if verbose:

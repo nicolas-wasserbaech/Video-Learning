@@ -91,6 +91,11 @@ def main() -> int:
     g.add_argument("--static-objects", action="store_true",
                    help="nie bewegte Objekte (zweite Tasse, Maus …) am Clipanfang erkennen und als ruhende Würfel in die "
                         "Szene stellen (wo gegriffen oder abgelegt wird, nur mit Platz für die Finger)")
+    g.add_argument("--zustandswechsel", action=argparse.BooleanOptionalAction, default=True,
+                   help="Schritte über Schnitte absichern (Standard): trägt die Hand ein Objekt über einen Schnitt und ist "
+                        "danach nicht erkannt (oft nur Finger am Bildrand), wird das Objekt selbst in der neuen "
+                        "Einstellung gesucht und bis zum Abstellen verfolgt, statt es am Schnitt abzulegen; wiederholt "
+                        "die neue Einstellung ein Ablegen, entfällt der doppelte Schritt")
     g.add_argument("--objects", default="auto",
                    help="Anzahl bewegter Objekte: auto (Standard; mehrere auch bei einem Prompt, z. B. zwei gleichartige "
                         "Würfel – nur übernommen, wenn mindestens zwei bewegt werden), 1 (genau ein Objekt) oder eine Zahl")
@@ -125,6 +130,7 @@ def main() -> int:
         tracker=args.tracker,
         static_objects=args.static_objects,
         replays=not args.no_replays,
+        zustandswechsel=args.zustandswechsel,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

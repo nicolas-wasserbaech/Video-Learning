@@ -249,6 +249,8 @@ def train_policy(data, cfg: PolicyConfig | None = None, device: str = "auto", lo
     cfg = cfg or PolicyConfig()
     x, y = data.training_arrays(cfg.horizon, cfg.features)
     meta = {"dataset": data.meta.get("name"), "sources": data.sources, "episodes": len(data.episodes)}
+    if data.meta.get("parts"):  # zusammengesetzt (dataset.concat_datasets): Einzelnamen, um ihn wieder zu laden
+        meta["datasets"] = list(data.meta["parts"])
     return fit_arrays(x, y, data.episode, cfg, device, log_every, progress, data.grounding, data.cubes, meta)
 
 

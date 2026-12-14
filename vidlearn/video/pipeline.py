@@ -76,6 +76,9 @@ class PipelineOptions:
     static_objects: bool = False
     # zeitverzögerte Schnitte erkennen (die neue Einstellung wiederholt ein Stück der Handlung) und überspringen
     replays: bool = True
+    # Schritte über Schnitte absichern (Standard seit 14.12.): eine am Schnitt offene Tragephase ohne Fortsetzung an einer
+    # erkannten Hand wird über das Objekt selbst fortgesetzt (carries.object_continuations), statt am Schnitt abzulegen
+    zustandswechsel: bool = True
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -183,6 +186,8 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
               "version": OBJECT_CACHE_VERSION, "shots": [list(r) for r in (ranges or [(0, len(track))])]}  # fmt: skip
     if opts.tracker != "zustaende":  # (nur dann im Schlüssel – bestehende Zwischenergebnisse bleiben gültig)
         wanted.update(tracker=opts.tracker, carries_version=CARRIES_VERSION, groups=list(groups) if groups else None)
+    if opts.zustandswechsel:  # (nur, wenn eingeschaltet – Zwischenergebnisse ohne bleiben für --no-zustandswechsel gültig)
+        wanted.update(zustandswechsel=True)
     manual = bool(opts.object_box) or opts.object == "mark"
     # greifzentriert: Objektspur immer aus den (zwischengespeicherten) Tragephasen neu ableiten – billig, und
     # Änderungen an Zuordnung/Handspur wirken ohne neuen SAM-Lauf
@@ -220,11 +225,18 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                 print("Greifzentrierte Objektverfolgung (Tragephasen aus der Hand, SAM 2) ...")
                 ckey = {"version": CARRIES_VERSION, "shots": [list(r) for r in ranges], "n": len(track),
                         "hand_version": HAND_TRACK_VERSION, "prompt": opts.object_prompt, "model": opts.detector_model}
+                if opts.zustandswechsel and len(ranges) > 1:  # (wirkt nur an Schnitten; nur dann im Schlüssel –
+                    ckey["zustandswechsel"] = 2  # Zwischenspeicher ohne Option bzw. ohne Schnitt bleiben gültig)
                 cfile = out.with_name(f"{out.stem}_carries.pkl")
                 if opts.redetect and cfile.exists():
                     cfile.unlink()
+                # mit Wiederholungserkennung entfallen wiederholte Ablagen erst, wenn keine Wiederholung gefunden wird –
+                # detect_replays braucht das doppelte Ereignis als Beleg (TT2)
+                defer = opts.zustandswechsel and opts.replays
                 obj, hand2, choice2, carries = track_objects_by_carries(video, dets, hand_track, ranges, groups,
-                                                                        cache=cfile, key=ckey)  # fmt: skip
+                                                                        cache=cfile, key=ckey,
+                                                                        by_object=opts.zustandswechsel,
+                                                                        drop_repeats=opts.zustandswechsel and not defer)  # fmt: skip
                 replay_info = None
                 if obj is not None and opts.replays:
                     # zeitverzögerte Schnitte: wiederholt die neue Einstellung ein Stück der Handlung, wird sie dort
@@ -241,13 +253,18 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                         if opts.redetect and cfile2.exists():
                             cfile2.unlink()
                         obj_r, hand_r, choice_r, _ = track_objects_by_carries(video, dets, hand_track, r2, g2, cache=cfile2,
-                                                                              key=ckey2, ignore=skip2)  # fmt: skip
+                                                                              key=ckey2, ignore=skip2,
+                                                                              by_object=opts.zustandswechsel)  # fmt: skip
                         if obj_r is not None:
                             obj, hand2, choice2 = obj_r, hand_r, choice_r
                             replay_info = {"replays": [{"shot": r.shot, "t_cut": round(r.t_cut, 3), "delay": round(r.delay, 3),
                                                         "motion": round(r.motion, 3), "note": r.note} for r in reps],
                                            "replay_groups": [int(g) for g in g2], "replay_skip": sorted(int(x) for x in skip2),
                                            "shots": [list(map(int, r)) for r in r2]}  # fmt: skip
+                    elif defer:  # keine Wiederholung: jetzt wiederholte Ablagen verwerfen (Tragephasen aus dem Zwischenspeicher)
+                        obj, hand2, choice2, carries = track_objects_by_carries(video, dets, hand_track, ranges, groups,
+                                                                                cache=cfile, key=ckey, by_object=True,
+                                                                                drop_repeats=True)  # fmt: skip
                 if obj is not None:
                     # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
                     final = (["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
@@ -443,19 +460,22 @@ def simulate(traj, task: str = "pick_place", record_camera: str | None = None):
 
 PLATFORM_H_DEFAULT = 0.03  # Höhe einer Unterlage, wenn sie sich aus der Handbahn nicht messen lässt [m]
 PLATFORM_H_RANGE = (0.01, 0.08)  # plausible gemessene Höhen [m]
-PLATFORM_MAX_SHIFT = 0.05  # liegt der Ablagepunkt weiter neben der gemessenen Unterlage, gilt "auf" als unplausibel [m]
+PLATFORM_MAX_SHIFT = 0.05  # nur für "auf" aus dem gemessenen Abstand (ON_MAX_OFFSET): liegt der Ablagepunkt weiter neben
+# der gemessenen Unterlage, bleibt es bei "neben" [m]; sagt das Bild "auf" (spec._rests_on), zählt das Bild
 ON_MAX_OFFSET = 0.0325  # "neben X" näher als die halbe Sim-Mindestentfernung (tasks.NEAR_MIN) an der Mitte von X → "auf X" [m]
 STATIC_MAX_SHIFT = 0.05  # nie bewegtes Objekt höchstens so weit verschieben, um Platz für die Finger zu lassen [m]
 
 
-def _platform(result: PipelineResult, st, release_xy, name: str, notes: list[str]):
+def _platform(result: PipelineResult, st, release_xy, name: str, notes: list[str], max_shift: float | None = None):
     """Unterlage eines "auf X"-Schritts (X nie bewegt, z. B. eine flache Verpackung) als Quader messen.
 
     Höhe: Die Hand legt auf X höher ab, als sie vom Tisch greift – die Kontaktkorrektur zieht das Ablegen auf
     Tischhöhe; der Unterschied der Korrekturen beim Greifen und Ablegen ist die Höhe von X (sonst PLATFORM_H_DEFAULT).
     Grundfläche: untere Ecken der Bildbox von X auf dem Tisch, obere auf Höhe h (projiziert wie die Handbahn,
     retarget.image_to_robot). Der Ablagepunkt der Bahn muss auf der Oberseite liegen – die Mitte wird notfalls
-    dorthin verschoben. Gibt (Mitte xy, Gierwinkel, hx, hy, h) oder None."""
+    dorthin verschoben. Handbahn und Bildprojektion weichen um bis zu ~15 cm voneinander ab (Maßstab aus der Handgröße);
+    das widerlegt ein im Bild gesehenes "auf" nicht (Set B: TT5, TT6, TT8 wurden so fälschlich zu "neben").
+    max_shift: größte erlaubte Verschiebung, darüber "neben". Gibt (Mitte xy, Gierwinkel, hx, hy, h), "neben" oder None."""
     from vidlearn.video.retarget import image_to_robot, placed_height
 
     frame, track = result.retarget.frame, result.track
@@ -481,9 +501,7 @@ def _platform(result: PipelineResult, st, release_xy, name: str, notes: list[str
     local = rot.T @ (np.asarray(release_xy, float) - center)
     lim = np.array([hx, hy]) - 0.03  # Objektmitte mindestens 3 cm innerhalb der Kante
     shift = local - np.clip(local, -lim, lim)
-    if np.linalg.norm(shift) > PLATFORM_MAX_SHIFT:
-        # der Ablagepunkt liegt deutlich neben der gemessenen Unterlage – "auf" passt nicht zur Bahn (TT1: Tasse
-        # "neben Buch" als "auf" erkannt, das Buch wäre 19 cm unter die Tasse geschoben worden)
+    if max_shift is not None and np.linalg.norm(shift) > max_shift:
         notes.append(f"'{name}': Ablagepunkt {np.linalg.norm(shift) * 100:.0f} cm neben der gemessenen Unterlage – "
                      "'auf' unplausibel, als 'neben' behandelt.")  # fmt: skip
         return "neben"
@@ -517,6 +535,7 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
 
     near_steps = [st for st in placed if is_ref(st, "next_to") and st.goal.get("ref_xy") is not None]
     on_steps = [st for st in placed if is_ref(st, "on") and st.goal.get("ref_box") is not None]
+    by_distance = []  # "auf" nur aus dem gemessenen Abstand, nicht aus dem Bild
     for st in list(near_steps):
         # praktisch auf der Mitte von X abgelegt: nicht daneben, sondern darauf – flache Unterlagen (Teller) sehen in
         # Schrägsicht nicht nach "darauf" aus (TT7: Orange 2 cm neben der Tellermitte). Passt die gemessene Unterlage
@@ -526,6 +545,7 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
             st.goal["type"] = "on"
             near_steps.remove(st)
             on_steps.append(st)
+            by_distance.append(st)
     if not near_steps and not on_steps:
         return []
     meta, scene = traj.meta, dict(traj.meta.get("scene") or {})
@@ -567,7 +587,8 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
                 notes.append("Zu viele Objekte für die Szene – Unterlage ausgelassen.")
                 continue
             else:
-                pf = _platform(result, st, release, name, notes)
+                pf = _platform(result, st, release, name, notes,
+                               max_shift=PLATFORM_MAX_SHIFT if st in by_distance else None)  # fmt: skip
             if pf is None:
                 notes.append(f"Unterlage '{name}' nicht messbar – Ablage frei.")
                 continue

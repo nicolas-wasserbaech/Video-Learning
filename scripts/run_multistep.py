@@ -18,6 +18,8 @@ Beispiele:
                                                   # ungesehene Testclips mit schon trainierten Fähigkeits-Policies
   python scripts/run_multistep.py --tasks-dir data/from_video_test --policies <…> --no-standard --nur-ausbeute
                                                   # Vorprüfung: nur die Ausbeute je Video (kein Gate)
+  python scripts/run_multistep.py --zusatzdaten data/datasets/phase3_skill7_steuer_uneinig_800 --yield-n 20
+                                                  # Fähigkeitsdaten + Zusatzdaten (z. B. aus steer_skill_data.py)
 
 Schneller messen, ohne andere Zahlen: Ergebnisse von Experte und Videobahn hängen nicht von der Policy ab und werden in
 data/eval_cache/ wiederverwendet (der Schlüssel enthält den Sim-Code; --kein-cache rechnet neu). Episoden, in denen ein
@@ -42,7 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from vidlearn.learn.datagen import find_video_sources, ground_sources, multistep_sources
-from vidlearn.learn.dataset import load_dataset
+from vidlearn.learn.dataset import concat_datasets, load_dataset
 from vidlearn.learn.ensemble import feature_range, signal_report
 from vidlearn.learn.evaluate import TEST_SEED0, save_results
 from vidlearn.learn.policy import Policy, PolicyConfig, train_policy
@@ -123,6 +125,8 @@ def main() -> int:
     ap.add_argument("--n", type=int, default=100, help="Test-Szenen je Aufgabe und Agent")
     ap.add_argument("--quick", action="store_true", help="Kurzlauf: 600 Episoden, 4000 Schritte, 20 Szenen, 1 Seed")
     ap.add_argument("--fresh", action="store_true", help="Fähigkeitsdatensatz neu erzeugen")
+    ap.add_argument("--zusatzdaten", type=Path, nargs="+",
+                    help="weitere Fähigkeitsdatensätze, die beim Training dazukommen (z. B. aus steer_skill_data.py)")
     ap.add_argument("--no-step-sources", action="store_true",
                     help="Schritte der Mehrschritt-Videos nicht als Bewegungsquellen nutzen (Datensatz-Endung _ohne_schritte)")
     ap.add_argument("--workers", type=int, default=None,
@@ -150,6 +154,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.quick:
         args.episodes, args.steps, args.n, args.seeds = 600, 4000, 20, 1
+    if args.zusatzdaten and args.policies:
+        ap.error("--zusatzdaten gilt nur beim Training (nicht mit --policies)")
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_dir = DATA_DIR / "experiments" / stamp
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -180,9 +186,13 @@ def main() -> int:
         args.seeds = len(policies)
         first = Policy.load(policies[0])
         args.features = first.cfg.features
+        parts = [DATA_DIR / "datasets" / n for n in first.meta.get("datasets") or []]  # zusammengesetzt
         own = DATA_DIR / "datasets" / str(first.meta.get("dataset") or ds.name)  # Datensatz, mit dem sie trainiert wurden
         ds = own if (own / "meta.json").exists() else ds
-        data = load_dataset(ds) if (ds / "meta.json").exists() else None
+        if parts and all((q / "meta.json").exists() for q in parts):
+            data = concat_datasets([load_dataset(q) for q in parts])
+        else:
+            data = load_dataset(ds) if (ds / "meta.json").exists() else None
         paths = [(n, None) for n in (data.meta.get("videos", []) if data else [])]
     else:
         found = find_video_sources(VIDEO_OUT_DIR)
@@ -197,6 +207,11 @@ def main() -> int:
                                 step_paths=step_paths)  # fmt: skip
         data = load_dataset(ds)
         print(f"  {ds.name}: {len(data.episodes)} Episoden – {data.meta['stats']}")
+        if args.zusatzdaten:
+            extra = [load_dataset(q) for q in args.zusatzdaten]
+            for q, d in zip(args.zusatzdaten, extra):
+                print(f"  + {q.name}: {len(d.episodes)} Episoden – {d.meta['stats']}")
+            data = concat_datasets([data] + extra)
         policies = []
         for s in range(args.seeds):
             print(f"  Trainiere Fähigkeit (Seed {s}) ...", flush=True)
@@ -230,8 +245,16 @@ def main() -> int:
         if trajs:
             agents.append(("Videobahn abspielen", trajs))
         for label, specs in agents:
-            rs = [evaluate_spec(f"{name}: {label}", sp, desc, args.n, TEST_SEED0, args.workers, cache_dir=cache_dir)
-                  for sp in specs]  # fmt: skip
+            try:
+                rs = [evaluate_spec(f"{name}: {label}", sp, desc, args.n, TEST_SEED0, args.workers, cache_dir=cache_dir)
+                      for sp in specs]  # fmt: skip
+            except RuntimeError as e:
+                if "keine freie Position" not in str(e):
+                    raise
+                # viele bzw. große Objekte: nicht jede Zufallsszene geht auf – die Ausbeute im Video-Szenario geht trotzdem
+                row["hinweis"] = "Zufallsszenen nicht stellbar (Objekte passen nicht zufällig auf den Tisch)"
+                print(f"  {name}: {row['hinweis']} - ausgelassen", flush=True)
+                break
             for r in rs:
                 print(f"  {r.line()} | Schritte im Mittel {mean_steps_done(r):.2f}", flush=True)
             results += rs
@@ -281,6 +304,8 @@ def main() -> int:
     stats = json.dumps(data.meta["stats"], ensure_ascii=False) if data is not None else "–"
     origin = (f"vorhandene Policies aus {args.policies}" if args.policies else f"{args.steps} Trainingsschritte")
     origin += f" · Merkmale Version {args.features}"
+    if data is not None and data.meta.get("parts"):
+        origin += f" · Daten: {' + '.join(data.meta['parts'])}"
     step_src = data.meta.get("step_sources", []) if data is not None else []
     per_src = data.meta.get("per_source", {}) if data is not None else {}
     step_note = ("; dazu Schritte aus Mehrschritt-Videos als Quellen: "
@@ -295,6 +320,7 @@ def main() -> int:
              "| Aufgabe | Schritte | " + " | ".join(labels) + " |", "|---|---|" + "---|" * len(labels)]  # fmt: skip
     for r in rows:
         src = f" – aus {', '.join(r['videos'])}" if r["videos"] else ""
+        src += f" – {r['hinweis']}" if r.get("hinweis") else ""
         lines.append(f"| {r['task']} ({r['desc']}){src} | {r['steps']} | " + " | ".join(cell(r.get(lab)) for lab in labels) + " |")
     lines += ["", "Erfolg = alle Schritte der Reihe nach erreicht und am Ende gleichzeitig erfüllt (20 Schritte lang), "
               "Greifer offen. Runde Klammern: Spanne über die Trainings-Seeds; eckige: 95-%-Konfidenzintervall. "

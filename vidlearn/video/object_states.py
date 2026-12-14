@@ -261,14 +261,23 @@ def hand_size(hand: HandTrack) -> float:
     return float(np.median(np.linalg.norm(pts[:, MIDDLE_MCP] - pts[:, WRIST], axis=1)))
 
 
-def hand_extent(hand: HandTrack) -> float:
+EXTENT_MIN_FRAMES = 10  # so viele Bilder mit Hand braucht die Handgröße einer einzelnen Kamera
+
+
+def hand_extent(hand: HandTrack, ok_time=None) -> float:
     """Handgröße [px] robust gegen perspektivische Verkürzung (hands.hand_sizes_px) – nur für Größenschranken von
     Objekten ("größer als n Hände"): bei zur Kamera zeigender Hand galt sonst ein Buch als zu groß für einen Bezug (TT1)
     und ein Würfel als zu groß für einen Ort (TT8). Bewegungsschwellen bleiben beim Maß hand_size – dort verschob die
-    größere Hand Greifzeitpunkte um Sekunden (T14, Video_16)."""
+    größere Hand Greifzeitpunkte um Sekunden (T14, Video_16).
+    ok_time(t): nur Bilder einer Kamera – nach einem Schnitt ist dieselbe Hand 0,4–2,2 × so groß wie im Mittel des Clips
+    (TT6: das Buch in der nahen Kamera galt als zu groß); zu wenige Bilder mit Hand dort: ganzer Clip."""
     v = hand.valid
     if not v.any():
         return 100.0
+    if ok_time is not None:
+        vc = v & np.array([bool(ok_time(float(t))) for t in hand.t])
+        if vc.sum() >= EXTENT_MIN_FRAMES:
+            v = vc
     return float(np.median(hand_sizes_px(hand.image_lm[v], hand.world_lm[v], hand.width, hand.height)))
 
 
