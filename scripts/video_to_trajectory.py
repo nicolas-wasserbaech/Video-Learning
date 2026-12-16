@@ -96,6 +96,9 @@ def main() -> int:
                         "danach nicht erkannt (oft nur Finger am Bildrand), wird das Objekt selbst in der neuen "
                         "Einstellung gesucht und bis zum Abstellen verfolgt, statt es am Schnitt abzulegen; wiederholt "
                         "die neue Einstellung ein Ablegen, entfällt der doppelte Schritt")
+    g.add_argument("--ortswechsel", action=argparse.BooleanOptionalAction, default=True,
+                   help="fehlende Schritte ergänzen (Standard): sieht die Objekterkennung ein Objekt erst an der einen, dann an einer "
+                        "anderen Stelle ruhen, wird es auch ohne erkannte Hand als getragen verfolgt")
     g.add_argument("--objects", default="auto",
                    help="Anzahl bewegter Objekte: auto (Standard; mehrere auch bei einem Prompt, z. B. zwei gleichartige "
                         "Würfel – nur übernommen, wenn mindestens zwei bewegt werden), 1 (genau ein Objekt) oder eine Zahl")
@@ -131,6 +134,7 @@ def main() -> int:
         static_objects=args.static_objects,
         replays=not args.no_replays,
         zustandswechsel=args.zustandswechsel,
+        ortswechsel=args.ortswechsel,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

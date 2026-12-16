@@ -118,7 +118,8 @@ Ablauf:
    Roboter wartet**), die Fortsetzung schließt zur selben Weltzeit an. TT2: Der Schnitt bei 12,7 s wiederholt 5,6 s;
    vorher legte der Roboter das Messer ein zweites Mal ab (75 cm Weg mit geschlossenem Greifer), jetzt steht er still.
    Prüfwerkzeug: `scripts\inspect_cuts.py` (Kontrollbilder vor/nach jedem Schnitt). `--no-replays` schaltet ab. Schritte, die über einen Schnitt laufen, sichert `--zustandswechsel`
-   (Standard, Abschnitt „Schritte über Schnitte hinweg“); `--no-zustandswechsel` schaltet das ab.
+   (Standard, Abschnitt „Schritte über Schnitte hinweg“); `--no-zustandswechsel` schaltet das ab. Schritte ohne erkannte Hand ergänzt `--ortswechsel` (Standard, Abschnitt „Fehlende
+   Schritte aus Ortswechseln“); `--no-ortswechsel` schaltet das ab.
 2. **Handerkennung** (MediaPipe HandLandmarker, bis zu 2 Hände): 21 Landmarks pro Frame, 2D im Bild + metrisch in 3D.
    Beide Hände werden **gemeinsam** verfolgt (seit 03.12.): Doppelte Erkennungen derselben Hand (MediaPipe meldet eine
    Hand gelegentlich zweimal, leicht versetzt) werden zusammengefasst; keine Spur startet auf der Hand der anderen,
@@ -305,7 +306,7 @@ und erkannte Schritte nach zeitlicher Überlappung:
   - „Am Schnitt abgelegt“, obwohl das echte Ablegen erst in der nächsten Einstellung kommt (5 Fälle).
 - Dazu kommen 9 verfehlte „auf X“.
 
-Das ist der Ansatzpunkt des Plans vom 10.12.; die ersten beiden Ergebnisse daraus (S3a und `--zustandswechsel`) folgen.
+Das ist der Ansatzpunkt des Plans vom 10.12.; die Ergebnisse daraus (S3a, `--zustandswechsel`, S3b, `--ortswechsel`) folgen.
 
 **„auf X“ entscheidet das Bild (S3a, 13.12., Standard).** Bis dahin machte das Aufstellen der Szene aus einem im Bild
 erkannten „auf“ wieder „neben“, wenn der Ablagepunkt der Handbahn mehr als 5 cm neben der projizierten Unterlage lag.
@@ -347,7 +348,65 @@ Training und T1–T23 bleiben in allen Kennzahlen gleich, mit und ohne Labels. S
 - Berichte mit Labels `setb_report_20261213_{221039,222555}.md`, Ausbeute `20261213_{222600,224746}`. Ohne Labels
   `setb_report_20261213_231324.md` und `setb_report_20261214_145120.md`, Ausbeute `20261214_{152912,150727}`,
   Zusammenfassung `data/eval/e2e_ohne_labels_20261214.md`.
-- **Stand der ehrlichen Zahl** (Training / T1–T23 / Set B): **43 / 32 / 13 %** mit Labels, **40 / 37 / 11 %** ohne.
+
+**Größenschranke für Bezüge je Kamera (S3b, 14.12., Standard).** Was als Bezug infrage kommt, darf höchstens ein
+Mehrfaches der Handgröße messen. Diese Handgröße war bisher ein Wert für den ganzen Clip. Nach einem Schnitt auf eine
+nähere Kamera erscheinen Hand und Gegenstände aber größer (über alle Schnitt-Clips 0,4- bis 2,2-mal so groß), und richtige
+Bezüge fielen als „zu groß“ heraus: In TT6 war das Buch mit Score 0,9 erkannt und wurde trotzdem verworfen. Jetzt zählt die
+Handgröße in der Kamera, in der das Objekt abgelegt wird (bei weniger als 10 Bildern mit Hand weiter der ganze Clip).
+
+Training und T1–T23 bleiben gleich, mit und ohne Labels. In Set B ändern sich nur TT6 #2 („neben“) und #3 („auf“); beide
+sind jetzt richtig und TT6 ist damit ganz verstanden. Beide Spalten mit der Klarstellung zu TT16 #2 gerechnet:
+
+| Set B | mit Labels: vorher → jetzt | ohne Labels: vorher → jetzt |
+|---|---|---|
+| Relationen richtig | 17 → 19 / 28 | 14 → 16 / 26 |
+| ganz verstanden | 3 → 4 / 16 | 2 → 3 / 16 |
+| Ausbeute (v7) | 55 → 55 % | 59 → 59 % |
+| **ehrlich Ende-zu-Ende** | **13 → 14 %** | **11 → 13 %** |
+
+Schritte, Zeiten und Videobahn sind gleich. Der Vorsprung bleibt bei 1,0, 1,5 und 2,0 s Toleranz; bei 0,5 s sind beide
+gleich, weil TT6 dort an den Zeiten scheitert. Er hängt an diesem einen Clip, und dessen Aufgabe löst die Policy nur zu
+20 %. Berichte `setb_report_20261214_{161346,162541}.md`, Ausbeute `20261214_{211947,213744}`.
+
+**Fehlende Schritte aus Ortswechseln (`--ortswechsel`, 16.12., Standard).** Gegenstände bewegen sich nicht von selbst. Sieht die
+Objekterkennung ein Objekt erst an der einen, dann an einer anderen Stelle ruhen, wurde es getragen, auch wenn dabei keine Hand
+erkannt wurde (T15: nur Arm und Finger am Bildrand). Solche Schritte werden mit SAM nachverfolgt und ergänzt. Dasselbe gilt,
+wenn ein Objekt gleich nach einem Schnitt schon in Bewegung ist, obwohl am Schnitt nichts in der Hand erkannt war (TT3). Über
+61 Clips waren 243 von 247 Ortswechseln schon durch Tragephasen gedeckt, die übrigen 4 gehören zu annotierten Schritten.
+
+Dazu kommen vier Korrekturen, die auch ohne die Option wirken:
+- **Fortsetzung nach einem Schnitt:** Ist das getragene Objekt sicher in Bewegung zu sehen, muss die verfolgte Maske darauf
+  liegen. In T22 war sie auf der Verpackung samt Tisch statt auf dem Würfel.
+- **„auf“ braucht 60 % waagrechte Überlappung** (vorher 50 %). Bei der Hälfte läge die Mitte über der Kante und das Objekt würde
+  kippen. Der knappste echte Stapel liegt bei 65 %, T22 (daneben) bei 51 %.
+- **„auf X“ wird widerlegt**, wenn X später weggetragen wird und das Objekt liegen bleibt (T15).
+- **Wiedererkennung:** Widerspricht die Ansicht nach dem Ablegen der davor, zählt die davor. Fehlt der Name auf einer Seite der
+  Tragephase, zählt der der anderen.
+
+Training bleibt gleich. Es ändern sich nur T15, T22 und TT3:
+
+| | mit Labels: vorher → jetzt | ohne Labels: vorher → jetzt |
+|---|---|---|
+| T1–T23 Schritte richtig | 20 → 22 / 23 | 19 → 21 / 23 |
+| T1–T23 Relationen | 17/33 → 18/35 | 17/33 → 18/35 |
+| T1–T23 Ausbeute (v7) | 68 → 69 % | 67 → 68 % |
+| T1–T23 **ehrlich Ende-zu-Ende** | **32 → 36 %** | 37 → 37 % |
+| Set B Schritte richtig | 11 → 12 / 16 | 9 → 10 / 16 |
+| Set B Relationen | 19/28 → 20/29 | 16/26 → 17/27 |
+| Set B Ausbeute (v7) | 55 → 54 % | 59 → 58 % |
+| Set B **ehrlich Ende-zu-Ende** | 14 → 14 % | 13 → 13 % |
+
+Die Videobahn gelingt gleich oft (T1–T23 21 bzw. 19, Set B 13). In TT3 (87 → 75 %, ohne Labels 97 → 75 %) und T22 (33 → 22 %) sinkt
+die Ausbeute, weil die Aufgabe jetzt alle Schritte enthält und damit schwerer ist; T15 steigt von 40 auf 78 % (ohne Labels 55 → 77 %).
+
+**Einschränkung:** Der Gewinn der ehrlichen Zahl hängt an T15 allein; bei ±0,5 s verschwindet er. T22 und TT3 scheitern noch an
+den Zeiten (T22: Greifen +2,4 s, TT3: Ablegen −1,6 s). Die Regeln sind an genau diesen drei Clips entstanden. Ob sie auf neuem
+Material helfen, zeigt erst der YouTube-Pilot. Berichte mit Labels `test_report_20261214_235635.md`,
+`setb_report_20261216_195917.md`, `train_report_20261216_200532.md`, ohne `test_report_20261216_201014.md`,
+`setb_report_20261216_202811.md`, `train_report_20261216_213422.md`, Ausbeute `20261216_{213640,214335}`.
+
+**Stand der ehrlichen Zahl** (Training / T1–T23 / Set B): **43 / 36 / 14 %** mit Labels, **40 / 37 / 13 %** ohne.
 
 `run_multistep.py` bricht nicht mehr ab, wenn sich für eine Aufgabe nicht jede Zufallsszene stellen lässt (TT11 ohne Labels: fünf
 Objekte, darunter eine 12 × 40 cm große Unterlage). Solche Zufallsszenen entfallen mit Hinweis im Bericht, die
