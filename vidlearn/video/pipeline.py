@@ -49,7 +49,7 @@ CAMERA_VERSION = 3  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken a
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
 CARRIES_VERSION = 16  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
 REPLAY_CACHE_VERSION = 2  # zusätzlich für <name>_carries_replay.pkl (Verfolgung mit übersprungenen Wiederholungen)
-OBJECT_CACHE_VERSION = 17  # 14: Handwahl, Mindestdauern, Hand-Puffer, gleiches Objekt; 15: Ereignisse am Schnitt, eine Hand; 16: Ablegen am Schnitt; 17: Handgröße robust gegen Verkürzung
+OBJECT_CACHE_VERSION = 18  # 14: Handwahl, Mindestdauern, Hand-Puffer, gleiches Objekt; 15: Ereignisse am Schnitt, eine Hand; 16: Ablegen am Schnitt; 17: Handgröße robust gegen Verkürzung; 18: "steht auf" braucht klare Überlappung
 REF_CLEARANCE = 0.07  # Bezugsobjekt (Würfel) nur aufstellen, wenn es so weit von anderen Würfeln/Zielscheiben entfernt ist
 
 
@@ -79,6 +79,9 @@ class PipelineOptions:
     # Schritte über Schnitte absichern (Standard seit 14.12.): eine am Schnitt offene Tragephase ohne Fortsetzung an einer
     # erkannten Hand wird über das Objekt selbst fortgesetzt (carries.object_continuations), statt am Schnitt abzulegen
     zustandswechsel: bool = True
+    # fehlende Schritte aus bleibenden Ortswechseln ergänzen (Standard seit 16.12.): die Objekterkennung sieht ein Objekt erst hier, dann dort
+    # ruhen, ohne dass eine Tragephase dazu gefunden wurde (carries.relocations)
+    ortswechsel: bool = True
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -188,6 +191,8 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
         wanted.update(tracker=opts.tracker, carries_version=CARRIES_VERSION, groups=list(groups) if groups else None)
     if opts.zustandswechsel:  # (nur, wenn eingeschaltet – Zwischenergebnisse ohne bleiben für --no-zustandswechsel gültig)
         wanted.update(zustandswechsel=True)
+    if opts.ortswechsel:
+        wanted.update(ortswechsel=True)
     manual = bool(opts.object_box) or opts.object == "mark"
     # greifzentriert: Objektspur immer aus den (zwischengespeicherten) Tragephasen neu ableiten – billig, und
     # Änderungen an Zuordnung/Handspur wirken ohne neuen SAM-Lauf
@@ -226,17 +231,19 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                 ckey = {"version": CARRIES_VERSION, "shots": [list(r) for r in ranges], "n": len(track),
                         "hand_version": HAND_TRACK_VERSION, "prompt": opts.object_prompt, "model": opts.detector_model}
                 if opts.zustandswechsel and len(ranges) > 1:  # (wirkt nur an Schnitten; nur dann im Schlüssel –
-                    ckey["zustandswechsel"] = 2  # Zwischenspeicher ohne Option bzw. ohne Schnitt bleiben gültig)
+                    ckey["zustandswechsel"] = 3  # Zwischenspeicher ohne Option bzw. ohne Schnitt bleiben gültig)
                 cfile = out.with_name(f"{out.stem}_carries.pkl")
-                if opts.redetect and cfile.exists():
-                    cfile.unlink()
+                if opts.redetect:
+                    for f in (cfile, cfile.with_name(f"{cfile.stem}_ortswechsel.pkl")):
+                        f.unlink(missing_ok=True)
                 # mit Wiederholungserkennung entfallen wiederholte Ablagen erst, wenn keine Wiederholung gefunden wird –
                 # detect_replays braucht das doppelte Ereignis als Beleg (TT2)
                 defer = opts.zustandswechsel and opts.replays
                 obj, hand2, choice2, carries = track_objects_by_carries(video, dets, hand_track, ranges, groups,
                                                                         cache=cfile, key=ckey,
                                                                         by_object=opts.zustandswechsel,
-                                                                        drop_repeats=opts.zustandswechsel and not defer)  # fmt: skip
+                                                                        drop_repeats=opts.zustandswechsel and not defer,
+                                                                        relocate=opts.ortswechsel)  # fmt: skip
                 replay_info = None
                 if obj is not None and opts.replays:
                     # zeitverzögerte Schnitte: wiederholt die neue Einstellung ein Stück der Handlung, wird sie dort
@@ -250,11 +257,13 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                         ckey2 = {**ckey, "shots": [list(r) for r in r2], "ignore": sorted(skip2),
                                  "replay_version": REPLAY_CACHE_VERSION}
                         cfile2 = out.with_name(f"{out.stem}_carries_replay.pkl")
-                        if opts.redetect and cfile2.exists():
-                            cfile2.unlink()
+                        if opts.redetect:
+                            for f in (cfile2, cfile2.with_name(f"{cfile2.stem}_ortswechsel.pkl")):
+                                f.unlink(missing_ok=True)
                         obj_r, hand_r, choice_r, _ = track_objects_by_carries(video, dets, hand_track, r2, g2, cache=cfile2,
                                                                               key=ckey2, ignore=skip2,
-                                                                              by_object=opts.zustandswechsel)  # fmt: skip
+                                                                              by_object=opts.zustandswechsel,
+                                                                              relocate=opts.ortswechsel)  # fmt: skip
                         if obj_r is not None:
                             obj, hand2, choice2 = obj_r, hand_r, choice_r
                             replay_info = {"replays": [{"shot": r.shot, "t_cut": round(r.t_cut, 3), "delay": round(r.delay, 3),
@@ -264,7 +273,8 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                     elif defer:  # keine Wiederholung: jetzt wiederholte Ablagen verwerfen (Tragephasen aus dem Zwischenspeicher)
                         obj, hand2, choice2, carries = track_objects_by_carries(video, dets, hand_track, ranges, groups,
                                                                                 cache=cfile, key=ckey, by_object=True,
-                                                                                drop_repeats=True)  # fmt: skip
+                                                                                drop_repeats=True,
+                                                                                relocate=opts.ortswechsel)  # fmt: skip
                 if obj is not None:
                     # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
                     final = (["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]

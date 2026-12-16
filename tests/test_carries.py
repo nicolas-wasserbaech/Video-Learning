@@ -46,6 +46,16 @@ def test_link_other_camera_by_appearance():
     assert diff == [0, 1]
 
 
+def test_link_ignores_view_that_contradicts_the_object():
+    """Passt die Ansicht nach dem Ablegen nicht zur eigenen Ansicht vor dem Greifen (T22: unbrauchbare Maske in der
+    Nahaufnahme), wird das Objekt über die Ansicht davor wiedererkannt."""
+    a = _carry(0, 1.0, 2.0, [100, 100, 50, 50], [300, 100, 50, 50])
+    b = _carry(1, 3.0, 4.0, [600, 400, 50, 50], [700, 400, 50, 50])
+    e_obj, e_junk = np.eye(4)[0], np.eye(4)[1]
+    assert link_carries([a, b], groups=[0, 1], emb_before=[e_obj, e_obj], emb_after=[e_junk, None]) == [0, 0]
+    assert link_carries([a, b], groups=[0, 1], emb_before=[e_obj, e_junk], emb_after=[e_obj, None]) == [0, 1]
+
+
 def test_object_results_states_and_steps():
     from vidlearn.video.hands import HandTrack
     from vidlearn.video.object_states import combine_objects, object_steps
@@ -316,6 +326,153 @@ def test_object_continuation_across_cut_when_hand_is_not_detected(monkeypatch):
     assert len(steps) == 1 and len(steps[0][2]) == 2  # eine Tragephase über den Schnitt fortgesetzt
     assert abs(steps[0][0] - truth["t_grasp"]) < 0.6
     assert abs(steps[0][1] - truth["t_release"]) < 0.9, steps[0][1]
+
+
+def test_continuation_must_lie_on_the_moving_object():
+    """Sieht die Objekterkennung das getragene Objekt nach dem Schnitt in Bewegung, muss die Maske der Fortsetzung darauf
+    liegen (T22: statt des Würfels nahm sie Verpackung und Tisch). Ein Teil des Objekts genügt; ruht das Objekt oder ist die
+    Erkennung unsicher, widerspricht sie nicht."""
+    from vidlearn.video.object_states import FrameDetections
+
+    n, cut = 90, 30
+    t = np.arange(n) / 30
+    boxes = np.column_stack([np.full(n, 400.0), 100 + 4.0 * np.maximum(np.arange(n) - cut, 0), np.full(n, 80.0), np.full(n, 80.0)])
+
+    def dets(b, score=0.8):
+        return FrameDetections(t, np.arange(n), b, b[:, :2] + b[:, 2:] / 2, np.full(n, score), np.zeros(n, int),
+                               np.zeros((n, 4)), {"prompts": ["cube"], "groups": [["cube"]]})  # fmt: skip
+
+    def held(b):
+        c = _carry(1, None, 2.8, None, b[-1])
+        c.t_track, c.boxes = t[cut:].copy(), b[cut:].copy()
+        return c
+
+    prev = _carry(0, 0.5, None, boxes[0], None)
+    prev.t_track, prev.boxes = t[:cut].copy(), boxes[:cut].copy()
+    table = np.tile([100.0, 450.0, 900.0, 300.0], (n, 1))
+    part = boxes + [50, 50, -60, -60]
+    args = (cut, n, 100.0, None)
+    assert C._off_object(dets(boxes), prev, held(table), *args)
+    assert not C._off_object(dets(boxes), prev, held(boxes), *args)
+    assert not C._off_object(dets(boxes), prev, held(part), *args)
+    still = np.tile(boxes[0], (n, 1))
+    assert not C._off_object(dets(still), prev, held(table), *args)
+    assert not C._off_object(dets(boxes, 0.1), prev, held(table), *args)
+    lost = held(boxes)  # Maske nach wenigen Bildern verloren, das Objekt bewegt sich weiter
+    lost.boxes[3:] = np.nan
+    assert C._off_object(dets(boxes), prev, lost, *args)
+
+
+def test_standing_on_needs_clear_overlap():
+    """"auf": Überlappt das Objekt seine Stütze nur zur Hälfte, läge seine Mitte über der Kante – dann steht es daneben."""
+    from vidlearn.video.object_states import _sits_on
+
+    cube = [1010, 530, 180, 204]
+    assert not _sits_on([1144, 448, 90, 214], cube)  # T22: Röhrchen hinter dem Würfel
+    assert _sits_on([1110, 448, 90, 214], cube)
+    assert _sits_on([1020, 340, 170, 200], cube)
+
+
+def test_relocation_without_detected_hand_becomes_a_carry(monkeypatch):
+    """Option ortswechsel: Wird die Hand vom Greifen bis nach dem Ablegen nicht erkannt (T15: nur Arm am Bildrand), gibt es
+    keine Tragephase. Sieht die Objekterkennung das Objekt erst hier, dann dort ruhen, wird sie ergänzt – nicht aber,
+    wenn schon eine Tragephase den Ortswechsel deckt oder die Erkennung unsicher ist."""
+    from vidlearn.video.object_states import FrameDetections
+
+    track, truth = make_synthetic_track()
+    W, H = track.width, track.height
+    n, t = len(track), track.t
+    track.valid[(t > truth["t_grasp"] - 1.0) & (t < truth["t_release"] + 1.0)] = False
+    if track.alt_valid is not None:
+        track.alt_valid[:] = False
+    boxes = truth["object_track"].boxes
+
+    def dets(score):
+        return FrameDetections(t, np.arange(n), boxes.astype(float), boxes[:, :2] + boxes[:, 2:] / 2, np.full(n, score),
+                               np.zeros(n, int), np.zeros((n, 4)), {"prompts": ["cube"], "groups": [["cube"]]})  # fmt: skip
+
+    def frames_with_index(video, frame_indices):
+        for i in frame_indices:
+            img = np.zeros((H, W, 3), np.uint8)
+            img[..., 0], img[..., 1] = i % 256, i // 256
+            yield img
+
+    monkeypatch.setattr(C, "_read_frames", frames_with_index)
+    seg = _FakeSegmenter(boxes, min(1.0, 960 / W))
+    ranges, d = [(0, n)], dets(0.9)
+    old = C.find_carries("egal.mp4", track, ranges, seg=seg, verbose=False, dets=d)
+    assert old == []
+    assert C.relocations(dets(0.2), old, ranges) == []
+    moves = C.relocations(d, old, ranges)
+    assert moves
+    new = C.relocated_carries("egal.mp4", d, track, ranges, old, moves, seg=seg, verbose=False)
+    assert len(new) == 1
+    assert abs(new[0].t_grasp - truth["t_grasp"]) < 0.9, new[0].t_grasp
+    assert abs(new[0].t_release - truth["t_release"]) < 0.9, new[0].t_release
+    assert C.relocations(d, new, ranges) == []  # jetzt gedeckt
+
+
+def test_object_already_moving_after_cut_becomes_a_carry(monkeypatch):
+    """Option ortswechsel: kurz vor dem Schnitt gegriffen und keine Hand erkannt (TT3) – nach dem Schnitt ist das Objekt
+    schon in Bewegung und kommt dann zur Ruhe. Greifen gilt am Schnitt; war dort schon eine Tragephase offen, entsteht
+    keine zweite."""
+    from vidlearn.video.object_states import FrameDetections
+
+    track, truth = make_synthetic_track()
+    W, H = track.width, track.height
+    n, t = len(track), track.t
+    track.valid[(t > truth["t_grasp"] - 1.0) & (t < truth["t_release"] + 1.0)] = False
+    if track.alt_valid is not None:
+        track.alt_valid[:] = False
+    cut = int(np.searchsorted(t, 3.4))
+    ranges = [(0, cut), (cut, n)]
+    boxes = truth["object_track"].boxes
+    dets = FrameDetections(t, np.arange(n), boxes.astype(float), boxes[:, :2] + boxes[:, 2:] / 2, np.full(n, 0.9),
+                           np.zeros(n, int), np.zeros((n, 4)), {"prompts": ["cube"], "groups": [["cube"]]})  # fmt: skip
+
+    def frames_with_index(video, frame_indices):
+        for i in frame_indices:
+            img = np.zeros((H, W, 3), np.uint8)
+            img[..., 0], img[..., 1] = i % 256, i // 256
+            yield img
+
+    monkeypatch.setattr(C, "_read_frames", frames_with_index)
+    seg = _FakeSegmenter(boxes, min(1.0, 960 / W))
+    held = [m for m in C.relocations(dets, [], ranges) if m.held]
+    assert [m.shot for m in held] == [1]
+    new = C.relocated_carries("egal.mp4", dets, track, ranges, [], held, seg=seg, verbose=False)
+    assert len(new) == 1 and new[0].t_grasp == pytest.approx(t[cut])
+    assert abs(new[0].t_release - truth["t_release"]) < 0.9, new[0].t_release
+    open_ = _carry(0, 2.0, None, boxes[0], None)
+    assert not [m for m in C.relocations(dets, [open_], ranges) if m.held]
+
+
+def test_support_refuted_if_object_stays_when_support_is_carried_away():
+    """Sieht "dahinter" im Bild wie "auf" aus (T15: Tasse hinter dem Kopfhörer), widerlegt es der weitere Verlauf: Die
+    vermeintliche Unterlage wird weggetragen, das Objekt bleibt liegen. Verschwindet es mit ihr, bleibt "auf"."""
+    from vidlearn.video.hands import HandTrack
+    from vidlearn.video.object_states import FrameDetections, combine_objects
+
+    n = 300
+    t = np.arange(n) / 30.0
+    hand = HandTrack(t, np.arange(n), np.ones(n, bool), np.zeros((n, 21, 3)), np.zeros((n, 21, 3)), np.ones(n), 1280,
+                     720, 30.0, {})  # fmt: skip
+    a = _carry(0, 1.0, 3.0, [100, 100, 50, 50], [310, 260, 50, 50])  # scheinbar auf b (darüber, gleiche Spalte)
+    b = _carry(0, 5.0, 7.0, [300, 300, 60, 60], [700, 400, 60, 60])  # b wird danach weggetragen
+
+    def steps_with(stays):
+        obj = combine_objects(object_results([a, b], [0, 1], hand, [(0, n)], [0]), [0, 1], [["cup"], ["headphones"]])
+        assert obj.meta["steps"][0]["on"] == 1 and obj.meta["steps"][0]["release_level"] == 1
+        fr = np.flatnonzero(t > 7.0) if stays else np.zeros(0, int)
+        box = np.tile([310.0, 260, 50, 50], (len(fr), 1))
+        dets = FrameDetections(t, fr, box, box[:, :2] + 25, np.full(len(fr), 0.8), np.zeros(len(fr), int),
+                               np.zeros((len(fr), 4)), {"prompts": ["cup"], "groups": [["cup"]]})  # fmt: skip
+        return C.refute_supports(obj, dets), obj.meta["steps"]
+
+    changed, steps = steps_with(True)
+    assert changed == [0] and steps[0]["on"] is None and steps[0]["release_level"] == 0
+    changed, steps = steps_with(False)
+    assert changed == [] and steps[0]["on"] == 1
 
 
 def test_repeated_release_after_cut_is_dropped():
