@@ -78,8 +78,8 @@ def main() -> int:
                     help="Schritte über Schnitte absichern, Standard (siehe video_to_trajectory.py --zustandswechsel)")
     ap.add_argument("--ortswechsel", action=argparse.BooleanOptionalAction, default=True,
                     help="fehlende Schritte aus Ortswechseln ergänzen, Standard (siehe video_to_trajectory.py --ortswechsel)")
-    ap.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=True,
-                    help="Loslassen auch am Öffnen der Hand erkennen, Standard (siehe video_to_trajectory.py --oeffnen)")
+    ap.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=False,
+                    help="Loslassen auch am Öffnen der Hand erkennen, Option (siehe video_to_trajectory.py --oeffnen)")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 

@@ -99,8 +99,8 @@ def main() -> int:
     g.add_argument("--ortswechsel", action=argparse.BooleanOptionalAction, default=True,
                    help="fehlende Schritte ergänzen (Standard): sieht die Objekterkennung ein Objekt erst an der einen, dann an einer "
                         "anderen Stelle ruhen, wird es auch ohne erkannte Hand als getragen verfolgt")
-    g.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=True,
-                   help="Loslassen auch am Öffnen der Hand erkennen (Standard): bleibt die Hand am abgestellten Objekt, "
+    g.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=False,
+                   help="Loslassen auch am Öffnen der Hand erkennen (Option): bleibt die Hand am abgestellten Objekt, "
                         "zählt, wann sich Daumen und Zeigefinger dort öffnen, nicht erst das Wegbewegen")
     g.add_argument("--objects", default="auto",
                    help="Anzahl bewegter Objekte: auto (Standard; mehrere auch bei einem Prompt, z. B. zwei gleichartige "

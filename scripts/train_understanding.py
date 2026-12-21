@@ -1,0 +1,151 @@
+"""Gelerntes Verstehen (Plan 21.12., Hebel A+B): Merkmale füllen, Netz in Faltungen trainieren, ungesehen bewerten.
+
+  python scripts/train_understanding.py merkmale [--modus mit|ohne]
+  python scripts/train_understanding.py lernen [--modus mit] [--faltungen 5] [--seeds 3] [--epochen 150] [--selbst]
+  python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
+
+Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
+(mit Labels) bzw. data/eval_ohne_labels (ohne Labels) und werden je Clip unter data/understand/<modus>/<set>/
+zwischengespeichert (nie in data/from_video – Quelle der Fähigkeitsdaten). Bewertet wird jeder Clip nur von Modellen,
+die ihn nicht gesehen haben (Faltungen nach Clip, je Set gleich verteilt; zusätzlich Training + T1–T23 → Set B)."""
+from __future__ import annotations
+
+import argparse
+import glob
+import pickle
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+sys.stdout.reconfigure(errors="replace")
+
+SETS = {
+    "train": ("Trainings_Videos/Annotations.xml", "Trainings_Videos"),
+    "test": ("Test_Videos/Test_Annotations.xml", "Test_Videos"),
+    "setb": ("Test_Videos_2/Test_Annotations_2.xml", "Test_Videos_2"),
+}
+CACHE = {"mit": {"train": "data/from_video", "test": "data/from_video_test", "setb": "data/from_video_setb"},
+         "ohne": {s: f"data/eval_ohne_labels/{s}" for s in SETS}}  # fmt: skip
+OUT = Path("data/understand")
+# Unannotierte Clips für die Selbstüberwachung (C1): Videos → Ausgaben der Läufe ohne Labels. Nie die YouTube-Testhälfte.
+YOUTUBE = {"dev": ("YouTube_Videos", "data/from_video_youtube_dev"),
+           "reserve": ("YouTube_Videos/reserve", "data/from_video_youtube_reserve")}  # fmt: skip
+
+
+def youtube_clips() -> list[tuple[Path, str]]:
+    """(Video, Ausgabeordner) der Entwicklungshälfte (teilung.json) und der Reserve."""
+    import json
+
+    teil = json.load(open("YouTube_Videos/teilung.json", encoding="utf-8"))
+    test = set(teil["test"])
+    out = [(Path(YOUTUBE["dev"][0]) / n, YOUTUBE["dev"][1]) for n in teil["entwicklung"] if n not in test]
+    out += [(v, YOUTUBE["reserve"][1]) for v in sorted(Path(YOUTUBE["reserve"][0]).glob("*.mp4"))]
+    return out
+
+
+def stem_for(d: str, name: str) -> str | None:
+    for cand in [name] + [Path(x).name[: -len("_hands.npz")] for x in sorted(glob.glob(f"{d}/{name}_*_hands.npz"))]:
+        if (Path(d) / f"{cand}_hands.npz").exists() and (Path(d) / f"{cand}_detections.npz").exists():
+            return cand
+    return None
+
+
+def video_for(vdir: str, name: str) -> Path | None:
+    p = Path(vdir) / f"{name}.mp4"
+    if p.exists():
+        return p
+    c = sorted(Path(vdir).glob(f"{name}_*.mp4"))
+    return c[0] if c else None
+
+
+def build(modus: str, emb: bool = True) -> None:
+    from vidlearn.understand.features import FEATURE_VERSION, clip_features, load_features, save_features, tracklet_embeddings
+    from vidlearn.video.evaluation import load_annotations
+    from vidlearn.video.hands import HandTrack
+    from vidlearn.video.object_states import FrameDetections, choose_interacting_hand
+
+    for sname, (apath, vdir) in SETS.items():
+        d = CACHE[modus][sname]
+        out = OUT / modus / sname
+        out.mkdir(parents=True, exist_ok=True)
+        for name in load_annotations(apath):
+            stem = stem_for(d, name)
+            video = video_for(vdir, name)
+            if stem is None or video is None:
+                print(f"  fehlt: {sname} {name}")
+                continue
+            ck = Path(d) / f"{stem}_carries.pkl"
+            ranges = [tuple(r) for r in pickle.load(open(ck, "rb"))["key"]["shots"]] if ck.exists() else None
+            meta = {"stem": stem, "set": sname, "ranges": ranges}
+            f = out / f"{stem}_netz.pkl"
+            if load_features(f, meta) is not None:
+                continue
+            t0 = time.time()
+            track = HandTrack.load(Path(d) / f"{stem}_hands.npz")
+            dets = FrameDetections.load(Path(d) / f"{stem}_detections.npz")
+            rr = ranges or [(0, len(track.t))]
+            hand, _ = choose_interacting_hand(track, dets, rr)
+            feat = clip_features(hand, dets, rr)
+            E = tracklet_embeddings(video, feat["tracks"], hand.t) if emb else None
+            save_features(f, feat, E, meta)
+            print(f"  {sname} {name}: {len(feat['t'])} Bilder, {len(feat['tracks'])} Spuren, {time.time() - t0:.0f} s",
+                  flush=True)  # fmt: skip
+    print(f"Merkmale fertig (Version {FEATURE_VERSION})")
+
+
+def build_youtube(emb: bool = True) -> None:
+    from vidlearn.understand.features import clip_features, load_features, save_features, tracklet_embeddings
+    from vidlearn.video.hands import HandTrack
+    from vidlearn.video.object_states import FrameDetections, choose_interacting_hand
+
+    out = OUT / "youtube"
+    out.mkdir(parents=True, exist_ok=True)
+    for video, d in youtube_clips():
+        stem = video.stem
+        if not ((Path(d) / f"{stem}_hands.npz").exists() and (Path(d) / f"{stem}_detections.npz").exists()):
+            print(f"  fehlt (erst video_to_trajectory.py --object-prompt auto --out {d}/{stem}.npz): {stem}")
+            continue
+        ck = Path(d) / f"{stem}_carries.pkl"
+        ranges = [tuple(r) for r in pickle.load(open(ck, "rb"))["key"]["shots"]] if ck.exists() else None
+        meta = {"stem": stem, "set": "youtube", "ranges": ranges}
+        f = out / f"{stem}_netz.pkl"
+        if load_features(f, meta) is not None:
+            continue
+        t0 = time.time()
+        track = HandTrack.load(Path(d) / f"{stem}_hands.npz")
+        dets = FrameDetections.load(Path(d) / f"{stem}_detections.npz")
+        rr = ranges or [(0, len(track.t))]
+        hand, _ = choose_interacting_hand(track, dets, rr)
+        feat = clip_features(hand, dets, rr)
+        E = tracklet_embeddings(video, feat["tracks"], hand.t) if emb else None
+        save_features(f, feat, E, meta)
+        print(f"  youtube {stem}: {len(feat['t'])} Bilder, {len(feat['tracks'])} Spuren, {time.time() - t0:.0f} s", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("schritt", choices=["merkmale", "lernen"])
+    ap.add_argument("--modus", default="mit", choices=["mit", "ohne"], help="mit/ohne Labels (Erkennungen der Läufe)")
+    ap.add_argument("--ohne-aussehen", action="store_true", help="keine DINOv2-Einbettungen je Spur")
+    ap.add_argument("--faltungen", type=int, default=5)
+    ap.add_argument("--seeds", type=int, default=3)
+    ap.add_argument("--epochen", type=int, default=150)
+    ap.add_argument("--youtube", action="store_true", help="merkmale: unannotierte YouTube-Clips statt der annotierten Sets")
+    ap.add_argument("--selbst", action="store_true",
+                    help="lernen: zusätzlich Schüler mit Pseudo-Labels der unannotierten Clips (C1), gepaart bewertet")
+    args = ap.parse_args()
+    if args.schritt == "merkmale":
+        if args.youtube:
+            build_youtube(emb=not args.ohne_aussehen)
+        else:
+            build(args.modus, emb=not args.ohne_aussehen)
+    else:
+        from vidlearn.understand.train import cross_validate
+
+        cross_validate(args.modus, args.faltungen, args.seeds, args.epochen, selbst=args.selbst)
+
+
+if __name__ == "__main__":
+    main()
