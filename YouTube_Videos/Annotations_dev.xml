@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:html="http://www.w3.org/TR/REC-html40">
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal">
+   <Alignment ss:Vertical="Bottom"/>
+   <Font ss:FontName="Aptos Narrow" x:Family="Swiss" ss:Size="11" ss:Color="#000000"/>
+  </Style>
+  <Style ss:ID="kopf">
+   <Font ss:FontName="Aptos Narrow" x:Family="Swiss" ss:Size="11" ss:Color="#000000" ss:Bold="1"/>
+  </Style>
+  <Style ss:ID="text">
+   <NumberFormat ss:Format="@"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Tabelle1">
+  <Table ss:ExpandedColumnCount="7" ss:ExpandedRowCount="16" x:FullColumns="1"
+   x:FullRows="1" ss:DefaultColumnWidth="60" ss:DefaultRowHeight="15">
+   <Column ss:AutoFitWidth="0" ss:Width="160"/>
+   <Column ss:StyleID="text" ss:AutoFitWidth="0" ss:Width="200"/>
+   <Column ss:StyleID="text" ss:AutoFitWidth="0" ss:Width="200"/>
+   <Column ss:StyleID="text" ss:AutoFitWidth="0" ss:Width="380"/>
+   <Column ss:StyleID="text" ss:AutoFitWidth="0" ss:Width="300"/>
+   <Column ss:AutoFitWidth="0" ss:Width="140"/>
+   <Column ss:StyleID="text" ss:AutoFitWidth="0" ss:Width="300"/>
+   <Row>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Video</Data></Cell>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Aufnahme 1.Lauf / 2. Lauf / 3. Lauf</Data></Cell>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Ablage 1. Lauf / 2. Lauf / 3. Lauf</Data></Cell>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Label</Data></Cell>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Ziel 1 / Ziel 2 / Ziel 3</Data></Cell>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Schnitt / Perspektivwechsel</Data></Cell>
+    <Cell ss:StyleID="kopf"><Data ss:Type="String">Besonderheiten</Data></Cell>
+   </Row>
+   <Row><Cell><Data ss:Type="String">YT1_rosa_turm</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT3_rosa_turm</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT4_rosa_turm</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT6_rosa_turm</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT7_gobblet</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT10_hanoi</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT12_braune_treppe</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT13_braune_treppe</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT15_quarto</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT17_quarto</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT23_jebsen</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT26_muffinform</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT27_steine_sortieren</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT28_steckzylinder</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">YT29_steckzylinder</Data></Cell></Row>
+  </Table>
+ </Worksheet>
+ <Worksheet ss:Name="Hinweise">
+  <Table ss:ExpandedColumnCount="2" x:FullColumns="1" x:FullRows="1" ss:DefaultRowHeight="15">
+   <Column ss:AutoFitWidth="0" ss:Width="170"/>
+   <Column ss:AutoFitWidth="0" ss:Width="700"/>
+   <Row><Cell ss:StyleID="kopf"><Data ss:Type="String">Spalte</Data></Cell><Cell ss:StyleID="kopf"><Data ss:Type="String">Inhalt (nur das erste Blatt wird eingelesen)</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Video</Data></Cell><Cell><Data ss:Type="String">Dateiname ohne .mp4 – nicht ändern. Nur Entwicklungs-Clips (teilung.json); Testclips gehören in Annotations_test.xml.</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Aufnahme</Data></Cell><Cell><Data ss:Type="String">Zeitpunkt des Greifens (Kontakt, Hand schließt sich) je Schritt, mm:ss.hh, mehrere Schritte mit " / " getrennt. Beispiel: 00:05.58 / 00:23.34</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Ablage</Data></Cell><Cell><Data ss:Type="String">Zeitpunkt des Loslassens (Hand löst sich vom abgestellten Objekt) je Schritt, gleiche Anzahl wie Aufnahme. Beispiel: 00:12.51 / 00:31.92</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Label</Data></Cell><Cell><Data ss:Type="String">Objekt je Schritt, englische Begriffe kommagetrennt, Schritte mit " / ". Ein einzelner Eintrag gilt für alle Schritte. Beispiel: pink cube, wooden cube / small pink cube</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Ziel</Data></Cell><Cell><Data ss:Type="String">frei | neben X | auf X je Schritt (X deutsch, z. B. "auf Würfel", "neben Teller"); mehrere Bezüge mit Komma: "neben Orange, auf Schneidebrett". Beispiel: auf Würfel / auf Würfel</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Schnitt / Perspektivwechsel</Data></Cell><Cell><Data ss:Type="String">Anzahl Schnitte/Kamerawechsel im Clip als Zahl (0, wenn keiner). Kamerabewegung ohne Schnitt ist kein Schnitt – unter Besonderheiten notieren.</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Besonderheiten</Data></Cell><Cell><Data ss:Type="String">Freitext, z. B. "Kamera schwenkt", "Hand verdeckt beim Greifen", "zwei Hände", "Schnitte zeitverzögert".</Data></Cell></Row>
+   <Row><Cell><Data ss:Type="String">Hinweis</Data></Cell><Cell><Data ss:Type="String">Zeilen ohne Zeiten vor der Auswertung ausfüllen oder löschen – eine leere Zeile zählt sonst als annotiertes Video ohne Schritte.</Data></Cell></Row>
+  </Table>
+ </Worksheet>
+</Workbook>

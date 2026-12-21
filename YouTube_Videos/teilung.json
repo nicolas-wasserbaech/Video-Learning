@@ -1,0 +1,37 @@
+{
+  "seed": 0,
+  "erstellt": "2026-12-21 10:16",
+  "entwicklung": [
+    "YT10_hanoi.mp4",
+    "YT12_braune_treppe.mp4",
+    "YT13_braune_treppe.mp4",
+    "YT15_quarto.mp4",
+    "YT17_quarto.mp4",
+    "YT1_rosa_turm.mp4",
+    "YT23_jebsen.mp4",
+    "YT26_muffinform.mp4",
+    "YT27_steine_sortieren.mp4",
+    "YT28_steckzylinder.mp4",
+    "YT29_steckzylinder.mp4",
+    "YT3_rosa_turm.mp4",
+    "YT4_rosa_turm.mp4",
+    "YT6_rosa_turm.mp4",
+    "YT7_gobblet.mp4"
+  ],
+  "test": [
+    "YT11_hanoi.mp4",
+    "YT14_braune_treppe.mp4",
+    "YT16_quarto.mp4",
+    "YT18_arat.mp4",
+    "YT19_arat.mp4",
+    "YT20_jebsen.mp4",
+    "YT21_jebsen.mp4",
+    "YT22_jebsen.mp4",
+    "YT24_jebsen.mp4",
+    "YT25_obst_sortieren.mp4",
+    "YT2_rosa_turm.mp4",
+    "YT5_rosa_turm.mp4",
+    "YT8_gobblet.mp4",
+    "YT9_gobblet.mp4"
+  ]
+}
