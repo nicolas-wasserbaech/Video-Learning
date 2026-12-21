@@ -517,3 +517,46 @@ def test_free_view_ignores_hand_that_already_left():
     lost = np.ones(n, bool)
     lost[k] = False  # im Bild k nicht erkannt, kurz davor an der Stelle
     assert not _hands_away([view(lambda j: near if j < k else far, lost)], k, 0, n, dist, 50.0, 0.1)
+
+
+def test_mask_cache_replays_sam_results(tmp_path):
+    """SAM-Masken werden je Markierung zwischengespeichert: zweiter Lauf ohne Modell, eine längere Folge rechnet SAM von
+    vorn und liefert nur die neuen Bilder, gespeichert und wieder geladen."""
+    from vidlearn.video.segment import CachedSegmenter
+
+    class Fake:
+        calls = 0
+
+        def stream(self, frames, points, labels, box=None, mask=None):
+            Fake.calls += 1
+            for i, _ in enumerate(frames):
+                m = np.zeros((6, 8), bool)
+                m[1:3, i % 8] = True
+                yield m, float(i)
+
+        def proposals(self, rgb, points, labels, box=None):
+            Fake.calls += 1
+            return [(np.ones((6, 8), bool), 0.9, 1.0)]
+
+        def close(self):
+            pass
+
+    frames = [np.zeros((6, 8, 3), np.uint8)] * 6
+    path = tmp_path / "x_masken.pkl"
+    seg = CachedSegmenter(path, inner=Fake())
+    first = [m for m, _ in zip(seg.stream(iter(frames), [(1, 2)], [1], key=("folge", 10)), range(3))]
+    assert Fake.calls == 1 and len(first) == 3
+    again = list(zip(seg.stream(iter(frames), [(1, 2)], [1], key=("folge", 10)), range(3)))
+    assert Fake.calls == 1  # aus dem Zwischenspeicher
+    full = list(seg.stream(iter(frames), [(1, 2)], [1], key=("folge", 10)))
+    assert Fake.calls == 2 and len(full) == 6 and [lg for _, lg in full] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    assert all((a[0][0] == b[0]).all() for a, b in zip(again, full))
+    seg.proposals(frames[0], [(1, 2)], [1], key=("bild", 10))
+    seg.close()
+    seg2 = CachedSegmenter(path, inner=Fake())
+    n = Fake.calls
+    assert len(list(seg2.stream(iter(frames), [(1, 2)], [1], key=("folge", 10)))) == 6
+    assert seg2.proposals(frames[0], [(1, 2)], [1], key=("bild", 10))[0][1] == 0.9
+    assert Fake.calls == n  # nichts neu gerechnet
+    list(seg2.stream(iter(frames), [(1, 3)], [1], key=("folge", 10)))  # andere Markierung: neu
+    assert Fake.calls == n + 1
