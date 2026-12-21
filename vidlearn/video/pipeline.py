@@ -84,7 +84,7 @@ class PipelineOptions:
     ortswechsel: bool = True
     # Loslassen auch am Öffnen der Hand erkennen (interaction.hand_opening_time): langsames Loslassen bewegt den Handteller
     # kaum, die Finger öffnen sich aber am Objekt
-    oeffnen: bool = True
+    oeffnen: bool = False  # Option (Nutzer 21.12.), nicht Standard
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
