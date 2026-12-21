@@ -187,6 +187,135 @@ class VideoSegmenter:
             torch.cuda.empty_cache()
 
 
+
+MASK_CACHE_VERSION = 1  # Schlüssel des Masken-Zwischenspeichers (CachedSegmenter)
+
+
+def _pack(mask: np.ndarray, logit: float) -> tuple:
+    import zlib
+
+    return (zlib.compress(np.packbits(mask).tobytes(), 1), mask.shape, float(logit))
+
+
+def _unpack(item: tuple) -> tuple[np.ndarray, float]:
+    import zlib
+
+    data, shape, logit = item
+    bits = np.frombuffer(zlib.decompress(data), np.uint8)
+    return np.unpackbits(bits, count=int(np.prod(shape))).reshape(shape).astype(bool), logit
+
+
+def _mask_key(mask) -> str | None:
+    import hashlib
+
+    if mask is None:
+        return None
+    m = np.asarray(mask, bool)
+    return hashlib.blake2b(np.packbits(m).tobytes() + str(m.shape).encode(), digest_size=16).hexdigest()
+
+
+def _prompt_key(points, labels, box) -> tuple:
+    pts = tuple((round(float(x), 2), round(float(y), 2)) for x, y in (points or []))
+    lab = tuple(int(v) for v in (labels or []))
+    bx = None if box is None else tuple(round(float(v), 2) for v in box)
+    return pts, lab, bx
+
+
+class CachedSegmenter:
+    """SAM-Ergebnisse eines Clips zwischenspeichern (`<name>_masken.pkl`). Die Masken hängen nur vom Bild und der
+    Markierung ab, nicht von den Regeln, die sie auswerten (Zeitpunkte, Prüfungen, Fortsetzungen über Schnitte). Ändert
+    sich nur eine solche Regel, läuft die Verfolgung ohne SAM in Minuten statt Stunden; SAM rechnet nur Markierungen, die
+    neu hinzukommen. Das Modell wird erst beim ersten Fehlen geladen.
+
+    Schlüssel: vom Aufrufer (`key` = Bildnummern, Schrittweite, Maßstab) + Markierung (Punkte, Label, Box, Startmaske).
+    Ohne `key` wird nicht zwischengespeichert. Eine Bildfolge (stream) wird so weit gespeichert, wie sie abgerufen
+    wurde; braucht ein späterer Lauf mehr Bilder, rechnet SAM die Folge von vorn (das Gedächtnis braucht den Verlauf)
+    und liefert erst die neuen Bilder aus – die schon gelieferten bleiben die gespeicherten."""
+
+    caches = True
+
+    def __init__(self, path: Path | None, model: str = DEFAULT_SEGMENTER, inner=None):
+        import pickle
+
+        self.path, self.model, self._inner = path, model, inner
+        self.data: dict = {}
+        self.dirty = False
+        self.hits = self.misses = 0
+        if path is not None and Path(path).exists():
+            try:
+                with open(path, "rb") as f:
+                    d = pickle.load(f)
+                if d.get("version") == MASK_CACHE_VERSION and d.get("model") == model:
+                    self.data = d["entries"]
+            except Exception:  # (unlesbar: neu rechnen)
+                self.data = {}
+
+    @property
+    def inner(self):
+        if self._inner is None:
+            self._inner = VideoSegmenter(self.model)
+        return self._inner
+
+    def proposals(self, rgb, points, labels, box=None, key=None):
+        if key is None:
+            return self.inner.proposals(rgb, points, labels, box)
+        k = ("p", key, _prompt_key(points, labels, box))
+        e = self.data.get(k)
+        if e is None:
+            self.misses += 1
+            e = [(_pack(m, lg), q) for m, q, lg in self.inner.proposals(rgb, points, labels, box)]
+            self.data[k] = e
+            self.dirty = True
+        else:
+            self.hits += 1
+        out = []
+        for item, q in e:
+            m, lg = _unpack(item)
+            out.append((m, q, lg))
+        return out
+
+    def stream(self, frames, points, labels, box=None, mask=None, key=None):
+        if key is None:
+            yield from self.inner.stream(frames, points, labels, box, mask)
+            return
+        k = ("s", key, _prompt_key(points, labels, box), _mask_key(mask))
+        e = self.data.get(k)
+        if e is None:
+            e = self.data[k] = {"items": [], "complete": False}
+        n_known = len(e["items"])
+        if n_known:
+            self.hits += 1
+        for item in e["items"]:
+            yield _unpack(item)
+        if e["complete"]:
+            return
+        self.misses += 1
+        for i, (m, lg) in enumerate(self.inner.stream(frames, points, labels, box, mask)):
+            if i < n_known:
+                continue
+            e["items"].append(_pack(m, lg))
+            self.dirty = True
+            yield m, lg
+        e["complete"] = True
+        self.dirty = True
+
+    def save(self) -> None:
+        import pickle
+
+        if self.path is None or not self.dirty:
+            return
+        tmp = Path(self.path).with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump({"version": MASK_CACHE_VERSION, "model": self.model, "entries": self.data}, f, protocol=4)
+        tmp.replace(self.path)
+        self.dirty = False
+
+    def close(self) -> None:
+        self.save()
+        if self._inner is not None:
+            self._inner.close()
+            self._inner = None
+
 def mask_box(mask: np.ndarray) -> np.ndarray | None:
     """Umschließende Box (x, y, w, h) einer Maske oder None, wenn leer."""
     ys, xs = np.nonzero(mask)

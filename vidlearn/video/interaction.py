@@ -136,18 +136,21 @@ def contact_grasp_time(t: np.ndarray, palm_v: np.ndarray, onset: float, lo: floa
 
 
 def contact_release_time(t: np.ndarray, palm_v: np.ndarray, rest: float, hi: float, dwell_speed: float = DWELL_SPEED,
-                         leave_speed: float = LEAVE_SPEED, max_fwd: float = 3.0, min_frames: int = 3) -> float:
+                         leave_speed: float = LEAVE_SPEED, max_fwd: float = 3.0, min_frames: int = 3,
+                         fallback: float | None | str = "rest") -> float | None:  # fmt: skip
     """Ablage = Moment, in dem sich die Hand vom abgestellten Objekt wegbewegt (Hand lässt los). Beim Abstellen ist
     die Hand selbst oft noch in Bewegung – erst muss sie am Objekt zur Ruhe kommen, dann zählt das Wegbewegen.
     "Wegbewegen" ist relativ zur Unruhe der Hand beim Halten: schneller als HOLD_FACTOR × ihr Median beim Halten,
     mindestens `leave_speed` (manche Hände zucken beim Halten, andere lösen sich sehr langsam).
-    Ohne erkennbares Wegbewegen: Zeitpunkt, an dem das Objekt zur Ruhe kam."""
+    Ohne erkennbares Wegbewegen: `fallback` (Standard: Zeitpunkt, an dem das Objekt zur Ruhe kam; None = nicht
+    gefunden)."""
+    none = rest if fallback == "rest" else fallback
     i = int(np.searchsorted(t, rest))
     stop = min(hi, rest + max_fwd)
     while i < len(t) and t[i] <= stop and palm_v[i] >= dwell_speed:
         i += 1
     if i >= len(t):
-        return rest
+        return none
     dt = float(np.median(np.diff(t))) if len(t) > 1 else 1 / 30
     hold = palm_v[i : i + max(3, int(round(HOLD_WINDOW / dt)))]
     thr = max(leave_speed, HOLD_FACTOR * float(np.median(hold)))
@@ -155,7 +158,48 @@ def contact_release_time(t: np.ndarray, palm_v: np.ndarray, rest: float, hi: flo
         if (palm_v[i : i + min_frames] > thr).all():
             return float(t[i])
         i += 1
-    return rest
+    return none
+
+
+OPEN_DELTA = 0.02  # Hand öffnet sich: Daumen–Zeigefinger um so viel weiter als beim Halten [m, Welt-Landmarks]
+OPEN_FRAMES = 3  # … so viele Bilder in Folge
+OPEN_REF = 0.3  # Halteöffnung = Median im Zeitfenster [s] ab dem Zur-Ruhe-Kommen
+OPEN_NEAR = 0.5  # … und dabei noch eine Landmarke höchstens so viele Objektgrößen vom abgestellten Objekt
+
+
+def hand_opening_time(hand: HandTrack, rest: float, hi: float, box: np.ndarray, size: float,
+                      delta: float = OPEN_DELTA, max_fwd: float = 3.0, min_frames: int = OPEN_FRAMES) -> float | None:  # fmt: skip
+    """Ablage = die Hand öffnet sich am abgestellten Objekt (Finger lassen los). Langsames Loslassen bewegt den
+    Handteller kaum – das Wegbewegen (contact_release_time) findet es nicht, die Öffnung der Finger schon (TT16, T21:
+    Daumen–Zeigefinger 4 → 6–10 cm zum annotierten Loslassen). Gemessen in den metrischen Welt-Landmarks, also
+    unabhängig von Objektgröße und Kamera. Zeitpunkt = Beginn des Öffnens; nur wenn dabei noch eine Landmarke am
+    Objekt (`box` = x, y, w, h im Bild) ist – eine Hand, die sich fern vom Objekt öffnet, greift schon nach dem
+    nächsten (Video_20). Ohne solches Öffnen: None."""
+    t = hand.t
+    if hand.world_lm is None or box is None or not np.isfinite(box).all():
+        return None
+    pinch = np.linalg.norm(hand.world_lm[:, 4] - hand.world_lm[:, 8], axis=1)
+    ok = hand.valid & np.isfinite(pinch)
+    ref = ok & (t >= rest) & (t <= rest + OPEN_REF)
+    if ref.sum() < 2:
+        return None
+    base = float(np.median(pinch[ref]))
+    up = ok & (pinch > base + delta)
+    stop = min(hi, rest + max_fwd)
+    x0, y0, w, h = box
+    for i in np.flatnonzero((t > rest) & (t <= stop)):
+        if i + min_frames > len(t) or not up[i : i + min_frames].all():
+            continue
+        j = i  # Beginn des Öffnens
+        while j > 0 and t[j - 1] > rest and ok[j - 1] and pinch[j - 1] > base + delta / 3:
+            j -= 1
+        p = hand.image_lm[j, :, :2] * [hand.width, hand.height]
+        dx = np.maximum(0.0, np.maximum(x0 - p[:, 0], p[:, 0] - (x0 + w)))
+        dy = np.maximum(0.0, np.maximum(y0 - p[:, 1], p[:, 1] - (y0 + h)))
+        if float(np.hypot(dx, dy).min()) <= OPEN_NEAR * size:
+            return float(t[j])
+        return None  # (erstes Öffnen fern vom Objekt: die Hand hat es schon verlassen)
+    return None
 
 
 def grip_from_object(
