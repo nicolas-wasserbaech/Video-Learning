@@ -78,12 +78,14 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
           Ende-zu-Ende-Zahl} (seit 10.12.\ Leitkennzahl) zählt den Policy-Erfolg nur in ganz verstandenen Clips: alle
           Schritte, Zeiten $\pm$1\,s, Relation. Ganz verstanden sind 12/22, 10/23 und 1/16 Clips, Ende-zu-Ende
           \textbf{43 / 32 / 3\pct}. Ohne Labels (YouTube-Modus) praktisch gleich: 11/22, 11/23, 0/16 Clips,
-          \textbf{40 / 37 / 0\pct}. Seit 14.12.\ (\q{auf X} aus dem Bild, Schritte über Schnitte) steht Set~B bei
-          3/16 Clips und \textbf{13\pct}, ohne Labels bei 2/16 und \textbf{11\pct}; Training und T1--T23 unverändert.
+          \textbf{40 / 37 / 0\pct}. Seit 14.12.\ (\q{auf X} aus dem Bild, Schritte über Schnitte,
+          Größenschranke je Kamera) steht Set~B bei 4/16 Clips und \textbf{14\pct}, ohne Labels bei 3/16 und
+          \textbf{13\pct}. Seit 16.12.\ (fehlende Schritte aus Ortswechseln) steht T1--T23 mit Labels bei 11/23 und
+          \textbf{36\pct}, ohne unverändert bei 37\pct.
   \end{itemize}
   \item \textbf{Kernbefund:} Der Engpass ist das \emph{Verstehen} des Videos, nicht das \emph{Handeln}. Auf
         annotierten (also richtig verstandenen) Abläufen gelingt das Handeln meist zu 81--98\pct. Auf ungesehenem Material
-        (Set~B) fällt das Verstehen deutlich ab. Auf Set~B, dem YouTube-ähnlichsten Material, sind nur 3 von 16 Clips
+        (Set~B) fällt das Verstehen deutlich ab. Auf Set~B, dem YouTube-ähnlichsten Material, sind nur 4 von 16 Clips
         ganz verstanden. Schritte, durch die ein Schnitt läuft, waren dort in der Diagnose vom 10.12.\ nur zu 2 von 16
         richtig (ohne Schnitt 7 von 14).
   \item \textbf{Größter Einzelhebel:} Die greifzentrierte Objektverfolgung (\q{die Hand bestimmt, welches Objekt
@@ -96,7 +98,8 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
   \begin{itemize}
     \item YouTube-Pilot (entschieden 10.12.): 20--30 Clips, per Zufall in Entwicklung und ungesehenen Test geteilt,
           gemessen ohne Labels mit der ehrlichen Ende-zu-Ende-Zahl;
-    \item Verstehen auf Set~B: verbleibende \q{auf X}-Fehler (TT6, TT16, TT4) und Zeiten in langen Schnitt-Clips;
+    \item Verstehen auf Set~B: fehlende Schritte (TT9), verbleibende \q{auf X}-Fehler und Zeiten in langen
+          Schnitt-Clips;
     \item Handeln (RL, Fähigkeitsdaten, Weltmodell) ruht, bis die Verstehens-Decke steigt.
   \end{itemize}
 \end{itemize}
@@ -231,8 +234,11 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
 10.12. & Ehrliche Ende-zu-Ende-Zahl als neue Leitkennzahl (43 / 32 / 3\pct\ statt Ausbeute 75 / 68 / 54\pct;
          ohne Labels 40 / 37 / 0\pct);
          Entscheidung YouTube-Pilot; Diagnose der Schritt-Segmentierung (Schnitte als Haupttreiber). \\
-13./14.12. & \q{Auf X} entscheidet das Bild (S3a) und Schritte über Schnitte hinweg (\texttt{--zustandswechsel}) werden
-         Standard: Set~B ehrlich 3 \pf{} 13\pct\ (ohne Labels 0 \pf{} 11\pct). \\
+13./14.12. & \q{Auf X} entscheidet das Bild (S3a), Schritte über Schnitte hinweg (\texttt{--zustandswechsel}) und die
+         Größenschranke für Bezüge je Kamera (S3b) werden Standard: Set~B ehrlich 3 \pf{} 14\pct\ (ohne Labels
+         0 \pf{} 13\pct). \\
+16.12. & Fehlende Schritte aus Ortswechseln (\texttt{--ortswechsel}) werden Standard: Schritte T1--T23 20 \pf{} 22/23,
+         Set~B 11 \pf{} 12/16; T1--T23 ehrlich 32 \pf{} 36\pct\ (ohne Labels gleich). \\
 \bottomrule
 \end{longtable}
 
@@ -427,6 +433,15 @@ die Policy sieht Zustände (Objektposen), keine Bilder.
     \item Set~B ohne Labels: richtige Schritte 8 \pf{} 10, überzählige 6 \pf{} 3 (nach Zeitüberlappung); kein Clip
           verliert einen richtigen Schritt. Der Gewinn der ehrlichen Zahl hängt an einem Clip (TT8).
   \end{itemize}
+  \item \Std{} \textbf{Fehlende Schritte aus Ortswechseln} (16.12., \texttt{--ortswechsel}):
+  \begin{itemize}
+    \item Sieht die Objekterkennung ein Objekt erst hier, dann dort ruhen, wurde es getragen, auch ohne erkannte Hand
+          (T15). Ebenso, wenn es gleich nach einem Schnitt schon in Bewegung ist (TT3).
+    \item Bewegt sich das getragene Objekt nach einem Schnitt sichtbar, muss die verfolgte Maske darauf liegen (T22).
+    \item \q{Auf} verlangt 60\pct\ waagrechte Überlappung (echte Stapel ab 65\pct).
+    \item Es ändern sich nur T15, T22 und TT3, und an ihnen sind die Regeln entstanden. Der Gewinn der ehrlichen Zahl
+          hängt an T15. Der Nutzen auf neuem Material ist noch nicht gemessen.
+  \end{itemize}
   \item \Verw{} \textbf{Schwarzer Rand ums Bild}, damit MediaPipe angeschnittene Hände findet (TT13): Die Hand wurde
         öfter erkannt (18 statt 1\pct), aber die Landmarks sprangen.
 \end{itemize}
@@ -471,6 +486,8 @@ die Policy sieht Zustände (Objektposen), keine Bilder.
           liegt waagerecht darin.
     \item In der Szene wird X ein Quader mit gemessener Grundfläche.
     \item Set~B Relationen 7 \pf{} 13/28.
+    \item Seit 14.12.\ (S3b) bemisst sich die Größenschranke für Bezüge an der Handgröße in der Kamera des Ablegens,
+          nicht am Mittel des ganzen Clips (nähere Kamera: Buch in TT6 galt als zu groß).
   \end{itemize}
   \item \Std{} \textbf{Szenen-Entzerrung:}
   \begin{itemize}
@@ -535,7 +552,8 @@ Verfolgung 2.0 (greifzentriert)               & 20 / 15 / 5  & 20 / 20 / 8 & 78 
         Mit $\pm$2\,s Toleranz wären es 58 / 48 / 5\pct. \textbf{Ohne Labels} (10.12., Objektnamen von Qwen):
         ganz verstanden 11/22, 11/23, 0/16 (streng 9 / 5 / 0), Ende-zu-Ende 40 / 37 / 0\pct, streng
         34 / 18 / 0\pct, mit $\pm$2\,s 55 / 48 / 2\pct. Die Benennung ist also nicht der Engpass.
-        Stand 14.12.: Set~B ganz verstanden 3/16 und Ende-zu-Ende 13\pct, ohne Labels 2/16 und 11\pct.
+        Stand 14.12.: Set~B ganz verstanden 4/16 und Ende-zu-Ende 14\pct, ohne Labels 3/16 und 13\pct.
+        Stand 16.12.: T1--T23 ganz verstanden 11/23 und Ende-zu-Ende 36\pct, ohne Labels 11/23 und 37\pct.
   \item \textbf{Erste ungesehene Messungen:}
   \begin{itemize}
     \item T1--T19 (25.11.): Videobahn 8/12 Einzelschritt- und 5/7 Mehrschritt-Clips, Relationen 12/25.
@@ -806,6 +824,7 @@ Schwarzer Rand für angeschnittene Hände & Landmarks springen & \Verw \\
 Ablegehöhe als Hinweis für \q{auf} & Rauschen & \Verw \\
 Unterlagen geometrisch (\q{auf X}) & Set~B Relationen 7 \pf{} 13 & \Std \\
 \q{Auf} aus dem Bild statt aus dem gemessenen Abstand (S3a) & Set~B Relationen 13 \pf{} 15, ehrlich 3 \pf{} 8\pct & \Std \\
+Größenschranke für Bezüge je Kamera (S3b) & Set~B Relationen 17 \pf{} 19, ehrlich 13 \pf{} 14\pct & \Std \\
 Szenen-Entzerrung (9\,cm) & Videobahn $+$3 bzw.\ $+$3 Clips & \Std \\
 Nie bewegte Objekte als Hindernisse & treuer, aber Ausbeute sinkt & \Opt \\
 Andere Rangfolge der Bezüge & keine Variante besser, Ursache Benennung & \Verw \\
@@ -840,8 +859,8 @@ Ablegen = letzter Kontakt vor Trennung (2D-Box) & Set~B $+$, T1--T23 85 \pf{} 61
 \section{Offene Probleme}
 %=====================================================================
 \begin{itemize}
-  \item \textbf{Verstehen auf neuem Material:} Auf Set~B gelingen Schritte 11/16, Greifen $\pm$0,5\,s 57\pct, Ablegen
-        37\pct, Relationen 16/28.
+  \item \textbf{Verstehen auf neuem Material:} Auf Set~B gelingen Schritte 12/16, Greifen $\pm$0,5\,s 55\pct, Ablegen
+        36\pct, Relationen 20/29.
   \item \textbf{Keine ehrliche Messung seit Set~B:} Alle drei Sets sind inzwischen Abstimmungsdaten.
   \item \textbf{Schritte über Schnitte} (Diagnose 10.12.): In Set~B scheitern 14 von 16 Schritten, durch die ein Schnitt
         läuft. \q{Am Schnitt abgelegt} und doppelte Ablagen sind seit 14.12.\ zum Teil behoben (TT4, TT6, TT8, TT15);

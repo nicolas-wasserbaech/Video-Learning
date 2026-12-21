@@ -762,15 +762,19 @@ def _box_at(res: StateResult, te: float, after: bool, window: float = 1.0) -> np
     return np.median(tr.boxes[m], axis=0)
 
 
+SITS_OVERLAP = 0.6  # "steht auf": so viel der schmaleren Breite überlappt (echte Stapel ≥ 0,65; T22 daneben 0,51)
+
+
 def _sits_on(top, below) -> bool:
     """Objekt `top` steht im Bild auf `below`: waagrecht überlappend, Oberkante darüber, Unterkante zwischen
     0,8 Objekthöhen über der Oberkante von `below` (Box am Bildrand oder durch den Turm oft verkürzt) und dessen
-    Unterkante (in Schrägsicht steht es auf der Deckfläche, die im Bild unter der Oberkante liegt)."""
+    Unterkante (in Schrägsicht steht es auf der Deckfläche, die im Bild unter der Oberkante liegt). Überlappt nur die
+    halbe Breite, läge die Mitte genau über der Kante und das Objekt würde kippen – dann steht es daneben (SITS_OVERLAP)."""
     tx, ty, tw, th = top
     bx, by, bw, bh = below
     overlap = max(0.0, min(tx + tw, bx + bw) - max(tx, bx)) / max(min(tw, bw), 1e-9)
     bottom = ty + th
-    return overlap >= 0.5 and ty < by and by - 0.8 * th <= bottom <= by + 1.1 * bh
+    return overlap >= SITS_OVERLAP and ty < by and by - 0.8 * th <= bottom <= by + 1.1 * bh
 
 
 def _support(results: list[StateResult], i: int, k: int, te: float, level: list[int] | None = None) -> int | None:

@@ -76,6 +76,10 @@ def main() -> int:
                     help="nie bewegte Objekte in die Szene stellen (siehe video_to_trajectory.py --static-objects)")
     ap.add_argument("--zustandswechsel", action=argparse.BooleanOptionalAction, default=True,
                     help="Schritte über Schnitte absichern, Standard (siehe video_to_trajectory.py --zustandswechsel)")
+    ap.add_argument("--ortswechsel", action=argparse.BooleanOptionalAction, default=True,
+                    help="fehlende Schritte aus Ortswechseln ergänzen, Standard (siehe video_to_trajectory.py --ortswechsel)")
+    ap.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=True,
+                    help="Loslassen auch am Öffnen der Hand erkennen, Standard (siehe video_to_trajectory.py --oeffnen)")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 
@@ -106,7 +110,8 @@ def main() -> int:
             continue
         prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(ann.prompt))
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
-                               static_objects=args.static_objects, zustandswechsel=args.zustandswechsel)
+                               static_objects=args.static_objects, zustandswechsel=args.zustandswechsel,
+                               ortswechsel=args.ortswechsel, oeffnen=args.oeffnen)
         t0 = time.time()
         log = io.StringIO()
         try:

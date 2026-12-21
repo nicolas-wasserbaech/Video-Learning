@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from vidlearn.video.evaluation import EvalRow, format_markdown, load_annotations, parse_time, summarize
-from vidlearn.video.interaction import contact_grasp_time, contact_release_time, motion_onset
+from vidlearn.video.interaction import contact_grasp_time, contact_release_time, hand_opening_time, motion_onset
 
 SPREADSHEET = """<?xml version="1.0"?>
 <?mso-application progid="Excel.Sheet"?>
@@ -153,6 +153,27 @@ def test_contact_release_waits_for_hand_to_settle_and_leave():
     assert contact_release_time(t, v, rest=1.0, hi=t[-1]) == pytest.approx(2.3, abs=0.05)
     t2, v2 = _profile([(1.0, 1.0), (2.0, 0.2)])  # Hand bleibt → Ruhezeitpunkt des Objekts
     assert contact_release_time(t2, v2, rest=1.0, hi=t2[-1]) == pytest.approx(1.0)
+
+
+def test_slow_release_is_found_by_the_opening_hand():
+    """Langsames Loslassen: der Handteller bleibt am ruhenden Objekt fast stehen (kein Wegbewegen), aber Daumen und
+    Zeigefinger öffnen sich ab 2,0 s von 4 auf 9 cm – das ist das Loslassen. Öffnet sich die Hand fern vom Objekt,
+    greift sie schon nach dem nächsten: kein Loslassen."""
+    from vidlearn.video.hands import HandTrack
+
+    n, W, H = 120, 640, 360
+    t = np.arange(n) / 30
+    img = np.zeros((n, 21, 3))
+    img[:, :, 0], img[:, :, 1] = 0.5, 0.5  # Hand (alle Landmarks) in der Bildmitte = am Objekt
+    world = np.zeros((n, 21, 3))
+    world[:, 8, 0] = np.where(t < 2.0, 0.04, np.minimum(0.09, 0.04 + (t - 2.0) * 0.25))
+    hand = HandTrack(t, np.arange(n), np.ones(n, bool), img, world, np.ones(n), W, H, 30.0, {})
+    box = np.array([300.0, 160.0, 40.0, 40.0])  # um (320, 180)
+    assert contact_release_time(t, np.full(n, 0.1), rest=1.0, hi=t[-1], fallback=None) is None
+    assert hand_opening_time(hand, rest=1.0, hi=t[-1], box=box, size=40.0) == pytest.approx(2.0, abs=0.07)
+    far = np.array([20.0, 20.0, 40.0, 40.0])  # Objekt weit weg von der Hand
+    assert hand_opening_time(hand, rest=1.0, hi=t[-1], box=far, size=40.0) is None
+    assert hand_opening_time(hand, rest=1.0, hi=1.8, box=box, size=40.0) is None  # nach der Obergrenze
 
 
 def test_motion_onset_ignores_nudge():
