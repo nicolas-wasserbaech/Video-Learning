@@ -2,6 +2,8 @@
 
   python scripts/train_understanding.py merkmale [--modus mit|ohne]
   python scripts/train_understanding.py lernen [--modus mit] [--faltungen 5] [--seeds 3] [--epochen 150] [--selbst]
+  python scripts/train_understanding.py erstblick [--wiederholungen 0,1,2]     # erster Durchgang, zwischengespeichert
+  python scripts/train_understanding.py zweitblick [--wiederholungen 0,1,2]    # Unsicherheitsprüfung + zweite Netzstufe
   python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
 
 Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
@@ -126,7 +128,7 @@ def build_youtube(emb: bool = True) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("schritt", choices=["merkmale", "lernen"])
+    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick"])
     ap.add_argument("--modus", default="mit", choices=["mit", "ohne"], help="mit/ohne Labels (Erkennungen der Läufe)")
     ap.add_argument("--ohne-aussehen", action="store_true", help="keine DINOv2-Einbettungen je Spur")
     ap.add_argument("--faltungen", type=int, default=5)
@@ -135,12 +137,23 @@ def main():
     ap.add_argument("--youtube", action="store_true", help="merkmale: unannotierte YouTube-Clips statt der annotierten Sets")
     ap.add_argument("--selbst", action="store_true",
                     help="lernen: zusätzlich Schüler mit Pseudo-Labels der unannotierten Clips (C1), gepaart bewertet")
+    ap.add_argument("--wiederholungen", default="0,1,2",
+                    help="erstblick/zweitblick: Nummern der Wiederholungen (andere Faltungen und Seeds)")
+    ap.add_argument("--epochen2", type=int, default=80, help="zweitblick: Epochen der zweiten Netzstufe")
     args = ap.parse_args()
     if args.schritt == "merkmale":
         if args.youtube:
             build_youtube(emb=not args.ohne_aussehen)
         else:
             build(args.modus, emb=not args.ohne_aussehen)
+    elif args.schritt in ("erstblick", "zweitblick"):
+        from vidlearn.understand import second_look
+
+        reps = [int(x) for x in args.wiederholungen.split(",")]
+        if args.schritt == "erstblick":
+            second_look.first_pass(args.modus, args.faltungen, args.seeds, args.epochen, reps)
+        else:
+            second_look.evaluate(args.modus, args.faltungen, args.seeds, args.epochen, reps, args.epochen2)
     else:
         from vidlearn.understand.train import cross_validate
 
