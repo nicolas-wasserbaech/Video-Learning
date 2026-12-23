@@ -129,3 +129,65 @@ def test_pseudo_labels_positive_inside_kept_step_negative_only_far_from_steps():
     lab2, why2 = pseudo_labels(_reloc_feat(False), [step], p)
     assert why2 == ["nicht verschoben"] and not (lab2["y_hold"] == 1).any()
     assert (lab2["y_hold"][(t > 3.0) & (t < 6.0)] == -1).all()
+
+
+def _second_clip(split: bool):
+    """Clip mit einem echten Schritt 3,5–5,5 s; split: der erste Durchgang sieht in der Mitte eine Lücke."""
+    feat = _reloc_feat(True)
+    t = feat["t"]
+    T, K = feat["ids"].shape
+    feat |= dict(H=np.zeros((T, 4), np.float32), C=np.zeros((T, 2), np.float32), O=np.zeros((T, K, 3), np.float32))
+    y = ((t >= 3.5) & (t < 5.5)).astype(np.float32)
+    p = np.where(y > 0, 0.95, 0.03)
+    if split:
+        p[(t >= 4.2) & (t < 4.9)] = 0.05
+    po = np.where(feat["ids"] >= 0, 0.8, 0.0)
+    return dict(feat=feat, lab={"y_hold": y}, ann=[(3.5, 5.5)]), (np.stack([p, p]), np.stack([po, po]))
+
+
+def test_second_look_checks_steps_and_gaps():
+    from vidlearn.understand.refine import VERDICTS, check_features
+
+    c, (ph, po) = _second_clip(split=False)
+    par = {"switch": 1.0, "min_carry": 0.5, "min_gap": 0.3}
+    f = c["feat"]
+    X = check_features(f, decode_steps(f["t"], ph[0], po[0], f["ids"], par))
+    mid = int(np.argmin(np.abs(f["t"] - 4.5)))
+    assert X[mid, VERDICTS.index("ok")] == 1 and X[mid, len(VERDICTS)] > 0  # bleibend verschoben
+    assert not X[f["t"] < 3.3].any()  # außerhalb der Schritte leer
+    c, (ph, po) = _second_clip(split=True)
+    steps = decode_steps(f["t"], ph[0], po[0], f["ids"], par)
+    assert len(steps) == 2
+    X = check_features(f, steps)
+    assert X[mid, len(VERDICTS) + 1] == 1 and X[mid, -1] == 1  # Lücke; zusammengelegt wäre es eine bleibende Verschiebung
+
+
+def test_refine_starts_as_first_pass_and_learns_to_close_gaps():
+    pytest.importorskip("torch")
+    from vidlearn.understand import refine
+
+    par = {"switch": 1.0, "min_carry": 0.5, "min_gap": 0.3}
+    data = [_second_clip(split=i % 2 == 0) for i in range(8)]
+    X = [refine.second_inputs(c, pr, par) for c, pr in data]
+    y = [c["lab"]["y_hold"] for c, _ in data]
+    for v in refine.VARIANTS.values():
+        m = [refine.train_refine(X, y, v, 0, 0, "cpu")]
+        assert np.allclose(refine.predict_refine(m, X[0], "cpu"), data[0][1][0].mean(0), atol=1e-3)
+    m = [refine.train_refine(X, y, refine.VARIANTS["voll"], 60, 0, "cpu")]
+    t = data[0][0]["feat"]["t"]
+    assert (refine.predict_refine(m, X[0], "cpu")[(t >= 4.2) & (t < 4.9)] > 0.5).all()
+
+
+def test_uncertainty_flags_wrong_times():
+    from vidlearn.understand.uncertainty import auc, clip_signals
+
+    assert auc([3, 2, 1], [1, 0, 0]) == 1.0 and auc([1, 1], [1, 0]) == 0.5
+    c, (ph, po) = _second_clip(split=False)
+    t = c["feat"]["t"]
+    par = {"switch": 1.0, "min_carry": 0.5, "min_gap": 0.3}
+    good = clip_signals(c, (ph, po), par)
+    assert not good["clip"]["bad"] and not good["miss"] and good["times"][1]["streuung"] < 0.1
+    late = np.where((t >= 3.5) & (t < 8.5), 0.95, 0.03)  # ein Seed hält viel zu lange
+    bad = clip_signals(c, (np.stack([ph[0], late]), po), {**par, "switch": 0.5})
+    assert bad["times"][1]["uneinig"] > good["times"][1]["uneinig"] + 0.1
+    assert bad["times"][1]["streuung"] > good["times"][1]["streuung"] + 1

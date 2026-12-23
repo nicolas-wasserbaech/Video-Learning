@@ -163,6 +163,12 @@ def train_model(clips: list[dict], epochs: int, seed: int, dev: str):
 
 
 def predict(models, c, dev):
+    ph, po = predict_seeds(models, c, dev)
+    return ph.mean(0), po.mean(0)
+
+
+def predict_seeds(models, c, dev) -> tuple[np.ndarray, np.ndarray]:
+    """Vorhersagen je Modell: p(hält) (Seeds, T), p(Objekt) (Seeds, T, K)."""
     import torch
 
     ph, po = [], []
@@ -171,7 +177,7 @@ def predict(models, c, dev):
             H, O, m = _prep(c, pca, st)
             lh, lo = net(H[None].to(dev), O[None].to(dev), m[None].to(dev))
             ph.append(torch.sigmoid(lh)[0].cpu().numpy()); po.append(torch.sigmoid(lo)[0].cpu().numpy())  # fmt: skip
-    return np.mean(ph, 0), np.mean(po, 0)
+    return np.stack(ph), np.stack(po)
 
 
 # ------------------------------------------------------------------------------------------------ Bewertung
@@ -296,6 +302,19 @@ def run_split(train, test, seeds, epochs, dev, rng, unlab=None) -> dict:
     return out
 
 
+def make_splits(clips: list[dict], folds: int, rng) -> list[tuple[str, str, list[dict], list[dict]]]:
+    """Faltungen nach Clip (je Set gleich verteilt) + "Set B ungesehen": (Titel, Auswertung, Training, Test)."""
+    fold = {}
+    for s in ("train", "test", "setb"):
+        ks = [c["key"] for c in clips if c["set"] == s]
+        for i, k in enumerate(rng.permutation(ks)):
+            fold[k] = i % folds
+    splits = [(f"Faltung {f + 1}/{folds}", "cv", [c for c in clips if fold[c["key"]] != f],
+               [c for c in clips if fold[c["key"]] == f]) for f in range(folds)]  # fmt: skip
+    splits.append(("Set B ungesehen", "setb", [c for c in clips if c["set"] != "setb"], [c for c in clips if c["set"] == "setb"]))
+    return splits
+
+
 def cross_validate(modus: str, folds: int, seeds: int, epochs: int, selbst: bool = False) -> Path:
     import torch
 
@@ -304,17 +323,10 @@ def cross_validate(modus: str, folds: int, seeds: int, epochs: int, selbst: bool
     unlab = load_unlabeled() if selbst else None
     print(f"{len(clips)} Clips ({modus}), {len(unlab or [])} unannotiert, Gerät {dev}", flush=True)
     rng = np.random.default_rng(0)
-    fold = {}
-    for s in ("train", "test", "setb"):
-        ks = [c["key"] for c in clips if c["set"] == s]
-        for i, k in enumerate(rng.permutation(ks)):
-            fold[k] = i % folds
+    splits = make_splits(clips, folds, rng)
     res: dict[str, dict] = {"cv": {}, "setb": {}, "cv_selbst": {}, "setb_selbst": {}}
     extra = {"stats": [], "filter": []}
     t0 = time.time()
-    splits = [(f"Faltung {f + 1}/{folds}", "cv", [c for c in clips if fold[c["key"]] != f],
-               [c for c in clips if fold[c["key"]] == f]) for f in range(folds)]  # fmt: skip
-    splits.append(("Set B ungesehen", "setb", [c for c in clips if c["set"] != "setb"], [c for c in clips if c["set"] == "setb"]))
     for title, mode, tr, te in splits:
         out = run_split(tr, te, seeds, epochs, dev, rng, unlab)
         for k, v in out["teacher"].items():
