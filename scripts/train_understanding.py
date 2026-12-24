@@ -12,6 +12,7 @@
   python scripts/train_understanding.py beobachter --modus ohne   # Bericht dazu
   python scripts/train_understanding.py sicherheit --modus ohne   # je Schritt sicher/unsicher, Urteil je Clip
   python scripts/train_understanding.py agenten --modus ohne      # Gremium: vier Agenten sehen das Video, stimmen ab, spulen zurück
+  python scripts/train_understanding.py modell    # Netze für die Pipeline (--verstehen netz) → data/models/verstehen_<Stempel>/
   python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
 
 Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
@@ -136,7 +137,7 @@ def build_youtube(emb: bool = True) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick", "fremd", "lehrer", "beobachter", "sicherheit", "agenten"])
+    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick", "fremd", "lehrer", "beobachter", "sicherheit", "agenten", "modell"])
     ap.add_argument("--modus", default="mit", choices=["mit", "ohne"], help="mit/ohne Labels (Erkennungen der Läufe)")
     ap.add_argument("--ohne-aussehen", action="store_true", help="keine DINOv2-Einbettungen je Spur")
     ap.add_argument("--faltungen", type=int, default=5)
@@ -201,6 +202,10 @@ def main():
                         agents.learn(own, yt, a, close, agents.CHECKS, reps, e, args.seeds)
         if not args.nur_rechnen:
             agents.report(who, reps, spans, joint)
+    elif args.schritt == "modell":
+        from vidlearn.understand import apply
+
+        apply.train_final()
     elif args.schritt in ("lehrer", "beobachter", "sicherheit"):
         from vidlearn.understand import inputs, observers
 

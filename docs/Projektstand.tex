@@ -82,13 +82,19 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
           Größenschranke je Kamera) steht Set~B bei 4/16 Clips und \textbf{14\pct}, ohne Labels bei 3/16 und
           \textbf{13\pct}. Seit 16.12.\ (fehlende Schritte aus Ortswechseln) steht T1--T23 mit Labels bei 11/23 und
           \textbf{36\pct}, ohne unverändert bei 37\pct.
+    \item \textbf{Seit 24.12.\ entscheidet ein gelerntes Netz statt fester Regeln, wann gegriffen und abgelegt wird.} Ganz verstanden
+          sind damit 18/22, 19/23 und 7/16 Clips (vorher 12, 11, 4), ehrlich Ende-zu-Ende \textbf{62 / 56 / 22\pct}\ (vorher
+          43 / 36 / 14\pct). Ohne Labels sind es 18/22, 17/23, 4/16 Clips und \textbf{62 / 51 / 12\pct}\ (vorher 40 / 37 / 13\pct). Auf
+          den 15 YouTube-Clips der Entwicklungshälfte findet die Pipeline 64 statt 16 von 137 Schritten.
   \end{itemize}
   \item \textbf{Kernbefund:} Der Engpass ist das \emph{Verstehen} des Videos, nicht das \emph{Handeln}. Auf
         annotierten (also richtig verstandenen) Abläufen gelingt das Handeln meist zu 81--98\pct. Auf ungesehenem Material
-        (Set~B) fällt das Verstehen deutlich ab. Auf Set~B, dem YouTube-ähnlichsten Material, sind nur 4 von 16 Clips
-        ganz verstanden. Schritte, durch die ein Schnitt läuft, waren dort in der Diagnose vom 10.12.\ nur zu 2 von 16
+        (Set~B) fällt das Verstehen deutlich ab. Auf Set~B, dem YouTube-ähnlichsten eigenen Material, sind 7 von 16 Clips
+        ganz verstanden, ohne Labels 4; auf YouTube noch keiner. Schritte, durch die ein Schnitt läuft, waren dort in der Diagnose vom 10.12.\ nur zu 2 von 16
         richtig (ohne Schnitt 7 von 14).
-  \item \textbf{Größter Einzelhebel:} Die greifzentrierte Objektverfolgung (\q{die Hand bestimmt, welches Objekt
+  \item \textbf{Größter Einzelhebel beim Verstehen der Schritte:} Zwei voneinander unabhängige Modelle sehen das Video (Qwen einzelne
+        Bilder, V-JEPA~2 die Bewegung), kleine eigene Netze lernen daraus, wann die Hand etwas hält.
+  \item \textbf{Größter Einzelhebel beim Objekt:} Die greifzentrierte Objektverfolgung (\q{die Hand bestimmt, welches Objekt
         zählt}) mit SAM~2.1 und DINOv2. Auf Set~B stiegen die richtig erkannten Schritte von 4 auf 8 von 16, die
         Griffe innerhalb $\pm$0,5\,s von 21 auf 44\pct.
   \item \textbf{Verworfen bzw.\ ohne Gewinn:} Selbstverbesserung der Policy, Residual-RL mit PPO, Datensteuerung
@@ -96,10 +102,9 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
         MoGe, Farbprofile zur Objektidentität, DART-Rauschen.
   \item \textbf{Als Nächstes:}
   \begin{itemize}
-    \item YouTube-Pilot (entschieden 10.12.): 20--30 Clips, per Zufall in Entwicklung und ungesehenen Test geteilt,
-          gemessen ohne Labels mit der ehrlichen Ende-zu-Ende-Zahl;
-    \item Verstehen auf Set~B: fehlende Schritte (TT9), verbleibende \q{auf X}-Fehler und Zeiten in langen
-          Schnitt-Clips;
+    \item mehr annotierte YouTube-Clips fürs Training des Verstehens-Netzes; die Testhälfte bleibt bis zur Schlussmessung ungesehen;
+    \item getrennte Ausgaben für Greifen und Ablegen, damit dicht aufeinanderfolgende Schritte nicht verschmelzen;
+    \item Gegenstände und Relationen: falsche Masken nach Schnitten (TT8, TT10, TT11), Namen der Bezüge auf YouTube;
     \item Handeln (RL, Fähigkeitsdaten, Weltmodell) ruht, bis die Verstehens-Decke steigt.
   \end{itemize}
 \end{itemize}
@@ -239,6 +244,11 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
          0 \pf{} 13\pct). \\
 16.12. & Fehlende Schritte aus Ortswechseln (\texttt{--ortswechsel}) werden Standard: Schritte T1--T23 20 \pf{} 22/23,
          Set~B 11 \pf{} 12/16; T1--T23 ehrlich 32 \pf{} 36\pct\ (ohne Labels gleich). \\
+21.--23.12. & Eigenes neuronales Netz für das Verstehen: erreicht mit Hand- und Objektmerkmalen nur Regelniveau; Pseudo-Labels, zweite
+         Netzstufe und größere Netze ohne Gewinn. 15 YouTube-Clips annotiert: Regeln finden 16 von 137 Schritten. \\
+24.12. & Idee des Nutzers: mehrere unabhängige Agenten sehen das Video. Abstimmung aus Qwen und V-JEPA~2 schlägt die Regeln auf allen Sets und
+         ersetzt sie in der Pipeline (\texttt{--verstehen netz}): ehrlich 43 / 36 / 14 \pf{} 62 / 56 / 22\pct. Verstandene Schritte
+         stehen als deutsche Sätze im Vergleichsvideo. \\
 \bottomrule
 \end{longtable}
 
@@ -446,6 +456,24 @@ die Policy sieht Zustände (Objektposen), keine Bilder.
         öfter erkannt (18 statt 1\pct), aber die Landmarks sprangen.
 \end{itemize}
 
+\subsubsection*{Gelerntes Verstehen statt Regeln (21.--24.12.)}
+\begin{itemize}
+  \item \Std{} \textbf{Mehrere Agenten sehen dasselbe Video} (Idee des Nutzers):
+  \begin{itemize}
+    \item Einig heißt verstanden, uneinig heißt unklar. Entscheidend ist, dass die Agenten nicht dieselben Fehler machen.
+    \item Am besten ist die Abstimmung aus genau zwei Agenten: Qwen3.5-2B sieht einzelne Bilder, V-JEPA~2 die Bewegung. Je ein kleines Netz (81\,000
+          Parameter, 50 Durchgänge) macht daraus \q{die Hand hält etwas}.
+    \item Offline findet sie auf YouTube 61 von 137 Schritten, die Regeln 16.
+    \item Schritte, die beide Agenten auch einzeln sehen, stimmen deutlich öfter (YouTube 77 gegen 61\pct).
+  \end{itemize}
+  \item \Std{} \textbf{Einbau in die Pipeline} (\texttt{--verstehen netz}): Das Netz legt Anzahl und Zeiten der Schritte fest, SAM~2 sucht dazu den
+        Gegenstand, notfalls vom Ablegen her rückwärts. Fehlt ein Modell, entscheiden die Regeln.
+  \item \Verw{} \textbf{Zurückspulen an unklaren Stellen:} kein messbarer Gewinn, auf YouTube eher schlechter. Dieselben Modelle sehen dasselbe Bild nur dichter.
+  \item \Verw{} \textbf{InternVL als weiterer Agent:} irrt oft gemeinsam mit Qwen und verwässert die Abstimmung.
+  \item \Verw{} \textbf{Größere Netze und längeres Training:} kein Gewinn über 81\,000 Parameter bzw.\ 50 Durchgänge hinaus.
+  \item \Verw{} \textbf{Pseudo-Labels, Einigkeit als Lehrer, zweite Netzstufe:} kein Gewinn.
+\end{itemize}
+
 \subsubsection*{Hände}
 \begin{itemize}
   \item \textbf{Nutzerfrage \q{MediaPipe strikt auf zwei Hände?}:} Es lief schon mit zwei Händen. Das Problem ist die
@@ -539,14 +567,18 @@ Verfolgung 2.0 (greifzentriert)               & 20 / 15 / 5  & 20 / 20 / 8 & 78 
 + Entzerrung, Wiederholungen, Relation ohne Ablegehöhe & 20 / 18 / 8 & 20 / 20 / 9 & -- & 26 / 18 / 10 \\
 + Handverfolgung, Haltetest (3.12.)           & 21 / 21 / 11 & 21 / 20 / 9 & 81 / 76 / 50\pct & 24 / 17 / 7 \\
 + Unterlagen (4.12.)                          & 21 / 21 / 12 & 21 / 20 / 9 & 81 / 76 / 50\pct & 24 / 17 / 13 \\
-+ \q{auf} aus dem Bild, über Schnitte (heute)  & \textbf{21 / 21 / 13} & \textbf{21 / 20 / 11} & \textbf{81 / 76 / 57\pct} & \textbf{24 / 17 / 16} \\
++ \q{auf} aus dem Bild, über Schnitte (14.12.) & 21 / 21 / 13 & 21 / 20 / 11 & 81 / 76 / 57\pct & 24 / 17 / 16 \\
++ Ortswechsel (16.12.)                        & 21 / 21 / 13 & 21 / 22 / 12 & 81 / 77 / 55\pct & 24 / 18 / 20 \\
+Netz statt Regeln (24.12., heute)             & \textbf{20 / 20 / 9} & \textbf{21 / 23 / 15} & \textbf{91 / 97 / 70\pct} & \textbf{26 / 21 / 24} \\
 \bottomrule
 \end{tabularx}
 \end{center}
 \begin{itemize}
-  \item Nenner der Relationen: 32 / 33 / 28.
-  \item \textbf{Ablegen} $\pm$0,5\,s heute: 62 / 52 / 37\pct.
-  \item \textbf{Bezug richtig} (seit 4.12.): 6/8, 5/17, 15/27.
+  \item Nenner der Relationen: 32 / 33 / 28, seit 16.12.\ 32 / 35 / 29, mit dem Netz 32 / 36 / 30 (mehr gefundene Schritte).
+  \item \textbf{Ablegen} $\pm$0,5\,s: Regeln 62 / 54 / 36\pct, Netz 91 / 97 / 57\pct.
+  \item \textbf{Bezug richtig}: Regeln 6/8, 5/17, 15/28, Netz 6/8, 8/18, 19/29.
+  \item Die Videobahn (Handbahn direkt nachgefahren) gelingt mit dem Netz in Set~B seltener. In fünf der sieben gescheiterten Clips
+        verschiebt der Greifer einen Gegenstand beim Greifen oder Loslassen, in TT9 und TT14 ist die verstandene Aufgabe falsch. Die gelernte Policy löst die Szenen gleich gut (Ausbeute 76 / 71 / 54\pct).
   \item \textbf{Ganz verstanden} (seit 10.12., Stand der Berichte vom 4.12.): 12/22, 10/23, 1/16; streng (frei
         $\neq$ neben) 9 / 5 / 1. Ehrlich Ende-zu-Ende mit Policies v7 43 / 32 / 3\pct, streng 34 / 14 / 3\pct.
         Mit $\pm$2\,s Toleranz wären es 58 / 48 / 5\pct. \textbf{Ohne Labels} (10.12., Objektnamen von Qwen):
@@ -554,6 +586,9 @@ Verfolgung 2.0 (greifzentriert)               & 20 / 15 / 5  & 20 / 20 / 8 & 78 
         34 / 18 / 0\pct, mit $\pm$2\,s 55 / 48 / 2\pct. Die Benennung ist also nicht der Engpass.
         Stand 14.12.: Set~B ganz verstanden 4/16 und Ende-zu-Ende 14\pct, ohne Labels 3/16 und 13\pct.
         Stand 16.12.: T1--T23 ganz verstanden 11/23 und Ende-zu-Ende 36\pct, ohne Labels 11/23 und 37\pct.
+        \textbf{Stand 24.12.\ (Netz):} 18/22, 19/23, 7/16 und 62 / 56 / 22\pct; ohne Labels 18/22, 17/23, 4/16 und 62 / 51 / 12\pct.
+        Über alle 61 Clips sind das $+$17 Punkte (95\,\%-Bereich $+$7 bis $+$27), ohne Labels $+$13 ($+$2 bis $+$24). Nur Set~B ohne Labels
+        liegt mit 12 gegen 13\pct\ knapp unter den Regeln; das ist nicht von null zu trennen.
   \item \textbf{Erste ungesehene Messungen:}
   \begin{itemize}
     \item T1--T19 (25.11.): Videobahn 8/12 Einzelschritt- und 5/7 Mehrschritt-Clips, Relationen 12/25.
@@ -773,6 +808,7 @@ v7+ & 800 zusätzliche zufällige Szenen & 81 / 72 / 55\pct & Gate offen \\
   \item Kamerageometrie je Einstellung inkl.\ Schnitten, Einblendungen und Rückkehr zur Hauptkamera; vollautomatisch,
         ohne Vorgaben.
   \item Mehrstufige Aufgaben ohne Aufgabencode: TaskSpec, Sequenzer und eine Policy aus Einzelschritten.
+  \item Unabhängige, vortrainierte Zuschauer mit kleinen eigenen Netzen statt handgeschriebener Regeln: der größte Sprung der ehrlichen Zahl.
   \item Mehr und passendere Daten: kurze Wege, Schritte aus Mehrschritt-Videos, schlicht mehr Episoden.
   \item Die Messdisziplin mit Gates und gleichem Code. Sie hat mehrere Scheinverbesserungen aufgedeckt, etwa die
         robuste Handgröße überall oder die Fingermasken-Prüfung.
@@ -809,6 +845,11 @@ YOLOE-26 per Text-Prompt & Prompt beim Roboter ohnehin gegeben; Masken & \Std \\
 Zustands-Tracker (Viterbi) & gut auf Training, scheitert an langen Schnitt-Clips & \Verw{} (Rückfall) \\
 Greifzentrierte Verfolgung (SAM~2.1, DINOv2) & größter Gewinn auf Set~B & \Std \\
 Farbprofile als Identität & trennen dieselbe Tasse nicht & \Verw \\
+Eigenes Netz auf Hand- und Objektmerkmalen & nur Regelniveau, auf YouTube schlechter & \Verw \\
+Zwei unabhängige Agenten (Qwen + V-JEPA~2) mit eigenen Netzen & ehrlich 43 / 36 / 14 \pf{} 62 / 56 / 22\pct, YouTube 16 \pf{} 64 Schritte & \Std \\
+Zurückspulen bei Uneinigkeit & kein messbarer Gewinn & \Verw \\
+Einigkeit als Maß für \q{verstanden} & YouTube 77 gegen 61\pct\ richtig & \Std{} (Messung) \\
+Größeres Netz, längeres Training & kein Gewinn & \Verw \\
 Qwen benennt Objekte (ohne Labels) & etwa gleich gut wie Labels (Ende-zu-Ende 40 / 37 / 0 gegen 43 / 32 / 3\pct) & \Opt \\
 MoGe-2 für Neigung und Bildwinkel & alle Clips automatisch & \Std \\
 MoGe-2 metrischer Maßstab & ca.\ 2,7$\times$ daneben & \Verw \\
@@ -859,9 +900,12 @@ Ablegen = letzter Kontakt vor Trennung (2D-Box) & Set~B $+$, T1--T23 85 \pf{} 61
 \section{Offene Probleme}
 %=====================================================================
 \begin{itemize}
-  \item \textbf{Verstehen auf neuem Material:} Auf Set~B gelingen Schritte 12/16, Greifen $\pm$0,5\,s 55\pct, Ablegen
-        36\pct, Relationen 20/29.
-  \item \textbf{Keine ehrliche Messung seit Set~B:} Alle drei Sets sind inzwischen Abstimmungsdaten.
+  \item \textbf{Verstehen auf neuem Material:} Auf YouTube findet die Pipeline 64 von 137 Schritten und versteht noch keinen Clip ganz. Pausen
+        zwischen zwei Schritten dauern dort oft nur 0,5--1,5\,s, Schritte verschmelzen; Bezüge werden meist falsch benannt.
+  \item \textbf{Ehrliche Messung auf neuem Material steht aus:} Alle drei Sets sind inzwischen Abstimmungsdaten, und die Zusammenstellung der Agenten
+        wurde auch mit den YouTube-Entwicklungsclips gewählt. Unberührt ist nur die YouTube-Testhälfte.
+  \item \textbf{Falsche Masken nach Schnitten} (TT8, TT10, TT11): Zeiten richtig, aber die Maske liegt neben dem Gegenstand, aus \q{auf} wird
+        \q{neben}.
   \item \textbf{Schritte über Schnitte} (Diagnose 10.12.): In Set~B scheitern 14 von 16 Schritten, durch die ein Schnitt
         läuft. \q{Am Schnitt abgelegt} und doppelte Ablagen sind seit 14.12.\ zum Teil behoben (TT4, TT6, TT8, TT15);
         offen bleiben TT14 und zerfallende Schritte (TT11).
@@ -900,9 +944,9 @@ Ablegen = letzter Kontakt vor Trennung (2D-Box) & Set~B $+$, T1--T23 85 \pf{} 61
 %=====================================================================
 \subsection{Unmittelbar}
 \begin{itemize}
-  \item \textbf{YouTube-Pilot} (Nutzer sammelt und annotiert): Vorprüfung und Zufallsteilung mit
-        \texttt{scripts/clip\_check.py --teilung}. Die Entwicklungshälfte wird ohne Labels gemessen, die Testhälfte
-        einmal am Ende.
+  \item \textbf{Mehr annotierte YouTube-Clips:} Der bisher größte Gewinn kam, als 12 andere YouTube-Clips mit im Training waren. Die Testhälfte wird
+        einmal am Ende gemessen.
+  \item \textbf{Greifen und Ablegen getrennt ausgeben} statt nur \q{hält etwas}, dazu Tempo-Variation der Trainingsclips.
   \item \textbf{Schritte über bleibende Zustandswechsel:} Ein Schritt ist eine bleibende Änderung der Ruhelage eines
         Objekts zwischen handfreien Schnappschüssen. Die Kontinuität über Schnitte und der Wegfall doppelter Ablagen sind
         seit 14.12.\ Standard; zu prüfen auf der YouTube-Entwicklungshälfte.
@@ -974,6 +1018,8 @@ Ablegen = letzter Kontakt vor Trennung (2D-Box) & Set~B $+$, T1--T23 85 \pf{} 61
         Ausgaben \texttt{data/eval\_ohne\_labels/}).
   \item Stand 14.12.: \texttt{setb\_report\_20261213\_222555.md} (mit Labels),
         \texttt{setb\_report\_20261214\_145120.md} und \texttt{e2e\_ohne\_labels\_20261214.md} (ohne).
+  \item Stand 24.12.\ (Netz): \texttt{data/eval/e2e\_20261224\_netz\_mit\_labels.md}, \texttt{...\_ohne\_labels.md} und
+        \texttt{pipeline\_youtube\_20261224.md}; Ausgaben der Regeln gesichert in \texttt{data/sicherung\_regeln\_20261216/}.
   \item Ausbeute v7 und Warnsignal: \texttt{data/experiments/20261206\_170846/} (mit Auswertung), Datensteuerung:
         \texttt{data/experiments/20261207\_175135/datensteuerung\_auswertung.md}.
 \end{itemize}

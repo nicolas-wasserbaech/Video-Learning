@@ -101,6 +101,9 @@ def main() -> int:
     g.add_argument("--ortswechsel", action=argparse.BooleanOptionalAction, default=True,
                    help="fehlende Schritte ergänzen (Standard): sieht die Objekterkennung ein Objekt erst an der einen, dann an einer "
                         "anderen Stelle ruhen, wird es auch ohne erkannte Hand als getragen verfolgt")
+    g.add_argument("--verstehen", choices=["regeln", "netz"], default="netz",
+                    help="wer entscheidet, wann gegriffen und abgelegt wird: netz (Standard) = zwei unabhängige Modelle sehen das Video "
+                         "an, gelernte Auswertung (docs/README_ausfuehrlich_de.md); regeln = feste Regeln, auch wenn ein Modell fehlt")
     g.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=False,
                    help="Loslassen auch am Öffnen der Hand erkennen (Option): bleibt die Hand am abgestellten Objekt, "
                         "zählt, wann sich Daumen und Zeigefinger dort öffnen, nicht erst das Wegbewegen")
@@ -141,6 +144,7 @@ def main() -> int:
         zustandswechsel=args.zustandswechsel,
         ortswechsel=args.ortswechsel,
         oeffnen=args.oeffnen,
+        verstehen=args.verstehen,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

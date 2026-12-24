@@ -132,7 +132,12 @@ def _box_dist(pts: np.ndarray, box) -> float:
 
 
 def _read_frames(video, frame_indices: list[int]):
-    """Bilder (RGB) zu aufsteigenden Video-Framenummern, sequentiell gelesen."""
+    """Bilder (RGB) zu aufsteigenden Video-Framenummern, sequentiell gelesen. Absteigende Nummern (Clip rückwärts,
+    step_carries): in Stücken vorwärts gelesen und umgedreht ausgegeben."""
+    if len(frame_indices) > 1 and frame_indices[0] > frame_indices[-1]:
+        for k in range(0, len(frame_indices), 40):
+            yield from list(_read_frames(video, list(frame_indices[k : k + 40])[::-1]))[::-1]
+        return
     cap = cv2.VideoCapture(str(video))
     try:
         want = list(frame_indices)
@@ -187,6 +192,12 @@ class Candidate:
     # Erkennungsbox statt über die Hand – die tragende Hand ist dann oft angeschnitten und nicht erkannt
     by_object: bool = False
     rest_at: list | None = None  # Ortswechsel: Stellen (Boxen), an denen die Objekterkennung es danach ruhen sieht
+    # gelerntes Verstehen (step_carries): Greifen und Ablegen stehen schon fest [s] (Ablegen None = über den Schnitt gehalten),
+    # gesucht ist nur noch das Objekt. still_ok: auch eine Maske gilt, die sich nicht (mehr) bewegt
+    span: tuple[float, float | None] | None = None
+    still_ok: bool = False
+    may_stay: bool = False  # das andere Ende liegt hinter einem Schnitt: das Objekt kann dort schon fast am Ziel gewesen sein
+    rejected: list | None = None  # Boxen schon verworfener Masken an dieser Stelle – andere Maskenvorschläge versuchen
 
 
 def grasp_candidates(hand: HandTrack, pts: np.ndarray, have: np.ndarray, a: int, b: int, hs: float, views=None,
@@ -439,6 +450,7 @@ def _slice(hand: HandTrack, a: int, b: int) -> HandTrack:
 
 # ---------------------------------------------------------------------------------------------- Verfolgen + prüfen
 PALM = [WRIST, 5, MIDDLE_MCP, 13, 17]
+SAME_MASK = 0.7  # zwei Masken mit so ähnlicher Box sind dieselbe (Candidate.rejected)
 ONSET_NEAR_START = 0.15  # Bewegungsbeginn: zuletzt so nah am Ausgangsort [Objektgrößen] (robust gegen Maskenzittern)
 MOVING_START = 1.0  # schon zu Beginn schneller als so viele Objektgrößen/s → mitten im Tragen erfasst
 HAND_MASK_MAX = 0.5  # mehr als dieser Anteil der Hand-Landmarks in der Maske: die Maske ist die Hand
@@ -487,7 +499,7 @@ def _move_min(cand: Candidate) -> float:
     return STILL_NET if cand.rest_at and cand.held else MOVE_SIZES
 
 
-def _order_proposals(options, dets, point, s, min_size: float = 0.0) -> list:
+def _order_proposals(options, dets, point, s, min_size: float = 0.0, rejected=None) -> list:
     """Maskenvorschläge (Maske, geschätzte Güte, Logit) in der Reihenfolge, in der sie geprüft werden; der erste
     plausible gilt. SAM selbst nimmt den mit der höchsten geschätzten Güte – bei gemusterten Objekten oft ein Teil
     (Farbfeld des Zauberwürfels, Etikett, Kappe). Liegt an der Greifstelle eine Box der Objekterkennung (dets =
@@ -495,11 +507,18 @@ def _order_proposals(options, dets, point, s, min_size: float = 0.0) -> list:
     fest: zuerst die Vorschläge, die mit ihr übereinstimmen (IoU ≥ 0,5, beste zuerst), danach SAMs Wahl. Ohne eine
     solche Box nur SAMs Wahl – sonst bekämen auch Schatten- oder Tischvorschläge eine Chance (Video_18). Welches
     Objekt relevant ist, bestimmt weiterhin die Hand; die Erkennung entscheidet nur zwischen Teil, ganzem Objekt und
-    Objektgruppe."""
+    Objektgruppe. rejected (step_carries): Boxen schon verworfener Masken – dann kommen alle übrigen Vorschläge an die Reihe."""
     from vidlearn.task.spec import _iou
 
     if not options:
         return []
+    if rejected:
+        def box_of(m):
+            ys, xs = np.nonzero(m)
+            return np.array([xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1]) / s
+
+        rest = [r for r in options if r[0].any() and max(_iou(box_of(r[0]), q) for q in rejected) < SAME_MASK]
+        return sorted(rest, key=lambda r: -r[1])
     best = max(options, key=lambda r: r[1])
     if dets is None or not len(dets[0]) or len(options) < 2:
         return [best]
@@ -520,18 +539,18 @@ def _order_proposals(options, dets, point, s, min_size: float = 0.0) -> list:
     return match + ([best] if not any(r is best for r in match) else [])
 
 
-def _first_mask_problem(mask, logit, s, hs_obj, views, hands, j, held, ref_box=None) -> str | None:
+def _first_mask_problem(mask, logit, s, hs_obj, views, hands, j, held, ref_box=None, either=False) -> str | None:
     """Ist die Maske im Markierungsbild ein plausibles Objekt? Gibt den Grund zurück, wenn nicht. ref_box (Ortswechsel):
-    Box der Objekterkennung als Größenmaßstab statt der Handgröße (angeschnittene Hände wirken zu klein – TT3)."""
+    Box der Objekterkennung als Größenmaßstab statt der Handgröße (angeschnittene Hände wirken zu klein – TT3);
+    either: eines von beiden genügt."""
     from vidlearn.task.spec import _iou
 
     ys, xs = np.nonzero(mask)
     o = np.sqrt(len(xs) / (s * s))
-    if ref_box is not None and len(xs):
+    size_ok = OBJ_HANDS[0] * hs_obj <= o <= OBJ_HANDS[1] * hs_obj
+    if ref_box is not None and len(xs) and not (either and size_ok):
         mb = np.array([xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1]) / s
         size_ok = _iou(mb, ref_box) >= 0.5
-    else:
-        size_ok = OBJ_HANDS[0] * hs_obj <= o <= OBJ_HANDS[1] * hs_obj
     if not size_ok or len(xs) > MAX_AREA * mask.size or logit <= 0:
         return f"Maske unplausibel (Größe {o / hs_obj:.2f} Handgrößen, Logit {logit:+.1f})"
     if max((_hand_in_mask(mask, p[j], s) for p, hv in views if hv[j]), default=0.0) > HAND_MASK_MAX:
@@ -583,7 +602,8 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
     pts, have = views[cand.hand]
     t = hand.t
     hs_obj = hs_obj or hs  # Bezug für plausible Objektgrößen (größte Hand – eine halb verdeckte wirkt kleiner)
-    i_end_max = min(b, int(np.searchsorted(t, t[cand.i_prompt] + MAX_FOLLOW)))
+    span_end = None if cand.span is None else float(t[b - 1]) if cand.span[1] is None else float(cand.span[1])
+    i_end_max = min(b, int(np.searchsorted(t, max(t[cand.i_prompt] + MAX_FOLLOW, -np.inf if span_end is None else span_end + LONG_REST + 0.5))))
     idx = list(range(cand.i_prompt, i_end_max, stride))
     if len(idx) < 4:
         cand.why = "zu kurz"
@@ -601,7 +621,8 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
     kw_one = {"key": ("bild",) + fkey[:1] + fkey[3:]} if getattr(seg, "caches", False) else {}
     kw_seq = {"key": ("folge",) + fkey} if getattr(seg, "caches", False) else {}
     box_prompt = None
-    ref_box = cand.box if cand.rest_at else None
+    either = cand.span is not None and cand.by_object  # Handgröße *oder* Erkennungsbox belegt die Größe
+    size_box = cand.box if cand.rest_at or either else None
     if cand.box is not None:  # Ortsbox aus der Objekterkennung
         x, y, w, h = cand.box
         box_prompt = (x * s, y * s, (x + w) * s, (y + h) * s)
@@ -637,13 +658,13 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
         lab = [1] * len(pq) + [0] * len(nq)
         if use_prop:
             options = _order_proposals(seg.proposals(small[0], pq + nq, lab, box_prompt, **kw_one), near_boxes,
-                                       np.asarray(q, float), s, OBJ_HANDS[0] * hs_obj)  # fmt: skip
+                                       np.asarray(q, float), s, OBJ_HANDS[0] * hs_obj, cand.rejected)  # fmt: skip
         else:
             m_, lg_ = next(iter(seg.stream([small[0]], pq + nq, lab, box_prompt, **kw_one)))
             options = [(m_, 1.0, lg_)]
         why = "keine Maske"
         for m0, _, lg0 in options:
-            why = _first_mask_problem(m0, lg0, s, hs_obj, views, hands, j0, cand.held, ref_box)
+            why = _first_mask_problem(m0, lg0, s, hs_obj, views, hands, j0, cand.held, size_box, either)
             if why is None and q is not tries[0]:
                 ys0, xs0 = np.nonzero(m0)
                 b0 = np.array([xs0.min(), ys0.min(), xs0.max() - xs0.min() + 1, ys0.max() - ys0.min() + 1]) / s
@@ -681,7 +702,7 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
         on_hand = max((_hand_in_mask(mask, p[j], s) for p, hv in views if hv[j]), default=0.0)
         if k == 0:
             o = np.sqrt(area)
-            why = _first_mask_problem(mask, logit, s, hs_obj, views, hands, j, cand.held, ref_box)
+            why = _first_mask_problem(mask, logit, s, hs_obj, views, hands, j, cand.held, size_box, either)
             if why is not None:
                 cand.why = why
                 return None
@@ -713,6 +734,13 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
             moved = True
             t_first_move = t_first_move if t_first_move is not None else t[j]
         t_ref = t[cand.i_end] if not cand.held else t[cand.i_prompt]
+        if span_end is not None:  # (Zeiten bekannt: bis zur freien Ansicht nach dem Ablegen)
+            if t[j] > span_end + 0.5 and not (moved or cand.still_ok):
+                cand.why = "nichts bewegt"
+                return None
+            if t[j] >= span_end + AFTER_VIEW and (not near[-1] or t[j] >= span_end + LONG_REST):
+                break
+            continue
         if not moved and t[j] > t_ref + NO_MOVE_STOP:
             cand.why = "nichts bewegt"
             return None
@@ -722,9 +750,14 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
                                 cand.rest_at)  # fmt: skip
             if rel is not None and ts[-1] - ts[rel] >= AFTER_VIEW + LEAVE_REST:
                 break
-    if o is None or not moved:
+    if o is None or not (moved or cand.still_ok):
         cand.why = cand.why or "nichts bewegt (Ende)"
         return None
+    if cand.span is not None:
+        from vidlearn.video.step_carries import carry_in_span
+
+        return carry_in_span(video, hands, views, cand, shot, a, b, hs, o, np.array(ts), np.array(boxes), np.array(near),
+                             np.array(near_hand), np.array(palms), crop_before, last_mask, idx)  # fmt: skip
     return _analyse(video, hands, cand, shot, a, b, hs, o, np.array(ts), np.array(boxes), np.array(near),
                     np.array(seen), np.array(near_hand), np.array(palms), crop_before, last_mask, idx, s,
                     opening)  # fmt: skip
@@ -1259,6 +1292,7 @@ def dedupe(carries: list[Carry]) -> list[Carry]:
 LINK_NEW = 1.0  # Kosten "neues Objekt" (gegenüber einer Fortsetzung)
 LINK_POS_MAX = 1.0  # gleiche Kamera: Greifort höchstens so weit vom letzten Ablageort [Objektgrößen], sonst anderes Objekt
 LINK_OTHER_CAM = 0.5  # andere Kamera: Ort nicht vergleichbar (neutrale Kosten)
+LINK_BLIND = 1.0  # Aufschlag, wenn gar nichts für dasselbe Objekt spricht (weder Ort noch Aussehen noch Begriff): neues Objekt
 SIM_SAME, SIM_DIFF = 0.75, 0.45  # Kosinus-Ähnlichkeit typisch für dasselbe / ein anderes Objekt (DINOv2-small)
 W_APP = 1.0  # Gewicht des Aussehens
 W_LABEL = 1.0  # Aufschlag, wenn die Objekterkennung zwei verschiedene Begriffsgruppen sieht
@@ -1271,7 +1305,8 @@ def _center(box) -> np.ndarray:
 
 
 def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_before=None, emb_after=None,
-                 labels: list[tuple[int | None, int | None]] | None = None, max_objects: int = 6) -> list[int]:  # fmt: skip
+                 labels: list[tuple[int | None, int | None]] | None = None, max_objects: int = 6,
+                 blind_new: bool = False) -> list[int]:  # fmt: skip
     """Welche Tragephasen gehören zum selben Objekt? Gemeinsame Zuordnung aller Tragephasen (Strahlsuche über alle
     Zuordnungen statt Objekt für Objekt): Eine Tragephase setzt ein Objekt fort, wenn sie es dort aufnimmt, wo es
     zuletzt abgelegt wurde (gleiche Kamera: Ort; andere Kamera: nur Aussehen), oder sie beginnt ein neues Objekt.
@@ -1279,6 +1314,9 @@ def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_befo
 
     groups: Kameragruppe je Einstellung; emb_before/emb_after: Einbettung je Tragephase (freie Ansicht vor dem
     Greifen / nach dem Ablegen, None = keine); labels: (Begriffsgruppe vorher, nachher) aus der Objekterkennung.
+    blind_new (gelerntes Verstehen): Spricht nichts für dasselbe Objekt (andere Kamera, kein Aussehen, kein Begriff – z. B. Schritte,
+    deren Ort nur die Hand zeigt), ist es ein neues; Menschen greifen meist den nächsten Gegenstand. Mit Regeln aus, weil dort doppelte
+    Ablagen nach einem Schnitt (repeated_at_cut, replay.py) nur am selben Objekt erkannt werden.
     Gibt die Objektnummer je Tragephase zurück (0, 1, … in der Reihenfolge des ersten Greifens)."""
     n = len(carries)
     if n == 0:
@@ -1317,6 +1355,8 @@ def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_befo
         li, lj = lab[i][1], lab[j][0]
         if li is not None and lj is not None and li != lj:
             cost += W_LABEL
+        elif blind_new and s is None and cost == LINK_OTHER_CAM and (li is None or lj is None):
+            cost += LINK_BLIND
         return cost
 
     # Zustand: (Kosten, Objektnummer je bisheriger Tragephase, letzte Tragephase je Objekt)
@@ -1659,7 +1699,8 @@ def refute_supports(obj: ObjectTrack, dets) -> list[int]:
 def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[int, int]], groups: list[int] | None = None,
                              verbose: bool = True, cache: Path | None = None, key: dict | None = None,
                              ignore=None, by_object: bool = False, drop_repeats: bool | None = None,
-                             relocate: bool = False, opening: bool = True, masks: Path | None = None):  # fmt: skip
+                             relocate: bool = False, opening: bool = True, masks: Path | None = None,
+                             steps: list[tuple[float, float]] | None = None):  # fmt: skip
     """Greifzentrierte Objektverfolgung: Tragephasen finden (SAM 2), Aussehen vergleichen (DINOv2, falls vorhanden),
     gemeinsam Objekten zuordnen, benennen (Begriffsgruppen der Objekterkennung) und im Format des bisherigen Trackers
     ausgeben. Gibt (ObjectTrack | None, Handspur fürs Retargeting, Handwahl je Einstellung, Tragephasen) zurück.
@@ -1670,7 +1711,9 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
     relocate (Option ortswechsel): bleibende Ortswechsel laut Objekterkennung ohne Tragephase ergänzen (relocations,
     relocated_carries) – eigener Zwischenspeicher, nur wenn es welche gibt.
     opening: Loslassen auch am Öffnen der Hand (Schalter, Standard an). masks: Masken-Zwischenspeicher
-    (segment.CachedSegmenter; Standard `<name>_masken.pkl` neben `cache`)."""
+    (segment.CachedSegmenter; Standard `<name>_masken.pkl` neben `cache`).
+    steps (gelerntes Verstehen, understand/apply.py): (Greifen, Ablegen) je Schritt – dann entfällt die Suche nach Tragephasen
+    mit Regeln (find_carries, relocations); zu jedem Schritt wird nur das Objekt bestimmt (step_carries.carries_from_steps)."""
     from vidlearn.video.segment import CachedSegmenter
 
     if drop_repeats is None:
@@ -1683,7 +1726,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
     seg = CachedSegmenter(masks)  # (SAM wird erst geladen, wenn eine Maske fehlt)
     try:
         return _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ignore, by_object, drop_repeats,
-                                 relocate, opening, masks, found, seg)  # fmt: skip
+                                 relocate and steps is None, opening, masks, found, seg, steps)  # fmt: skip
     finally:
         if verbose and (seg.hits or seg.misses):
             print(f"  SAM-Masken: {seg.hits} aus dem Zwischenspeicher, {seg.misses} neu gerechnet")
@@ -1697,11 +1740,18 @@ def mask_cache_path(cache: Path) -> Path:
 
 
 def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ignore, by_object, drop_repeats, relocate,
-                      opening, masks, found, seg):  # fmt: skip
+                      opening, masks, found, seg, steps=None):  # fmt: skip
     from vidlearn.video.object_states import combine_objects, object_names
 
     if found is not None:
         carries, eb, ea = found
+    elif steps is not None:
+        from vidlearn.video.step_carries import carries_from_steps
+
+        carries = carries_from_steps(video, hand, ranges, steps, seg, dets, ignore=ignore, verbose=verbose)
+        eb, ea = embed_carries(carries)
+        if cache is not None:
+            save_carries(cache, key or {}, carries, eb, ea)
     else:
         carries = find_carries(video, hand, ranges, seg=seg, dets=dets, verbose=verbose, ignore=ignore,
                                by_object=by_object, opening=opening)  # fmt: skip
@@ -1726,7 +1776,7 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
     if not carries:
         return None, hand, ["haupt"] * len(ranges), carries
     labels = carry_labels(carries, dets)
-    assign = link_carries(carries, groups, eb, ea, labels)
+    assign = link_carries(carries, groups, eb, ea, labels, blind_new=steps is not None)
     drop = repeated_at_cut(carries, assign, ranges, hand.t) if drop_repeats else set()
     if drop:  # Wiederholung des Ablegens nach einem Schnitt: doppelter Schritt entfällt, Zuordnung neu
         if verbose:
@@ -1738,7 +1788,7 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
         eb = [eb[i] for i in keep] if eb is not None else None
         ea = [ea[i] for i in keep] if ea is not None else None
         labels = [labels[i] for i in keep]
-        assign = link_carries(carries, groups, eb, ea, labels)
+        assign = link_carries(carries, groups, eb, ea, labels, blind_new=steps is not None)
     results = object_results(carries, assign, hand, ranges, groups)
     hand_track, choice = hand_at_objects(hand, carries, ranges)
     if verbose:

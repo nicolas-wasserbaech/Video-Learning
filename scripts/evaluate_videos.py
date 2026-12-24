@@ -78,6 +78,9 @@ def main() -> int:
                     help="Schritte über Schnitte absichern, Standard (siehe video_to_trajectory.py --zustandswechsel)")
     ap.add_argument("--ortswechsel", action=argparse.BooleanOptionalAction, default=True,
                     help="fehlende Schritte aus Ortswechseln ergänzen, Standard (siehe video_to_trajectory.py --ortswechsel)")
+    ap.add_argument("--verstehen", choices=["regeln", "netz"], default="netz",
+                    help="wer entscheidet, wann gegriffen und abgelegt wird: netz (Standard) = zwei unabhängige Modelle sehen das Video "
+                         "an, gelernte Auswertung (docs/README_ausfuehrlich_de.md); regeln = feste Regeln, auch wenn ein Modell fehlt")
     ap.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=False,
                     help="Loslassen auch am Öffnen der Hand erkennen, Option (siehe video_to_trajectory.py --oeffnen)")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
@@ -111,7 +114,7 @@ def main() -> int:
         prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(ann.prompt))
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
                                static_objects=args.static_objects, zustandswechsel=args.zustandswechsel,
-                               ortswechsel=args.ortswechsel, oeffnen=args.oeffnen)
+                               ortswechsel=args.ortswechsel, oeffnen=args.oeffnen, verstehen=args.verstehen)
         t0 = time.time()
         log = io.StringIO()
         try:

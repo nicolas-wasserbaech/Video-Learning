@@ -80,6 +80,7 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/end_to_end.py --set <Name> <bericht.csv> <yield.json>` (mehrfach) | Ehrliche Ende-zu-Ende-Zahl: Clips ganz verstanden × Policy-Erfolg, Verlust-Trichter und Fehlerstufe je Clip (`data/eval/e2e_*.md`) |
 | `python scripts/watch_videos.py --zuschauer qwen --blicke ganz,nah,fein` | Zuschauer (lokal) sehen sich die Videos an; auch `intern` und `handlung` (Blicke `lang,kurz,fein`), beide einmalig laden mit `python scripts/setup_assets.py --gremium` (6 GB) |
 | `python scripts/train_understanding.py agenten --modus ohne --gemeinsam qwen+handlung` | Gremium: Agenten trainieren, abstimmen lassen, zurückspulen; Bericht `data/eval/verstehen_gremium_*.md` |
+| `python scripts/train_understanding.py modell` | Fertiges Modell für `--verstehen netz` anlegen (alle annotierten Clips; dazu Vorhersagen, die den jeweiligen Clip nicht kennen) |
 | `python scripts/train_understanding.py fremd --modus ohne --groessen standard --eingaben hand,plus,plus_gezielt --nur-rechnen` | Verstehens-Netz trainieren und ungesehen bewerten (eigene Clips, YouTube-Entwicklung); weitere Schritte `lehrer`, `beobachter`, `sicherheit` siehe `--help` |
 
 **Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
@@ -874,8 +875,9 @@ in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
 
 **Warum:** Welches Objekt wann gegriffen und abgelegt wird, bestimmen heute handgeschriebene Regeln über den Ausgaben
 vortrainierter Netze. Sie sind auf die eigenen Clips abgestimmt und versagen auf fremdem Material: Auf den 15 annotierten
-YouTube-Clips der Entwicklungshälfte finden sie 16 von 137 Schritten. Ein eigenes, kleines Netz soll diese Regelschicht
-ersetzen. **Stand:** Es wird offline gemessen und ist noch nicht in die Pipeline eingebaut.
+YouTube-Clips der Entwicklungshälfte finden sie 16 von 137 Schritten. Ein eigenes, kleines Netz ersetzt diese Regelschicht.
+**Stand:** Seit 24.12. entscheidet es in der Pipeline, wann gegriffen und abgelegt wird (`--verstehen netz`, Standard; Ergebnis im
+Abschnitt „In der Roboter-Pipeline“). `--verstehen regeln` schaltet zurück.
 
 **Aufbau** (`vidlearn/understand/`):
 
@@ -924,9 +926,10 @@ für sich allein sehen. Wie lange jeder Agent trainiert, wird nur auf den eigene
 1. **Zuschauer schlagen die Regeln deutlich.** Die Abstimmung ist auf den eigenen Clips in 28 Clips besser und in 2 schlechter
    (p < 0,001), in Set B in 11 besser und in keinem schlechter (p = 0,001). Auf YouTube ist der Vorsprung noch nicht gesichert
    (9 zu 5; mit YouTube-Clips im Training 11 zu 3, p = 0,06).
-2. **Der größte Sprung kommt von V-JEPA 2**, dem einzigen Agenten, der Bewegung statt einzelner Bilder sieht. Er allein ist
-   so gut wie jede Abstimmung.
-3. **Abstimmen ist nicht besser als der beste Agent.** Die schwächeren Stimmen ziehen ihn mit herunter. Qwen und InternVL irren zudem
+2. **Der größte Sprung kommt von V-JEPA 2**, dem einzigen Agenten, der Bewegung statt einzelner Bilder sieht. Bei kurzem
+   Training ist er allein so gut wie jede Abstimmung.
+3. **Mehr Stimmen sind nicht besser.** Alle vier zusammen sind nicht besser als V-JEPA 2 allein, die schwächeren Stimmen ziehen mit herunter.
+   Zwei Agenten, die sich ergänzen, sind es schon (Qwen und V-JEPA 2, siehe Trainingsdauer). Qwen und InternVL irren zudem
    oft gemeinsam (Zusammenhang der Fehler 0,46–0,61; andere Paare 0,04–0,44), als vierte Stimme bringt InternVL nichts.
 4. **Zurückspulen bringt nichts Messbares.** Gezielt ist nie gesichert besser als an zufälligen Stellen oder gar nicht, auf YouTube
    eher schlechter (3 Clips besser, 10 schlechter; p = 0,09). Der genauere Blick zeigt denselben Modellen dasselbe Bild, nur dichter.
@@ -938,7 +941,25 @@ für sich allein sehen. Wie lange jeder Agent trainiert, wird nur auf den eigene
    | mindestens zwei Agenten | 96 % richtig | 86 % | 53 % | 63 % |
    | höchstens einem Agenten | 48 % richtig | 54 % | 23 % | 43 % |
 
-@@DAUER@@
+**Trainingsdauer und die beste Zusammenstellung** (Bericht `data/eval/verstehen_langes_training_20261224.md`): gefundene Schritte von 137
+auf YouTube, mit je 12 anderen YouTube-Clips im Training:
+
+| Durchgänge | 5 | 15 | 50 | 150 |
+|---|---|---|---|---|
+| V-JEPA 2 allein | 37 | 38 | 39 | 39 |
+| Qwen allein | 29 | 29 | 33 | 26 |
+| **Abstimmung Qwen + V-JEPA 2** | 44 | 49 | **61** | 60 |
+| gemeinsames Netz Qwen + V-JEPA 2 | 48 | 49 | 46 | – |
+| Abstimmung aller vier | 34 | 42 | 42 | – |
+
+- **Am besten stimmen genau zwei Agenten ab, die sich ergänzen:** einer sieht Bilder, der andere Bewegung. Mit 50 Durchgängen ist diese
+  Abstimmung besser als die Regeln (13 Clips besser, 1 schlechter; p = 0,002) und besser als V-JEPA 2 allein (12 zu 2; p = 0,01).
+- **Länger als 50 Durchgänge lohnt nicht.** Auf den eigenen Clips ändert die Dauer nichts (91, 90, 89 von 98 bei 5, 15, 50 Durchgängen; Set B
+  24, 25, 25 von 30). Ohne YouTube-Clips im Training schadet sie den einzelnen Agenten auf YouTube (V-JEPA 2 37 → 20).
+- **Der Gewinn hängt nicht an ähnlichem Material:** Fünf YouTube-Clips haben keinen ähnlichen Clip im Training. Dort steigt die Abstimmung durch die
+  übrigen YouTube-Clips von 12 auf 28 von 62 Schritten, bei den zehn anderen von 16 auf 33 von 75.
+- **Vorbehalt:** Die beste Zusammenstellung wurde auf denselben Clips aus rund 35 Fassungen herausgesucht. Ob sie auf neuen Videos genauso gut ist, zeigt
+  erst neues Material.
 
 **Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
 314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
@@ -961,10 +982,45 @@ Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
 Gewinn durch Zurückspulen hat sich mit kurzem Training nicht bestätigt, und zusätzliche YouTube-Clips im Training helfen doch.
 Das damalige „Netz nur aus Zuschauer-Eingaben“ sah außerdem noch zwei Angaben der Hand- und Objekterkennung; die Agenten hier tun das nicht.
 
-**Grenzen:** Das Netz liefert bisher nur Zeiten, noch keine Objekte und keine Relationen. Auf YouTube bleibt es schwach. Von 137 Schritten sieht V-JEPA 2
+**In der Roboter-Pipeline (`--verstehen netz`, 24.12., Standard).**
+
+- **Ablauf:** Qwen und V-JEPA 2 sehen das Video nacheinander an, ihre kleinen Netze (50 Durchgänge) stimmen über „die Hand hält etwas“ ab. So stehen
+  Anzahl und Zeiten der Schritte fest (`vidlearn/understand/apply.py`). Welcher Gegenstand es war, zeigt SAM 2: markiert wird im letzten freien Blick
+  vor dem Greifen, notfalls vom Ablegen her rückwärts (`vidlearn/video/step_carries.py`). Die gelernten Zeiten ändert das nicht. Relation, Bezug,
+  Kamera, Bahn und Szene entstehen wie bisher.
+- **Modell:** `python scripts/train_understanding.py modell` legt es unter `data/models/verstehen_<zeit>/` an. Fehlt es oder eines der beiden
+  Sehmodelle (`setup_assets.py --gremium`), entscheiden die Regeln, mit einer Warnung.
+- **Ehrlich gemessen:** Clips, mit denen gelernt wurde, beurteilen nur Netze, die sie nicht kennen (`ungesehen.pkl`). Neue Videos sieht das fertige
+  Modell, das alle 76 annotierten Clips kennt.
+
+| Regeln → Netz | Schritte gefunden (±1 s) | Clips ganz verstanden | Videobahn in der Sim | Ausbeute | ehrlich Ende-zu-Ende |
+|---|---|---|---|---|---|
+| Training, mit Labels | 24 → 31 / 32 | 12 → 18 / 22 | 21 → 20 | 75 → 76 % | **43 → 62 %** |
+| T1–T23, mit Labels | 25 → 36 / 36 | 11 → 19 / 23 | 21 → 20 | 69 → 71 % | **36 → 56 %** |
+| Set B, mit Labels | 11 → 23 / 30 | 4 → 7 / 16 | 13 → 9 | 54 → 54 % | **14 → 22 %** |
+| Training, ohne Labels | 23 → 31 / 32 | 11 → 18 / 22 | 20 → 20 | 75 → 76 % | **40 → 62 %** |
+| T1–T23, ohne Labels | 24 → 36 / 36 | 11 → 17 / 23 | 19 → 19 | 68 → 73 % | **37 → 51 %** |
+| Set B, ohne Labels | 10 → 23 / 30 | 3 → 4 / 16 | 13 → 12 | 58 → 50 % | **13 → 12 %** |
+| YouTube-Entwicklung, ohne Labels | 16 → 64 / 137 | 0 → 0 / 15 | 1 → 3 | – | – |
+
+- **Sicherheit des Gewinns** (gepaart je Clip, 61 eigene Clips): mit Labels +17 Punkte (95-%-Bereich +7 bis +27), 20 Clips neu verstanden, 3 verloren
+  (p < 0,001); ohne Labels +13 Punkte (+2 bis +24), 17 neu, 3 verloren (p = 0,003).
+- **Das vorab gesetzte Kriterium „nirgends schlechter“ ist in einem von sechs Fällen knapp verfehlt:** Set B ohne Labels 13 → 12 %, Ausbeute 58 → 50 %.
+  Der Unterschied ist nicht von null zu trennen (−18 bis +18 Punkte). Umgestellt wurde trotzdem, weil der Gesamtgewinn gesichert ist.
+- **Warum Set B zurückbleibt:** Die Zeiten stimmen, aber nach Schnitten liegt die Maske in TT8, TT10 und TT11 neben oder nur auf einem Teil des
+  Gegenstands. Dann wird aus „auf“ ein „neben“. Eine allgemeine Prüfung über die Objekterkennung trifft diese Fälle nicht und wurde verworfen.
+- **Videobahn:** Das direkte Nachfahren der Handbahn gelingt in Set B seltener. Mit Labels scheitern sieben Clips: In TT3, TT5, TT7, TT11 und TT15
+  verschiebt der Greifer beim Greifen oder Loslassen einen Gegenstand (bekannte Schwäche der Ausführung, wird bewusst nicht per Regel behoben), in
+  TT9 und TT14 ist die verstandene Aufgabe falsch.
+- **YouTube:** 67 statt 33 % der erkannten Schritte stimmen (64 von 95 gegen 16 von 48), und bei 40 von 64 stimmt auch die Relation (Regeln 10 von 16). Ganz verstanden
+  ist noch kein Clip; der Name des Bezugs stimmt nur bei 10 von 42 Schritten.
+- **Berichte:** `data/eval/{train,test,setb}_report_20261224_{204547,204126,203801}.md` (mit Labels), `…_{203134,202738,202424}.md` (ohne),
+  `data/eval/e2e_20261224_*.md`, `data/eval/pipeline_youtube_20261224.md`; Ausbeute `data/experiments/20261224_{220635,220129,215701}` bzw.
+  `…_{215311,214834,214400}`. Die Ausgaben der Regeln liegen in `data/sicherung_regeln_20261216/`.
+
+**Grenzen:** Das Netz liefert nur Zeiten; Objekte bestimmt die Verfolgung, Relationen noch die Regeln. Auf YouTube bleibt es schwach. Von 137 Schritten sieht V-JEPA 2
 allein 42 als einen Schritt zusammen mit dem Nachbarn, 31 gar nicht, 27 mit falscher Zeit und 37 richtig: Zwischen Ablegen und nächstem Greifen
-liegen dort oft nur 0,5–1,5 s. Die YouTube-Clips im Training stammen aus derselben Entwicklungshälfte wie die Prüfclips, zum Teil mit ähnlichem
-Material. Die YouTube-Testhälfte ist weiterhin ungesehen.
+liegen dort oft nur 0,5–1,5 s. Die YouTube-Clips im Training stammen aus derselben Entwicklungshälfte wie die Prüfclips. Die YouTube-Testhälfte ist weiterhin ungesehen.
 
 ## Phase 3: Vom Video zum Handeln
 
@@ -1359,6 +1415,8 @@ vidlearn/task/language.py   TaskSpec → deutsche Sätze (Tafel im Vergleichsvid
 vidlearn/task/grounding.py  TaskSpec → Sim-Aufgabe (Zielobjekt, Ziel pro Schritt)
 vidlearn/understand/tracklets.py, features.py  Verstehens-Netz: Objekt-Spuren ohne Regeln, Merkmale je Bild, schwache Labels
 vidlearn/understand/model.py, train.py, decode.py  Netz (verschiedene Größen), Training in Faltungen, Dekodierung zu Schritten
+vidlearn/understand/apply.py  Gremium in der Pipeline (`--verstehen netz`): fertiges Modell, Schritte und Zeiten je Video
+vidlearn/video/step_carries.py  Welcher Gegenstand gehört zu jedem gelernten Schritt (SAM 2 vorwärts, rückwärts, notfalls Hand)
 vidlearn/understand/agents.py  Gremium: vier Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
 vidlearn/understand/watch.py, action.py  Zuschauer: Qwen und InternVL (Bilder), V-JEPA 2 (Bewegung)
 vidlearn/understand/inputs.py  Eingabe-Fassungen des ersten Netzes mit Zuschauer
