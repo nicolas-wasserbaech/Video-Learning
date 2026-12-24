@@ -4,10 +4,12 @@
   python scripts/train_understanding.py lernen [--modus mit] [--faltungen 5] [--seeds 3] [--epochen 150] [--selbst]
   python scripts/train_understanding.py erstblick [--wiederholungen 0,1,2]     # erster Durchgang, zwischengespeichert
   python scripts/train_understanding.py zweitblick [--wiederholungen 0,1,2]    # Unsicherheitsprüfung + zweite Netzstufe
+  python scripts/train_understanding.py fremd --modus ohne [--groessen standard,gross] [--pruefungen eigene,fremd,gemischt]
+                                       # Netz (verschieden groß) und Regeln auf den annotierten YouTube-Entwicklungsclips
   python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
 
 Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
-(mit Labels) bzw. data/eval_ohne_labels (ohne Labels) und werden je Clip unter data/understand/<modus>/<set>/
+(mit Labels) bzw. data/eval_ow_ohne (ohne Labels) und werden je Clip unter data/understand/<modus>/<set>/
 zwischengespeichert (nie in data/from_video – Quelle der Fähigkeitsdaten). Bewertet wird jeder Clip nur von Modellen,
 die ihn nicht gesehen haben (Faltungen nach Clip, je Set gleich verteilt; zusätzlich Training + T1–T23 → Set B)."""
 from __future__ import annotations
@@ -29,7 +31,7 @@ SETS = {
     "setb": ("Test_Videos_2/Test_Annotations_2.xml", "Test_Videos_2"),
 }
 CACHE = {"mit": {"train": "data/from_video", "test": "data/from_video_test", "setb": "data/from_video_setb"},
-         "ohne": {s: f"data/eval_ohne_labels/{s}" for s in SETS}}  # fmt: skip
+         "ohne": {s: f"data/eval_ow_ohne/{s}" for s in SETS}}  # fmt: skip
 OUT = Path("data/understand")
 # Unannotierte Clips für die Selbstüberwachung (C1): Videos → Ausgaben der Läufe ohne Labels. Nie die YouTube-Testhälfte.
 YOUTUBE = {"dev": ("YouTube_Videos", "data/from_video_youtube_dev"),
@@ -128,7 +130,7 @@ def build_youtube(emb: bool = True) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick"])
+    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick", "fremd"])
     ap.add_argument("--modus", default="mit", choices=["mit", "ohne"], help="mit/ohne Labels (Erkennungen der Läufe)")
     ap.add_argument("--ohne-aussehen", action="store_true", help="keine DINOv2-Einbettungen je Spur")
     ap.add_argument("--faltungen", type=int, default=5)
@@ -140,6 +142,11 @@ def main():
     ap.add_argument("--wiederholungen", default="0,1,2",
                     help="erstblick/zweitblick: Nummern der Wiederholungen (andere Faltungen und Seeds)")
     ap.add_argument("--epochen2", type=int, default=80, help="zweitblick: Epochen der zweiten Netzstufe")
+    ap.add_argument("--groessen", default="klein,standard,gross,sehr_gross,tief,transformer",
+                    help="fremd: Netzgrößen (vidlearn/understand/model.py, SIZES)")
+    ap.add_argument("--pruefungen", default="eigene,fremd,gemischt", help="fremd: welche Prüfungen rechnen")
+    ap.add_argument("--nur-bericht", action="store_true", help="fremd: nichts trainieren, nur aus dem Speicher berichten")
+    ap.add_argument("--nur-rechnen", action="store_true", help="fremd: nur trainieren (mehrere Prozesse nebeneinander)")
     args = ap.parse_args()
     if args.schritt == "merkmale":
         if args.youtube:
@@ -154,6 +161,14 @@ def main():
             second_look.first_pass(args.modus, args.faltungen, args.seeds, args.epochen, reps)
         else:
             second_look.evaluate(args.modus, args.faltungen, args.seeds, args.epochen, reps, args.epochen2)
+    elif args.schritt == "fremd":
+        from vidlearn.understand import unseen
+
+        reps, sizes = [int(x) for x in args.wiederholungen.split(",")], args.groessen.split(",")
+        if not args.nur_bericht:
+            unseen.run(args.modus, sizes, reps, args.pruefungen.split(","), args.faltungen, args.seeds, args.epochen)
+        if not args.nur_rechnen:
+            unseen.report(args.modus, sizes, reps)
     else:
         from vidlearn.understand.train import cross_validate
 

@@ -52,3 +52,32 @@ class UnderstandNet(nn.Module):
         c = ctx.transpose(1, 2)[:, :, None].expand(-1, -1, eo.shape[2], -1)
         obj = self.head_obj(torch.cat([eo, c], -1))[..., 0]
         return hold, obj
+
+
+class LongAttention(nn.Module):
+    """Zeitliche Aufmerksamkeit statt Faltung (Transformer). Lage nur relativ (Abzug je Bild Abstand, je Kopf anders stark),
+    damit Clips länger als der Trainingsausschnitt sein dürfen."""
+
+    def __init__(self, d: int, layers: int, heads: int, p: float):
+        super().__init__()
+        self.heads = heads
+        layer = nn.TransformerEncoderLayer(d, heads, 2 * d, p, batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.register_buffer("slope", torch.tensor([0.5 / 4**i for i in range(heads)]))  # Reichweite ~0,2 … 13 s
+
+    def forward(self, x):  # B d T
+        i = torch.arange(x.shape[2], device=x.device)
+        bias = -(i[None] - i[:, None]).abs()[None] * self.slope[:, None, None]
+        return self.enc(x.transpose(1, 2), mask=bias.repeat(x.shape[0], 1, 1)).transpose(1, 2)
+
+
+DEEP = (1, 2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 1)
+SIZES = {"klein": dict(d=24), "standard": dict(d=48), "gross": dict(d=96), "sehr_gross": dict(d=192),
+         "tief": dict(d=96, dils=DEEP), "transformer": dict(d=128)}  # fmt: skip
+
+
+def make_net(size: str, f_hand: int, f_obj: int) -> UnderstandNet:
+    net = UnderstandNet(f_hand, f_obj, **SIZES[size])
+    if size == "transformer":
+        net.tcn = LongAttention(SIZES[size]["d"], layers=4, heads=4, p=0.2)
+    return net
