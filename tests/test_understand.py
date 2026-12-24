@@ -83,6 +83,33 @@ def test_understand_net_shapes():
     assert torch.isfinite(lh).all() and torch.isfinite(lo).all()
 
 
+def test_all_net_sizes_run_on_longer_clips():
+    torch = pytest.importorskip("torch")
+    from vidlearn.understand.model import SIZES, make_net
+
+    n_par = {}
+    for size in SIZES:
+        net = make_net(size, 10, 6).eval()
+        m = torch.ones(1, 300, 4, dtype=torch.bool)
+        lh, lo = net(torch.randn(1, 300, 10), torch.randn(1, 300, 4, 6), m)
+        assert lh.shape == (1, 300) and lo.shape == (1, 300, 4) and torch.isfinite(lh).all()
+        n_par[size] = sum(p.numel() for p in net.parameters())
+    assert n_par["klein"] < n_par["standard"] < n_par["gross"] < n_par["sehr_gross"]
+
+
+def test_open_steps_are_neither_missing_nor_extra():
+    """Fehlende Zeit in der Annotation (weggeschnitten / nach dem Clip): Schritt darf erkannt sein, muss aber nicht."""
+    from vidlearn.understand.train import score
+
+    ann = [(None, 0.3), (2.0, 4.0), (8.0, None)]
+    a = score(ann, [[2.1, 4.1]])
+    b = score(ann, [[0.0, 0.4], [2.1, 4.1], [8.2, 9.9]])
+    for s in (a, b):
+        assert s["n"] == 1 and s["det"] == 1 and s["extra"] == 0 and s["count_ok"] and s["timing_ok"]
+    c = score(ann, [[2.1, 4.1], [5.0, 6.0]])
+    assert c["extra"] == 1 and not c["count_ok"]
+
+
 def _reloc_feat(moved: bool, cut: float | None = None):
     """10-Hz-Raster, 10 s; Spur 0 ruht bei x=100 bis 3 s, Spur 1 ab 6 s bei x=400 (verschoben) bzw. wieder bei 100."""
     from vidlearn.understand.tracklets import Tracklet

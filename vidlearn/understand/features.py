@@ -210,6 +210,7 @@ def labels(feat: dict, ann_steps: list[tuple[float, float]], carries: list | Non
     from vidlearn.understand.tracklets import _iou
 
     t, ids, tracks = feat["t"], feat["ids"], feat["tracks"]
+    ann_steps = [(t[0] if g is None else g, t[-1] + 0.1 if r is None else r) for g, r in ann_steps]  # offene Schritte
     y_hold = np.zeros(len(t), np.float32)
     for g, r in ann_steps:
         y_hold[(t >= g) & (t < r)] = 1

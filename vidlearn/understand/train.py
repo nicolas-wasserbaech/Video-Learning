@@ -25,7 +25,7 @@ N_APP = 16  # Aussehen: so viele PCA-Komponenten der DINOv2-Einbettung je Spur
 CROP = 240  # Trainingsausschnitt [Bilder à 0,1 s]
 GRID = {"switch": [2.0, 4.0, 8.0, 16.0, 32.0, 64.0], "min_carry": [0.5, 1.0, 1.5], "min_gap": [0.3]}
 RULE_DIRS = {"mit": {"train": "data/from_video", "test": "data/from_video_test", "setb": "data/from_video_setb"},
-             "ohne": {s: f"data/eval_ohne_labels/{s}" for s in ("train", "test", "setb")}}  # fmt: skip
+             "ohne": {s: f"data/eval_ow_ohne/{s}" for s in ("train", "test", "setb")}}  # fmt: skip
 OE_DIRS = {"mit": {s: f"data/eval_oe_mit/{s}" for s in ("train", "test", "setb")},
            "ohne": {s: f"data/eval_oe_ohne/{s}" for s in ("train", "test", "setb")}}  # fmt: skip
 
@@ -110,56 +110,130 @@ def _prep(c, pca, st):
 
 
 # ------------------------------------------------------------------------------------------------ Training
-def train_model(clips: list[dict], epochs: int, seed: int, dev: str):
+def train_model(clips: list[dict], epochs: int, seed: int, dev: str, size: str = "standard"):
+    return train_many([(clips, seed)], epochs, dev, size)[0]
+
+
+# Netze je Stapel (je ≤ 2,5 GB Grafikspeicher; größere Stapel sind je Netz kaum schneller)
+STACK = {"klein": 20, "standard": 20, "gross": 12, "sehr_gross": 7, "transformer": 5}
+
+
+def train_many(jobs: list[tuple[list[dict], int]], epochs: int, dev: str, size: str = "standard") -> list[tuple]:
+    """Viele unabhängige Netze gleichzeitig trainieren, je Auftrag (Trainingsclips, Seed) → (Netz, PCA, Normierung).
+
+    Ein Netz allein lastet die GPU nicht aus: fast die ganze Zeit kostet das Anstoßen der kleinen Rechenschritte. Deshalb
+    rechnen Netze mit gleich vielen Schritten je Epoche als Stapel (torch.func.vmap); jedes hat eigene Startgewichte,
+    Reihenfolge, Ausschnitte und Rauschen, AdamW wirkt je Gewicht – die Netze beeinflussen sich nicht."""
+    import gc
+
+    import torch
+
+    if dev == "cuda":
+        torch.cuda.set_per_process_memory_fraction(0.8)  # lieber abbrechen als unbemerkt auslagern
+    out: list = [None] * len(jobs)
+    groups: dict[int, list[int]] = {}
+    for j, (clips, _) in enumerate(jobs):
+        groups.setdefault(-(-len(clips) // 8), []).append(j)
+    n_max = STACK.get(size, 4)
+    for n_batch, js in groups.items():
+        for k in range(0, len(js), n_max):
+            part = js[k : k + n_max]
+            if dev == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
+            for j, r in zip(part, _train_stack([jobs[j] for j in part], n_batch, epochs, dev, size)):
+                out[j] = r
+    return out
+
+
+def _train_stack(jobs, n_batch: int, epochs: int, dev: str, size: str) -> list[tuple]:
+    import copy
+
     import torch
     import torch.nn as nn
+    from torch.func import functional_call, grad, stack_module_state, vmap
+    from torch.nn.attention import SDPBackend, sdpa_kernel
 
-    from vidlearn.understand.model import UnderstandNet
+    from vidlearn.understand.model import make_net
 
-    torch.manual_seed(seed)
-    rng = np.random.default_rng(seed)
-    pca = _pca(clips)
-    st = _norm(clips, pca)
-    data = [_prep(c, pca, st) for c in clips]
-    yh = [torch.tensor(c["lab"]["y_hold"]) for c in clips]
-    yo = [torch.tensor(c["lab"]["y_obj"]) for c in clips]
-    wc = [float(c.get("w", 1.0)) for c in clips]
-    net = UnderstandNet(data[0][0].shape[1], data[0][1].shape[2]).to(dev)
-    opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=1e-2)
-    bce = nn.BCEWithLogitsLoss(reduction="none")
+    # Trainingsmengen (mehrere Seeds teilen sich eine): Clips normiert, auf gleiche Länge aufgefüllt, auf dem Gerät
+    sets: dict[int, int] = {}
+    prep, per_set = [], []
+    for clips, _ in jobs:
+        if id(clips) not in sets:
+            sets[id(clips)] = len(prep)
+            pca = _pca(clips)
+            st = _norm(clips, pca)
+            per_set.append((clips, pca, st))
+            prep.append([(*_prep(c, pca, st), torch.tensor(c["lab"]["y_hold"]), torch.tensor(c["lab"]["y_obj"])) for c in clips])
+    N, T = max(len(p) for p in prep), max(CROP, max(len(d[0]) for p in prep for d in p))
+    full = []
+    for k, fill in enumerate((0, 0, 0, -1, -1)):
+        x0 = prep[0][0][k]
+        buf = torch.full((len(prep), N, T, *x0.shape[1:]), fill, dtype=x0.dtype)
+        for i, p in enumerate(prep):
+            for n, d in enumerate(p):
+                buf[i, n, : len(d[k])] = d[k]
+        full.append(buf.to(dev))
+    del prep
+    which = np.array([sets[id(clips)] for clips, _ in jobs])
+    lens = [np.array([len(c["lab"]["y_hold"]) for c in clips]) for clips, _ in jobs]
+    wc = [np.array([float(c.get("w", 1.0)) for c in clips]) for clips, _ in jobs]
+
+    nets, rngs = [], []
+    for clips, seed in jobs:
+        torch.manual_seed(seed)
+        nets.append(make_net(size, full[0].shape[-1], full[1].shape[-1]).to(dev).train())
+        rngs.append(np.random.default_rng(seed))
+    params, buffers = stack_module_state(nets)
+    params = {k: v.detach().requires_grad_() for k, v in params.items()}
+    base = copy.deepcopy(nets[0])
+    opt = torch.optim.AdamW(params.values(), 2e-3, weight_decay=1e-2)
+
+    def loss_fn(p, b, h, o, m, yh, yo, w):
+        lh, lo = functional_call(base, (p, b), (h, o, m))
+        wh = (yh >= 0) * w[:, None]
+        wo = ((yo >= 0) & m) * w[:, None, None]
+        bce = nn.functional.binary_cross_entropy_with_logits
+        a = (bce(lh, yh.clamp(min=0), reduction="none") * wh).sum() / wh.sum().clamp(min=1e-6)
+        c = (bce(lo, yo.clamp(min=0), reduction="none") * wo).sum() / wo.sum().clamp(min=1e-6)
+        return a + 0.5 * c
+
+    step = vmap(grad(loss_fn), randomness="different")
+    ar = torch.arange(CROP, device=dev)
+    J = len(jobs)
     for _ in range(epochs):
-        order = rng.permutation(len(clips))
-        for b0 in range(0, len(order), 8):
-            hb, ob, mb, yhb, yob, wb = [], [], [], [], [], []
-            for i in order[b0 : b0 + 8]:
-                wb.append(wc[i])
-                H, O, m = data[i]
-                T = H.shape[0]
-                L = min(CROP, T)
-                s = int(rng.integers(0, T - L + 1))
-                pad = CROP - L
-                h = H[s : s + L].clone() + 0.05 * torch.randn(L, H.shape[1])
-                if rng.random() < 0.3:  # Handausfälle nachahmen
-                    a = int(rng.integers(0, L)); h[a : a + int(rng.integers(3, 15))] = 0  # fmt: skip
-                hb.append(nn.functional.pad(h, (0, 0, 0, pad)))
-                ob.append(nn.functional.pad(O[s : s + L], (0, 0, 0, 0, 0, pad)))
-                mb.append(nn.functional.pad(m[s : s + L], (0, 0, 0, pad)))
-                yhb.append(nn.functional.pad(yh[i][s : s + L], (0, pad), value=-1))
-                yob.append(nn.functional.pad(yo[i][s : s + L], (0, 0, 0, pad), value=-1))
-            hb, ob, mb = torch.stack(hb).to(dev), torch.stack(ob).to(dev), torch.stack(mb).to(dev)
-            yhb, yob = torch.stack(yhb).to(dev), torch.stack(yob).to(dev)
-            wb = torch.tensor(wb, device=dev)
-            lh, lo = net(hb, ob, mb)
-            mh = yhb >= 0
-            mo = (yob >= 0) & mb
-            wh = wb[:, None].expand_as(yhb)[mh]
-            loss = (bce(lh[mh], yhb[mh]) * wh).sum() / wh.sum().clamp(min=1e-6)
-            if mo.any():
-                wo = wb[:, None, None].expand_as(yob)[mo]
-                loss = loss + 0.5 * (bce(lo[mo], yob[mo]) * wo).sum() / wo.sum().clamp(min=1e-6)
-            opt.zero_grad(); loss.backward(); opt.step()  # fmt: skip
-    net.eval()
-    return net, pca, st
+        orders = [r.permutation(len(x)) for r, x in zip(rngs, lens)]
+        for b in range(n_batch):
+            I = np.zeros((6, J, 8), np.int64)  # Clip, Start, Länge, Ausfallbeginn, Ausfalldauer, Trainingsmenge
+            W = np.zeros((J, 8), np.float32)  # aufgefüllte Plätze haben Gewicht 0
+            for j, r in enumerate(rngs):
+                ii = orders[j][b * 8 : b * 8 + 8]
+                L = np.minimum(CROP, lens[j][ii])
+                drop = np.where(r.random(len(ii)) < 0.3, r.integers(0, L), 10 * CROP)  # Handausfälle nachahmen
+                I[:5, j, : len(ii)] = ii, r.integers(0, lens[j][ii] - L + 1), L, drop, r.integers(3, 15, len(ii))
+                I[5, j] = which[j]
+                W[j, : len(ii)] = wc[j][ii]
+            i_, s_, L_, a_, n_, q_ = torch.tensor(I, device=dev)[..., None]
+            ok = ar < L_
+            tt = torch.where(ok, s_ + ar, 0)
+            h, o, m, yh, yo = (x[q_, i_, tt] for x in full)
+            h = (h + 0.05 * torch.randn_like(h)) * (ok & ~((ar >= a_) & (ar < a_ + n_)))[..., None]
+            yh, yo = torch.where(ok, yh, -1.0), torch.where(ok[..., None], yo, -1.0)
+            with sdpa_kernel(SDPBackend.MATH):  # die schnelle Aufmerksamkeit gibt es nicht im Stapel
+                # ohne detach zeichnet torch einen äußeren Rechenweg auf, der sich über v.grad selbst festhält: je Aufruf
+                # blieben ~0,7 GB Grafikspeicher dauerhaft belegt
+                g = step({k: v.detach() for k, v in params.items()}, buffers, h, o * ok[..., None, None], m & ok[..., None], yh, yo, torch.tensor(W, device=dev))
+            for k, v in params.items():
+                v.grad = g[k]
+            opt.step()
+    res = []
+    with torch.no_grad():
+        for j, net in enumerate(nets):
+            for k, v in net.named_parameters():
+                v.copy_(params[k][j])
+            res.append((net.eval(), *per_set[which[j]][1:]))
+    return res
 
 
 def predict(models, c, dev):
@@ -182,8 +256,11 @@ def predict_seeds(models, c, dev) -> tuple[np.ndarray, np.ndarray]:
 
 # ------------------------------------------------------------------------------------------------ Bewertung
 def match(ann, det):
+    """Annotierte ↔ erkannte Schritte über die größte Zeitüberlappung; eine fehlende Zeit (Greifen vor bzw. Ablegen
+    nach dem Clip oder weggeschnitten) reicht bis zum Rand."""
     pairs = []
     for i, a in enumerate(ann):
+        a = (-1e6 if a[0] is None else a[0], 1e6 if a[1] is None else a[1])
         for j, d in enumerate(det):
             ov = min(a[1], d[1]) - max(a[0], d[0])
             if ov > 0:
@@ -196,9 +273,14 @@ def match(ann, det):
 
 
 def score(ann, det, teach=None, objs=None) -> dict:
+    """Wertung eines Clips. Offene Schritte (Greif- oder Ablegezeit fehlt in der Annotation) zählen weder als fehlend
+    noch als überzählig und haben keine Zeitfehler."""
     m = match(ann, det)
+    closed = [i for i, a in enumerate(ann) if a[0] is not None and a[1] is not None]
+    n_det = len(det) - sum(i in m for i in range(len(ann)) if i not in closed)
     eg, er, ob = [], [], []
-    for i, a in enumerate(ann):
+    for i in closed:
+        a = ann[i]
         if i in m:
             d = det[m[i]]
             eg.append(d[0] - a[0]); er.append(d[1] - a[1])  # fmt: skip
@@ -208,8 +290,8 @@ def score(ann, det, teach=None, objs=None) -> dict:
                 ob.append(objs[m[i]][1] == teach[i][3])
         else:
             eg.append(np.inf); er.append(np.inf)  # fmt: skip
-    count_ok = len(ann) == len(det)
-    return dict(n=len(ann), det=len(det), count_ok=count_ok, extra=len(det) - len(m), eg=eg, er=er, obj=ob,
+    count_ok = len(closed) == n_det
+    return dict(n=len(closed), det=n_det, count_ok=count_ok, extra=len(det) - len(m), eg=eg, er=er, obj=ob,
                 timing_ok=count_ok and all(abs(x) <= 1.0 for x in eg + er))  # fmt: skip
 
 

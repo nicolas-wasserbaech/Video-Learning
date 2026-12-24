@@ -31,7 +31,8 @@ REMARK_NAMES = ("besonderheiten", "besonderheit", "bemerkung", "anmerkung", "not
 
 def parse_goal(text) -> str | None:
     """'frei' → free, 'neben Maus' / 'vor bzw. neben X' → next_to, 'auf blauer Würfel' → on; leer → None.
-    Lageangaben wie vor/hinter/links/rechts zählen als "neben" (die TaskSpec kennt nur frei / neben / auf)."""
+    Lageangaben wie vor/hinter/links/rechts zählen als "neben", "in X" (Steckzylinder in der Fassung) als "auf" (die
+    TaskSpec kennt nur frei / neben / auf)."""
     s = str(text or "").strip().lower()
     if not s:
         return None
@@ -40,9 +41,9 @@ def parse_goal(text) -> str | None:
         return "free"
     if first in ("neben", "next", "next_to", "bei", "an", "vor", "hinter", "links", "rechts", "beside", "near"):
         return "next_to"
-    if first in ("auf", "on", "oben"):
+    if first in ("auf", "on", "oben", "in", "into"):
         return "on"
-    raise ValueError(f"Zielrelation nicht lesbar: {text!r} (erwartet: frei | neben <Objekt> | auf <Objekt>)")
+    raise ValueError(f"Zielrelation nicht lesbar: {text!r} (erwartet: frei | neben <Objekt> | auf/in <Objekt>)")
 
 
 def parse_goals(text) -> set[str] | None:
@@ -84,6 +85,17 @@ REF_TERMS = {
     "würfel": ("cube", "rubik"),
     "rubics cube": ("cube", "rubik"),
     "rubik": ("cube", "rubik"),
+    "cube": ("cube", "block"),  # ab hier YouTube-Clips; Farben und Größen werden nicht geprüft
+    "scheibe": ("disc", "disk", "ring"),
+    "zylinder": ("cylinder",),
+    "quader": ("cuboid", "block", "brick"),
+    "stein": ("stone", "rock", "pebble"),
+    "dose": ("can", "tin"),
+    "socket": ("socket", "holder", "cylinder block"),
+    "feuerwehrauto": ("fire truck", "firetruck", "fire engine", "truck"),
+    "erdbeere": ("strawberry",),
+    "schiff": ("ship", "boat"),
+    "bär": ("bear",),
 }
 
 

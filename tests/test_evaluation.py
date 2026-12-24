@@ -65,6 +65,8 @@ def test_reference_object_is_rated_by_annotated_name():
     assert ref_matches("blauer würfel", "blue rubik's cube") and not ref_matches("bunter würfel", "blue rubik's cube")
     assert ref_matches("bunter würfel", "toy cube") and ref_matches("computermaus", "computer mouse")
     assert ref_matches("teekanne", "teapot") is None
+    assert annotated_refs("in socket") == [("on", "socket")]  # Steckzylinder in der Fassung zählt als "auf"
+    assert ref_matches("socket", "wooden socket") and ref_matches("dunkelblauen stein", "dark blue stone")
 
     def row(goal, ref, det="next_to"):
         return EvalRow("x", Annotation("x", 1.0, 2.0, None, goal), 1.0, 2.0, True, goal_detected=det, ref_detected=ref)

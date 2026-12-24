@@ -9,7 +9,7 @@
   <Author>Nicolas Wasserbäch</Author>
   <LastAuthor>Nicolas Wasserbäch</LastAuthor>
   <Created>2026-12-21T17:36:51Z</Created>
-  <LastSaved>2026-12-23T17:29:23Z</LastSaved>
+  <LastSaved>2026-12-23T17:57:30Z</LastSaved>
   <Version>16.00</Version>
  </DocumentProperties>
  <OfficeDocumentSettings xmlns="urn:schemas-microsoft-com:office:office">
@@ -59,7 +59,7 @@
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT1_rosa_turm</Data></Cell>
     <Cell><Data ss:Type="String">00:06.78 / 00:18.94 / 00:29.60 / 00:39.83 / 00:48.69 / 00:54.76</Data></Cell>
-    <Cell><Data ss:Type="String">00:11.40 / 00:23.13 / 00:33.98 / 00:43.45 / 00:52.50</Data></Cell>
+    <Cell><Data ss:Type="String">00:11.40 / 00:23.13 / 00:33.98 / 00:43.45 / 00:52.50 /</Data></Cell>
     <Cell><Data ss:Type="String">pink cube</Data></Cell>
     <Cell><Data ss:Type="String">auf pink cube / auf pink cube / auf pink cube / auf pink cube / auf pink cube</Data></Cell>
     <Cell><Data ss:Type="Number">0</Data></Cell>
@@ -75,7 +75,7 @@
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT4_rosa_turm</Data></Cell>
-    <Cell><Data ss:Type="String">00:00:29 / 00:18.95 / 00:29.96 / 00:42.52 / 00:53.88</Data></Cell>
+    <Cell><Data ss:Type="String">00:00.29 / 00:18.95 / 00:29.96 / 00:42.52 / 00:53.88</Data></Cell>
     <Cell><Data ss:Type="String">00:12.52 / 00:25.44 / 00:36.44 / 00:47.49 / 00:57.49</Data></Cell>
     <Cell><Data ss:Type="String">pink cube</Data></Cell>
     <Cell><Data ss:Type="String">auf pink cube / auf pink cube / auf pink cube / auf pink cube / auf pink cube</Data></Cell>
@@ -103,7 +103,7 @@
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT10_hanoi</Data></Cell>
     <Cell><Data ss:Type="String">00:05.36 / 00:08.08 / 00:11.33 / 00:14.66 / 00:17.97 / 00:20.77 / 00:24.00 / 00:27.31 / 00:31.41 / 00:34.73 / 00:37.94 / 00:41.25 / 00:44.48 / 00:47.00 / 00:49.85 / 00:52.90 / 00:56.25 / 00:59.13</Data></Cell>
-    <Cell><Data ss:Type="String">00:07.00 / 00:10.49 / 00:13.59 / 00:16.99 / 00:19.87 / 00:23.15 / 00:25.93 / 00:30.15 / 00:33.70 / 00:36.74 / 00:40.35 / 00:43.54 / 00:46.22 / 00:49.22 / 00:52.05 / 00:55.12 / 00:58.19</Data></Cell>
+    <Cell><Data ss:Type="String">00:07.00 / 00:10.49 / 00:13.59 / 00:16.99 / 00:19.87 / 00:23.15 / 00:25.93 / 00:30.15 / 00:33.70 / 00:36.74 / 00:40.35 / 00:43.54 / 00:46.22 / 00:49.22 / 00:52.05 / 00:55.12 / 00:58.19 /</Data></Cell>
     <Cell><Data ss:Type="String">beige disc / brown disc</Data></Cell>
     <Cell><Data ss:Type="String">frei / frei / auf braune Scheibe / frei / auf braune Scheibe / auf beige Scheibe / auf braune Scheibe / frei / auf braune Scheibe / auf beige Scheibe / auf braune Scheibe / auf braune Scheibe / frei / auf beige Scheibe / auf braune Scheibe / frei / auf braune Scheibe</Data></Cell>
     <Cell><Data ss:Type="Number">0</Data></Cell>
@@ -111,7 +111,7 @@
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT12_braune_treppe</Data></Cell>
-    <Cell><Data ss:Type="String">00:06.97 / 00:15.05 / 00.23.32 / 00:27.78 / 00:35.95 / 00:42.06 / 00:51.27 / 00:57.23</Data></Cell>
+    <Cell><Data ss:Type="String">00:06.97 / 00:15.05 / 00:23.32 / 00:27.78 / 00:35.95 / 00:42.06 / 00:51.27 / 00:57.23</Data></Cell>
     <Cell><Data ss:Type="String">00:10.07 / 00:19.41 / 00:24.56 / 00:29.30 / 00:37.96 / 00:46.83 / 00:55.10 / 01:00.00</Data></Cell>
     <Cell><Data ss:Type="String">brown cuboid</Data></Cell>
     <Cell><Data ss:Type="String">neben braunen Quader / neben braunen Quader / frei / neben braunen Quader / neben braunen Quader / neben braunen Quader / neben braunen Quader / neben braunen Quader</Data></Cell>
@@ -130,7 +130,7 @@
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT15_quarto</Data></Cell>
     <Cell><Data ss:Type="String">00:00.99 / 00:03.33 / 00:04.49 / 00:13.87 / 00:16.11 / 00:27.86 / 00:32.55 / 00:36.22 / 00:37.65 / 00:45.23 / 00:50.18 / 00:54.60 / 00:58.98</Data></Cell>
-    <Cell><Data ss:Type="String">00:02.30 / 00:04.20 / 00:05.37 / 00:15.41 / 00:18.24 / 00:29.45 / 00:36.22 / 00:37.27  /  00:38.98 / 00:49.99 / 00:51.61 / 00:55.92</Data></Cell>
+    <Cell><Data ss:Type="String">00:02.30 / 00:04.20 / 00:05.37 / 00:15.41 / 00:18.24 / 00:29.45 / 00:36.22 / 00:37.27  /  00:38.98 / 00:49.99 / 00:51.61 / 00:55.92 /</Data></Cell>
     <Cell><Data ss:Type="String">beige cylinder / brown cylinder / beige cuboid / brown cuboid</Data></Cell>
     <Cell><Data ss:Type="String">frei / neben beigen Zylinder / neben braunen Quader / frei / neben beigen Zylinder / frei / frei / neben beigen Quader / neben beigen Quader / neben braunen Quader / neben beigen Zylinder / frei</Data></Cell>
     <Cell><Data ss:Type="Number">0</Data></Cell>
@@ -138,8 +138,8 @@
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT17_quarto</Data></Cell>
-    <Cell><Data ss:Type="String">00:03.79 / 00:26.66</Data></Cell>
-    <Cell><Data ss:Type="String">00:00.28 / 00:05.33</Data></Cell>
+    <Cell><Data ss:Type="String">/ 00:03.79 / 00:26.66</Data></Cell>
+    <Cell><Data ss:Type="String">00:00.28 / 00:05.33 /</Data></Cell>
     <Cell><Data ss:Type="String">yellow cylinder / yellow cuboid / brown cylinder / brown cuboid</Data></Cell>
     <Cell><Data ss:Type="String">neben gelben Quader / neben braunen Quader / neben braunen Zylinder</Data></Cell>
     <Cell><Data ss:Type="Number">3</Data></Cell>
@@ -147,10 +147,10 @@
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT23_jebsen</Data></Cell>
-    <Cell><Data ss:Type="String">00:00.00 / 00:05.67 / 00:08.27 / 00:10.06 / 00:11.86 / 00:15.12 / 00:22.97 / 00:24.32 / 00:26.71 / 00:32.94 / 00:33.78 / 00:34.32 / 00:35.19 / 00:35.72 / 00:41.81 / 00:43.91 / 00:44.58 / 00:47.19 / 00:49.15 / 00:56.14 / 00:58.15</Data></Cell>
-    <Cell><Data ss:Type="String">00:05.18 / 00:07.15 / 00:09.21 / 00:11.00 / 00:13.40 / 00:23.63 / 00:26.34 / 00:28.17 / 00:33.35 / 00:34.10 / 00:34.78 / 00:35.42 / 00:36.00 / 00:43.41 / 00:46.30 / 00:48.13 / 00:54.07 / 00:55.18 / 00:57.32</Data></Cell>
+    <Cell><Data ss:Type="String">00:00.00 / 00:05.67 / 00:08.27 / 00:10.06 / 00:11.86 / 00:22.97 / 00:24.32 / 00:26.71 / 00:32.94 / 00:33.78 / 00:34.32 / 00:35.19 / 00:35.72 / 00:41.81 / 00:43.91 / 00:44.58 / 00:47.19 / 00:49.15 / 00:56.14 / 00:58.15</Data></Cell>
+    <Cell><Data ss:Type="String">00:05.18 / 00:07.15 / 00:09.21 / 00:11.00 / 00:13.40 / 00:23.63 / 00:26.34 / 00:28.17 / 00:33.35 / 00:34.10 / 00:34.78 / 00:35.42 / 00:36.00 / 00:43.41 / 00:46.30 / 00:48.13 / 00:54.07 / 00:55.18 / 00:57.32 /</Data></Cell>
     <Cell><Data ss:Type="String">silver cans / paper booklet, sheet of paper</Data></Cell>
-    <Cell><Data ss:Type="String">frei / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose / frei / neben silberne Dose / neben silberne Dose / frei neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose / frei / frei / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose</Data></Cell>
+    <Cell><Data ss:Type="String">frei / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose / frei / neben silberne Dose / neben silberne Dose / frei / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose / frei / frei / neben silberne Dose / neben silberne Dose / neben silberne Dose / neben silberne Dose</Data></Cell>
     <Cell ss:Index="7"><Data ss:Type="String">Gegenstände werden außerhalb der Kameraperspektive gegriffen</Data></Cell>
    </Row>
    <Row ss:AutoFitHeight="0">
@@ -163,10 +163,10 @@
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT27_steine_sortieren</Data></Cell>
-    <Cell><Data ss:Type="String">00:00.56 / 00:02.58 / 00:05.54 / 00:09.66 / 00:14.05 / 00:21.92 / 00:24.72 / 00:30.41 / 00:34.03 / 00:37.89 / 00:41.58 / 00:44.34 / 00:46.74 / 00:50.09</Data></Cell>
-    <Cell><Data ss:Type="String">00:01.75 / 00:04.60 / 00:07.02 / 00:11.18 / 00:15.99 / 00:23.99 / 00:26.52 / 00:32.64 / 00:36.79 / 00:39.58 / 00:43.25 / 00:45.09 / 00:48.63 / 00:51.51</Data></Cell>
+    <Cell><Data ss:Type="String">00:00.56 / 00:02.58 / 00:05.54 / 00:09.66 / 00:14.05 / 00:21.92 / 00:24.72 / 00:30.41 / 00:34.03 / 00:37.89 / 00:41.58 / 00:44.34 / 00:46.74 / 00:50.09 / 00:56.25</Data></Cell>
+    <Cell><Data ss:Type="String">00:01.75 / 00:04.60 / 00:07.02 / 00:11.18 / 00:15.99 / 00:23.99 / 00:26.52 / 00:32.64 / 00:36.79 / 00:39.58 / 00:43.25 / 00:45.09 / 00:48.63 / 00:51.51 /</Data></Cell>
     <Cell><Data ss:Type="String">yellow stone / dark blue stone / light blue stone / orange stone / green stone / red stone</Data></Cell>
-    <Cell><Data ss:Type="String">frei / frei / frei / neben blauen Stein / neben blauen Stein / frei / neben grünen Stein / frei / neben dunkelblauen Stein / neben dunkelblauen Stein / neben orangenen Stein / neben gelben Stein / neben gelben Stein</Data></Cell>
+    <Cell><Data ss:Type="String">frei / frei / frei / neben blauen Stein / neben blauen Stein / frei / neben grünen Stein / frei / neben dunkelblauen Stein / neben dunkelblauen Stein / neben orangenen Stein / neben gelben Stein / neben gelben Stein / </Data></Cell>
    </Row>
    <Row ss:AutoFitHeight="0">
     <Cell><Data ss:Type="String">YT28_steckzylinder</Data></Cell>
@@ -194,12 +194,12 @@
    </PageSetup>
    <Unsynced/>
    <Selected/>
-   <LeftColumnVisible>2</LeftColumnVisible>
+   <LeftColumnVisible>1</LeftColumnVisible>
    <Panes>
     <Pane>
      <Number>3</Number>
-     <ActiveRow>15</ActiveRow>
-     <ActiveCol>6</ActiveCol>
+     <ActiveRow>13</ActiveRow>
+     <ActiveCol>4</ActiveCol>
     </Pane>
    </Panes>
    <ProtectObjects>False</ProtectObjects>
