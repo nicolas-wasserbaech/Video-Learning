@@ -260,22 +260,23 @@ def _krun(job: dict) -> dict:
 
 
 def build_skill_dataset(out: str | Path, video_paths, episodes: int = 2400, seed0: int = 0, workers: int | None = None,
-                        variants: int = VARIANTS, progress: bool = True, step_paths=()) -> Path:  # fmt: skip
+                        variants: int = VARIANTS, progress: bool = True, step_paths=(), skip_steps=()) -> Path:  # fmt: skip
     """Fähigkeitsdatensatz aus Videobahnen erzeugen und speichern (Format wie dataset.save_dataset). step_paths:
-    Mehrschritt-Videobahnen, deren einzelne Schritte zusätzliche Quellen werden (datagen.load_step_sources)."""
-    sources, steps = skill_sources(video_paths, step_paths, progress)
+    Mehrschritt-Videobahnen, deren einzelne Schritte zusätzliche Quellen werden (datagen.load_step_sources), ohne die in
+    skip_steps (nicht verstanden, datagen.understood_only)."""
+    sources, steps = skill_sources(video_paths, step_paths, progress, skip_steps)
     jobs = [{**j, "variants": int(variants)} for j in make_skill_jobs(episodes, len(sources), seed0)]
     t0 = time.time()
     res = run_skill_jobs(sources, jobs, workers, progress)
     meta = {"kind": "skill", "videos": [n for n, _ in video_paths], "step_sources": [s.name for s in steps],
-            "time_s": time.time() - t0}
+            **({"skip_steps": sorted(skip_steps)} if skip_steps else {}), "time_s": time.time() - t0}
     return _save_skill_episodes(out, res, meta)
 
 
-def skill_sources(video_paths, step_paths=(), progress: bool = True) -> tuple[list, list]:
+def skill_sources(video_paths, step_paths=(), progress: bool = True, skip_steps=()) -> tuple[list, list]:
     """Bewegungsquellen der Fähigkeitsdaten: Einzelschritt-Videobahnen + Schritte der Mehrschritt-Videos.
     Gibt (alle Quellen, nur die Schritt-Quellen) zurück."""
-    steps = load_step_sources(step_paths, verbose=progress)
+    steps = load_step_sources(step_paths, verbose=progress, skip=skip_steps)
     return load_sources(video_paths) + steps, steps
 
 

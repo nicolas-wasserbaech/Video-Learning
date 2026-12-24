@@ -2,7 +2,8 @@
 
 - write_preview:    Quellvideo mit erkannten Landmarks, Greifpunkt (grün = offen, rot = geschlossen), Objektbox
                     (gelb = liegt, rot = gegriffen) und Messwerten
-- write_comparison: Quellvideo (links) und Simulation (rechts) zeitlich synchron nebeneinander
+- write_comparison: Quellvideo (links) und Simulation (rechts) zeitlich synchron nebeneinander; mit TaskSpec rechts daneben
+                    eine Tafel mit den verstandenen Schritten in Worten (der laufende Schritt ist hervorgehoben)
 Bei synthetischen Tracks (kein Video) wird auf einen neutralen Hintergrund gezeichnet.
 """
 
@@ -14,12 +15,17 @@ import cv2
 import numpy as np
 
 from vidlearn.sim.rollout import save_video
+from vidlearn.task.language import StepText, step_texts
+from vidlearn.task.spec import TaskSpec
 from vidlearn.video.hands import HAND_CONNECTIONS, INDEX_TIP, THUMB_TIP, HandTrack, iter_frames
 from vidlearn.video.objects import ObjectTrack
 from vidlearn.video.retarget import RetargetResult
 
 OPEN_RGB, CLOSED_RGB = (40, 220, 80), (235, 50, 50)
 MAX_WIDTH = 960
+PANEL_WIDTH = 440  # Tafel mit den verstandenen Schritten [px] bei 480 px Bildhöhe
+PANEL_BG, PANEL_NOW = (28, 30, 34), (52, 60, 76)
+STATUS_RGB = {"erledigt": (110, 200, 130), "läuft": (255, 190, 70), "kommt noch": (140, 145, 155)}
 
 
 def _resize(img: np.ndarray, width: int | None = None, height: int | None = None) -> np.ndarray:
@@ -106,6 +112,61 @@ def write_preview(
     return save_video(frames, out, fps=fps)
 
 
+def _wrap(text: str, width: int, scale: float) -> list[str]:
+    """Zeilenumbruch an Leerzeichen, sodass jede Zeile höchstens width Pixel breit ist."""
+    lines = [""]
+    for word in text.split():
+        new = f"{lines[-1]} {word}".strip()
+        if lines[-1] and cv2.getTextSize(new, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0] > width:
+            lines.append(word)
+        else:
+            lines[-1] = new
+    return lines
+
+
+def step_panel(steps: list[StepText], t: float, height: int) -> np.ndarray:
+    """Tafel mit den verstandenen Schritten zur Videozeit t; passt nicht alles hinein, wird die Schrift kleiner und zuletzt
+    nur der Ausschnitt um den laufenden (sonst nächsten) Schritt gezeigt."""
+    k = height / 480
+    width, pad = int(round(PANEL_WIDTH * k)), max(int(14 * k), 2)
+    img = np.full((height, width, 3), PANEL_BG, np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+
+    def put(text, x, y, scale, color):
+        cv2.putText(img, text, (x, y), font, scale, color, 1, cv2.LINE_AA)
+
+    put("Verstandene Schritte", pad, int(30 * k), 0.68 * k, (255, 255, 255))
+    put("automatisch aus dem Video erkannt", pad, int(50 * k), 0.42 * k, STATUS_RGB["kommt noch"])
+    top, room = int(64 * k), height - int(64 * k) - pad
+    if not steps:
+        put("Kein vollständiger Schritt erkannt.", pad, top + int(20 * k), 0.5 * k, (255, 255, 255))
+        return img
+    status = [s.status(t) for s in steps]
+    for scale in (0.54 * k, 0.48 * k, 0.42 * k):
+        row, gap = scale * 36, scale * 26
+        blocks = [_wrap(f"{s.number}. {s.text}", width - 3 * pad, scale) for s in steps]
+        heights = [int(row * (len(b) + 1) + gap) for b in blocks]
+        if sum(heights) <= room:
+            break
+    first = 0
+    now = next((i for i, x in enumerate(status) if x != "erledigt"), len(steps) - 1)
+    while first < now and sum(heights[first:]) > room:  # Schritte davor ausblenden, bis der Rest passt
+        first += 1
+    y = top
+    for i in range(first, len(steps)):
+        if y + heights[i] > height and i > now:
+            break
+        color = STATUS_RGB[status[i]]
+        if status[i] == "läuft":
+            cv2.rectangle(img, (0, y), (width, y + heights[i] - int(gap / 2)), PANEL_NOW, -1)
+        cv2.rectangle(img, (0, y), (max(int(5 * k), 1), y + heights[i] - int(gap / 2)), color, -1)
+        for j, line in enumerate(blocks[i]):
+            put(line, pad, int(y + row * (j + 0.85)), scale, (255, 255, 255) if status[i] == "läuft" else (195, 198, 205))
+        put(f"{steps[i].times}  ·  {status[i]}", pad, int(y + row * (len(blocks[i]) + 0.85)), scale * 0.88, color)
+        y += heights[i]
+    return img
+
+
 def write_comparison(
     track: HandTrack,
     res: RetargetResult,
@@ -114,8 +175,10 @@ def write_comparison(
     video: str | Path | None,
     fps: float,
     obj: ObjectTrack | None = None,
+    spec: TaskSpec | None = None,
 ) -> Path:
-    """sim_frames: gerenderte Frames je Steuerschritt (inkl. Haltephase am Ende)."""
+    """sim_frames: gerenderte Frames je Steuerschritt (inkl. Haltephase am Ende); spec: verstandene Schritte als Tafel."""
+    steps = step_texts(spec) if spec is not None else None
     src_time = res.trajectory.extras["source_time"]
     valid_src = src_time[np.isfinite(src_time)]
     t_first, t_last = (valid_src[0], valid_src[-1]) if len(valid_src) else (track.t[0], track.t[-1])
@@ -133,5 +196,5 @@ def write_comparison(
         right = sim.copy()
         phase = "Anfahrt" if k < len(src_time) and not np.isfinite(src_time[k]) and st == t_first else ""
         _text(right, ["Simulation" + (f" ({phase})" if phase else "")])
-        out_frames.append(np.hstack([left, right]))
+        out_frames.append(np.hstack([left, right] + ([step_panel(steps, st, h)] if steps is not None else [])))
     return save_video(out_frames, out, fps=fps)

@@ -16,6 +16,7 @@ import numpy as np
 
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import RolloutResult, run_trajectory
+from vidlearn.task.language import save_text
 from vidlearn.task.spec import TaskSpec, spec_from_result
 from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
 from vidlearn.video.detector import (DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available, flat_terms,
@@ -880,6 +881,7 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
         result.spec.meta.setdefault("notes", []).extend(notes)
         result.spec.save(out.with_name(f"{out.stem}_task.json"))
         print(f"Szene mit Bezugsobjekten: Simulation {'Erfolg' if result.sim.success else 'gescheitert'}")
+    save_text(result.spec, out.with_name(f"{out.stem}_schritte.txt"), video.stem)  # dieselben Schritte in Worten
     result.retarget.trajectory.save(out)  # Roboterbahn (Quelle für die Datenmaschine in Phase 3)
     return result
 

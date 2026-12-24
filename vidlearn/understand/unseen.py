@@ -5,6 +5,8 @@ Drei Prüfungen, je Netzgröße (model.SIZES) und Wiederholung (andere Faltungen
   fremd    alle 61 eigenen Clips → YouTube-Entwicklung (kein YouTube-Clip im Training)
   gemischt Faltungen über die YouTube-Clips: 61 eigene + übrige YouTube-Clips → ungesehene YouTube-Clips
 Der Vergleich fremd/gemischt sagt, was mehr vielfältige Daten bringen, der Vergleich der Größen, was mehr Parameter bringen.
+Dieselben Prüfungen gibt es für die Eingabe-Fassungen (inputs.py: Hände/Objekte, Zuschauer, Zurückspulen); Vergleich,
+Einigkeit als Lehrer und Sicherheitsurteil stehen in observers.py.
 Die YouTube-Testhälfte wird hier nie gelesen."""
 from __future__ import annotations
 
@@ -19,10 +21,12 @@ from vidlearn.understand.features import FEATURE_VERSION, labels
 from vidlearn.understand.train import (INNER_FOLDS, RULE_DIRS, _load, choose_params, predict, predict_seeds, rule_steps, score,
                                        train_many)  # fmt: skip
 from vidlearn.understand.uncertainty import auc
+from vidlearn.understand.watch import WATCH_VERSION
 
 YT_ANN = "YouTube_Videos/Annotations_dev.xml"
 YT_FEAT = Path("data/understand/youtube")
 YT_RULES = "data/from_video_youtube_dev"
+YT_RESERVE = "data/from_video_youtube_reserve"
 CHECKS = ("eigene", "fremd", "gemischt")
 HARD = ("YT15_quarto", "YT23_jebsen")  # mehrere Gegenstände gleichzeitig, beide Hände – die Ausgabe kennt nur einen
 VERSION = 1
@@ -41,8 +45,20 @@ def load_youtube() -> list[dict]:
     return out
 
 
-def _file(modus, size, rep, check) -> Path:
+def _file(modus, size, rep, check, variant: str = "hand") -> Path:
+    if variant != "hand":
+        return Path("data/understand") / modus / "eingaben" / f"{check}_{variant}{'' if size == 'standard' else '_' + size}_w{rep}.pkl"
     return Path("data/understand") / modus / "groessen" / f"{check}_{size}_w{rep}.pkl"
+
+
+def _rules(c, modus) -> list | None:
+    return rule_steps(c, {"yt": YT_RULES, "reserve": YT_RESERVE} | RULE_DIRS[modus])
+
+
+def variant_clips(clips, variant: str, modus: str) -> list[dict]:
+    from vidlearn.understand.inputs import with_inputs
+
+    return clips if variant == "hand" else [with_inputs(c, variant, _rules(c, modus)) for c in clips]
 
 
 def _splits(splits, seeds, epochs, dev, rng, size, seed0) -> list[dict]:
@@ -68,25 +84,50 @@ def _splits(splits, seeds, epochs, dev, rng, size, seed0) -> list[dict]:
     return out
 
 
-def run(modus: str, sizes: list[str], reps: list[int], checks: list[str], folds: int, seeds: int, epochs: int) -> None:
+def _folds(clips, folds: int, rng) -> dict[str, int]:
+    fold = {}
+    for s in sorted({c["set"] for c in clips}):
+        for i, k in enumerate(rng.permutation([c["key"] for c in clips if c["set"] == s])):
+            fold[k] = i % folds
+    return fold
+
+
+def _key(folds, seeds, epochs, clips, variant="hand", *more) -> tuple:
+    key = (VERSION, FEATURE_VERSION, folds, seeds, epochs, [(c["key"], c["ann"]) for c in clips])
+    return key if variant == "hand" else (*key, WATCH_VERSION, variant, *more)
+
+
+def _save(f: Path, d: dict) -> None:
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    pickle.dump(d, open(tmp, "wb"))
+    tmp.replace(f)
+
+
+def _done(f: Path, key) -> bool:
+    return f.exists() and pickle.load(open(f, "rb"))["key"] == key
+
+
+def run(modus: str, sizes: list[str], reps: list[int], checks: list[str], folds: int, seeds: int, epochs: int,
+        variant: str = "hand") -> None:  # fmt: skip
     import torch
 
     torch.set_num_threads(4)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     own, yt = _load(modus), load_youtube()
+    key = _key(folds, seeds, epochs, own + yt, variant)
+    if all(_done(_file(modus, z, r, ch, variant), key) for r in reps for z in sizes for ch in checks):
+        return
+    own, yt = variant_clips(own, variant, modus), variant_clips(yt, variant, modus)
     for rep in reps:
         for size in sizes:
             for check in checks:
-                f = _file(modus, size, rep, check)
-                key = (VERSION, FEATURE_VERSION, folds, seeds, epochs, [(c["key"], c["ann"]) for c in own + yt])
-                if f.exists() and pickle.load(open(f, "rb"))["key"] == key:
+                f = _file(modus, size, rep, check, variant)
+                if _done(f, key):
                     continue
-                rng = np.random.default_rng(500 + rep)  # gleiche Faltungen für alle Größen
+                rng = np.random.default_rng(500 + rep)  # gleiche Faltungen für alle Größen und Fassungen
                 pool = own if check == "eigene" else yt
-                fold = {}
-                for s in sorted({c["set"] for c in pool}):
-                    for i, k in enumerate(rng.permutation([c["key"] for c in pool if c["set"] == s])):
-                        fold[k] = i % folds
+                fold = _folds(pool, folds, rng)
                 if check == "fremd":
                     splits = [(own, yt)]
                 else:
@@ -95,11 +136,8 @@ def run(modus: str, sizes: list[str], reps: list[int], checks: list[str], folds:
                               for g in range(folds)]  # fmt: skip
                 t0 = time.time()
                 res = _splits(splits, seeds, epochs, dev, rng, size, 10000 * rep)
-                f.parent.mkdir(parents=True, exist_ok=True)
-                tmp = f.with_suffix(".tmp")
-                pickle.dump({"key": key, "splits": res}, open(tmp, "wb"))
-                tmp.replace(f)
-                print(f"  {check} {size} w{rep}: {time.time() - t0:.0f} s, {res[0]['n_par']} Parameter", flush=True)
+                _save(f, {"key": key, "splits": res})
+                print(f"  {check} {size} {variant} w{rep}: {time.time() - t0:.0f} s, {res[0]['n_par']} Parameter", flush=True)
 
 
 # ------------------------------------------------------------------------------------------------ Kennzahlen

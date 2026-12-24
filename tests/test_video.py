@@ -136,6 +136,24 @@ def test_preview_and_comparison_videos(tmp_path):
     assert write_comparison(track, res, sim_frames, tmp_path / "c.mp4", None, fps=20).stat().st_size > 1000
 
 
+def test_comparison_shows_understood_steps_beside_the_simulation(tmp_path):
+    import cv2
+
+    from vidlearn.task.spec import SpecObject, SpecStep, TaskSpec
+    from vidlearn.video.preview import PANEL_WIDTH, write_comparison
+
+    track, truth = make_synthetic_track()
+    res = retarget(track)
+    spec = TaskSpec([SpecObject("toy cube")], [SpecStep(0, 1.0, 2.0)])
+    sim_frames = [np.zeros((480, 640, 3), np.uint8)] * 5
+    size = []
+    for name, kw in (("ohne", {}), ("mit", {"spec": spec})):
+        cap = cv2.VideoCapture(str(write_comparison(track, res, sim_frames, tmp_path / f"{name}.mp4", None, fps=20, **kw)))
+        size.append(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        cap.release()
+    assert abs(size[1] - size[0] - PANEL_WIDTH) <= 1  # gerade Bildbreite für H.264
+
+
 @pytest.mark.skipif(not HAND_MODEL.exists(), reason="Handmodell fehlt (scripts/setup_assets.py)")
 def test_mediapipe_runs_on_video_without_hands(tmp_path):
     import imageio.v2 as imageio

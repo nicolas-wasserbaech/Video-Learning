@@ -6,6 +6,12 @@
   python scripts/train_understanding.py zweitblick [--wiederholungen 0,1,2]    # Unsicherheitsprüfung + zweite Netzstufe
   python scripts/train_understanding.py fremd --modus ohne [--groessen standard,gross] [--pruefungen eigene,fremd,gemischt]
                                        # Netz (verschieden groß) und Regeln auf den annotierten YouTube-Entwicklungsclips
+  python scripts/train_understanding.py fremd --modus ohne --eingaben hand,plus,nur,plus_dicht,nur_dicht,plus_gezielt,plus_zufall --nur-rechnen
+                                       # mehrere Beobachter: der Zuschauer (scripts/watch_videos.py) als Eingabe, Zurückspulen
+  python scripts/train_understanding.py lehrer --modus ohne       # Einigkeit der Beobachter als Lehrer für unannotierte Clips
+  python scripts/train_understanding.py beobachter --modus ohne   # Bericht dazu
+  python scripts/train_understanding.py sicherheit --modus ohne   # je Schritt sicher/unsicher, Urteil je Clip
+  python scripts/train_understanding.py agenten --modus ohne      # Gremium: vier Agenten sehen das Video, stimmen ab, spulen zurück
   python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
 
 Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
@@ -130,7 +136,7 @@ def build_youtube(emb: bool = True) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick", "fremd"])
+    ap.add_argument("schritt", choices=["merkmale", "lernen", "erstblick", "zweitblick", "fremd", "lehrer", "beobachter", "sicherheit", "agenten"])
     ap.add_argument("--modus", default="mit", choices=["mit", "ohne"], help="mit/ohne Labels (Erkennungen der Läufe)")
     ap.add_argument("--ohne-aussehen", action="store_true", help="keine DINOv2-Einbettungen je Spur")
     ap.add_argument("--faltungen", type=int, default=5)
@@ -144,9 +150,19 @@ def main():
     ap.add_argument("--epochen2", type=int, default=80, help="zweitblick: Epochen der zweiten Netzstufe")
     ap.add_argument("--groessen", default="klein,standard,gross,sehr_gross,tief,transformer",
                     help="fremd: Netzgrößen (vidlearn/understand/model.py, SIZES)")
+    ap.add_argument("--eingaben", default="hand",
+                    help="fremd/beobachter: Eingabe-Fassungen (vidlearn/understand/inputs.py, VARIANTS)")
+    ap.add_argument("--schueler", default="plus_dicht", help="lehrer/beobachter: Eingabe-Fassung des Schülers")
+    ap.add_argument("--zuschauer", default="nur_dicht", help="lehrer/sicherheit: Fassung des Zuschauer-Netzes")
+    ap.add_argument("--strenge", default="mehrheit,alle", help="lehrer/beobachter: wie viele Beobachter zustimmen müssen")
+    ap.add_argument("--regel", default="Zuschauer", help="sicherheit: welche Bestätigung ein Schritt braucht")
     ap.add_argument("--pruefungen", default="eigene,fremd,gemischt", help="fremd: welche Prüfungen rechnen")
     ap.add_argument("--nur-bericht", action="store_true", help="fremd: nichts trainieren, nur aus dem Speicher berichten")
     ap.add_argument("--nur-rechnen", action="store_true", help="fremd: nur trainieren (mehrere Prozesse nebeneinander)")
+    ap.add_argument("--agenten", default="hand,qwen,intern,handlung", help="agenten: Mitglieder des Gremiums")
+    ap.add_argument("--gemeinsam", default="hand+qwen+intern+handlung",
+                    help="agenten: zum Vergleich ein Netz mit den Eindrücken mehrerer Agenten auf einmal (mit Komma mehrere, leer = keins)")
+    ap.add_argument("--dauern", default="5,15", help="agenten: Trainingsdauern, aus denen je Agent auf den eigenen Clips gewählt wird")
     args = ap.parse_args()
     if args.schritt == "merkmale":
         if args.youtube:
@@ -166,9 +182,36 @@ def main():
 
         reps, sizes = [int(x) for x in args.wiederholungen.split(",")], args.groessen.split(",")
         if not args.nur_bericht:
-            unseen.run(args.modus, sizes, reps, args.pruefungen.split(","), args.faltungen, args.seeds, args.epochen)
+            for v in args.eingaben.split(","):
+                unseen.run(args.modus, sizes, reps, args.pruefungen.split(","), args.faltungen, args.seeds, args.epochen, v)
         if not args.nur_rechnen:
             unseen.report(args.modus, sizes, reps)
+    elif args.schritt == "agenten":
+        from vidlearn.understand import agents
+        from vidlearn.understand.train import _load
+        from vidlearn.understand.unseen import load_youtube
+
+        who, joint = args.agenten.split(","), list(filter(None, args.gemeinsam.split(",")))
+        reps, spans = [int(x) for x in args.wiederholungen.split(",")], [int(x) for x in args.dauern.split(",")]
+        if not args.nur_bericht:
+            own, yt = _load("ohne"), load_youtube()
+            for a in [*who, *joint]:
+                for close in (False, True) if a in who and a != "hand" else (False,):
+                    for e in spans:
+                        agents.learn(own, yt, a, close, agents.CHECKS, reps, e, args.seeds)
+        if not args.nur_rechnen:
+            agents.report(who, reps, spans, joint)
+    elif args.schritt in ("lehrer", "beobachter", "sicherheit"):
+        from vidlearn.understand import inputs, observers
+
+        reps, levels = [int(x) for x in args.wiederholungen.split(",")], args.strenge.split(",")
+        if args.schritt == "lehrer":
+            observers.teach(args.modus, reps, args.faltungen, args.seeds, args.epochen, args.schueler, args.zuschauer, levels)
+        elif args.schritt == "beobachter":
+            variants = list(inputs.VARIANTS) if args.eingaben == "hand" else args.eingaben.split(",")
+            observers.report_inputs(args.modus, variants, reps, args.schueler, levels)
+        else:
+            observers.certainty(args.modus, reps, args.zuschauer, args.regel)
     else:
         from vidlearn.understand.train import cross_validate
 

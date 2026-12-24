@@ -43,7 +43,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vidlearn.learn.datagen import find_video_sources, ground_sources, multistep_sources
+from vidlearn.learn.datagen import find_video_sources, ground_sources, load_certainty, multistep_sources, understood_only
 from vidlearn.learn.dataset import concat_datasets, load_dataset
 from vidlearn.learn.ensemble import feature_range, signal_report
 from vidlearn.learn.evaluate import TEST_SEED0, save_results
@@ -129,6 +129,9 @@ def main() -> int:
                     help="weitere Fähigkeitsdatensätze, die beim Training dazukommen (z. B. aus steer_skill_data.py)")
     ap.add_argument("--no-step-sources", action="store_true",
                     help="Schritte der Mehrschritt-Videos nicht als Bewegungsquellen nutzen (Datensatz-Endung _ohne_schritte)")
+    ap.add_argument("--nur-verstanden", nargs="?", const="data/understand/sicherheit.json", default=None, metavar="JSON",
+                    help="nur aus Schritten lernen, die ein unabhängiger Beobachter bestätigt (train_understanding.py sicherheit); "
+                    "Datensatz-Endung _verstanden")
     ap.add_argument("--workers", type=int, default=None,
                     help=f"Arbeitsprozesse für Datenerzeugung und Auswertung (Standard Auswertung: {default_workers()})")
     ap.add_argument("--kein-cache", action="store_true",
@@ -177,7 +180,7 @@ def main() -> int:
     print("\n2) Fähigkeit aus Einzelschritt-Videos")
     ds = DATA_DIR / "datasets" / (f"phase3_skill{SKILL_DATA_VERSION}_{args.episodes}"
                                   + (f"_v{args.variants}" if args.variants != VARIANTS else "")
-                                  + ("_ohne_schritte" if args.no_step_sources else ""))
+                                  + ("_ohne_schritte" if args.no_step_sources else "") + ("_verstanden" if args.nur_verstanden else ""))
     if args.policies:  # schon trainiert (z. B. für ungesehene Testclips): nichts neu erzeugen
         policies = sorted(Path(args.policies).glob("*.pt"))
         if not policies:
@@ -195,16 +198,20 @@ def main() -> int:
             data = load_dataset(ds) if (ds / "meta.json").exists() else None
         paths = [(n, None) for n in (data.meta.get("videos", []) if data else [])]
     else:
-        found = find_video_sources(VIDEO_OUT_DIR)
+        found, unsure = find_video_sources(VIDEO_OUT_DIR), set()
+        if args.nur_verstanden:
+            found, unsure, notes = understood_only(found, load_certainty(args.nur_verstanden))
+            print("  Nur verstandene Schritte als Quellen" + "".join(f"\n    ausgelassen – {n}" for n in notes))
         paths = ground_sources(found, "pick_place")[2]
         step_paths = multistep_sources(found) if STEP_SOURCES and not args.no_step_sources else []
         old = json.loads((ds / "meta.json").read_text(encoding="utf-8")) if (ds / "meta.json").exists() else None
         if old is None or args.fresh or sorted(old.get("videos", [])) != sorted(n for n, _ in paths) or \
-                bool(old.get("step_sources")) != bool(step_paths):  # fmt: skip
+                bool(old.get("step_sources")) != bool(step_paths) or \
+                sorted(old.get("skip_steps", [])) != sorted(unsure):  # fmt: skip
             print(f"  Erzeuge {ds.name} aus {len(paths)} Videos"
                   + (f" + Schritten aus {len(step_paths)} Mehrschritt-Videos" if step_paths else "") + " ...")
             build_skill_dataset(ds, paths, args.episodes, workers=args.workers, progress=False, variants=args.variants,
-                                step_paths=step_paths)  # fmt: skip
+                                step_paths=step_paths, skip_steps=unsure)  # fmt: skip
         data = load_dataset(ds)
         print(f"  {ds.name}: {len(data.episodes)} Episoden – {data.meta['stats']}")
         if args.zusatzdaten:

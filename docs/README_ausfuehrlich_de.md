@@ -51,8 +51,8 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 ```
 
 - **Ablage:** Videos außerhalb von `Trainings_Videos\` landen automatisch in `data\from_video_test\` (Bahn `<name>.npz`,
-  Aufgabe `<name>_task.json`, `<name>_preview.mp4` mit eingezeichneter Hand/Objekt, `<name>_compare.mp4` Video ↔
-  Simulation). Nur Videos aus `Trainings_Videos\` gehen nach `data\from_video\` – dort liest die Phase-3-
+  Aufgabe `<name>_task.json`, dieselbe in Worten `<name>_schritte.txt`, `<name>_preview.mp4` mit eingezeichneter
+  Hand/Objekt, `<name>_compare.mp4` Video ↔ Simulation mit den verstandenen Schritten daneben). Nur Videos aus `Trainings_Videos\` gehen nach `data\from_video\` – dort liest die Phase-3-
   Datenmaschine ihre Trainingsquellen; ein Testvideo darf dort nicht landen. Mit `--out <datei.npz>` frei wählbar.
 - **Muss ich `--object-prompt` angeben?** *Ja, sobald es nicht um würfelartige Objekte geht.* Ohne Prompt sucht
   YOLOE nur nach `toy cube, rubik's cube, puzzle cube, cube` – andere Objekte (Tasse, Verpackung, Locher …) werden
@@ -78,6 +78,9 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/inspect_cuts.py --dir data/from_video_setb --videos Test_Videos_2` | Kontrollbilder je Schnitt (Bilder davor/danach, Tragephasen) – zeitverzögerte Schnitte erkennen |
 | `python scripts/inspect_objects.py --png` | Schritte der letzten Auswertung gegen die Annotation: Greif-/Trage-Recall, Präzision, Zeitleiste (`data/eval/carries_*`; `--annotations … --dir …` für andere Sets) |
 | `python scripts/end_to_end.py --set <Name> <bericht.csv> <yield.json>` (mehrfach) | Ehrliche Ende-zu-Ende-Zahl: Clips ganz verstanden × Policy-Erfolg, Verlust-Trichter und Fehlerstufe je Clip (`data/eval/e2e_*.md`) |
+| `python scripts/watch_videos.py --zuschauer qwen --blicke ganz,nah,fein` | Zuschauer (lokal) sehen sich die Videos an; auch `intern` und `handlung` (Blicke `lang,kurz,fein`), beide einmalig laden mit `python scripts/setup_assets.py --gremium` (6 GB) |
+| `python scripts/train_understanding.py agenten --modus ohne --gemeinsam qwen+handlung` | Gremium: Agenten trainieren, abstimmen lassen, zurückspulen; Bericht `data/eval/verstehen_gremium_*.md` |
+| `python scripts/train_understanding.py fremd --modus ohne --groessen standard --eingaben hand,plus,plus_gezielt --nur-rechnen` | Verstehens-Netz trainieren und ungesehen bewerten (eigene Clips, YouTube-Entwicklung); weitere Schritte `lehrer`, `beobachter`, `sicherheit` siehe `--help` |
 
 **Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
 Doppelklick = Objekt wählen, Strg + rechte Maus = gewähltes Objekt schieben,
@@ -227,6 +230,12 @@ Ablauf:
 7. **Bewertung** in der Simulation (Erfolg, Tracking-Fehler) und optional Kontrollvideos:
    `--preview` (Hand, Objektbox – gelb ruht, rot in der Hand – und Greifzustand), `--compare` (Video und
    Simulation nebeneinander; bei Neigung ≥ 60° mit der passenden Sim-Kamera `overhead`).
+8. **Verstandene Schritte in Worten** (`task/language.py`): aus der TaskSpec werden deutsche Sätze, z. B. „Die Hand nimmt
+   das Trinkglas und stellt es auf das Holzbrett. (11,9–17,2 s)“. Sie stehen im Vergleichsvideo rechts auf einer Tafel
+   (der laufende Schritt ist hervorgehoben) und in `<name>_schritte.txt`. Die Sätze zeigen genau das, was die Pipeline
+   verstanden hat, also auch ihre Fehler (T1: „auf das Tablett“ – gemeint ist die Tischfläche). Für schon verarbeitete
+   Videos ohne Neuberechnung: `.venv\Scripts\python -m vidlearn.task.language data\from_video_setb`.
+   Neue Gegenstände, die dort als „Objekt „…““ erscheinen, in `NOUNS` ergänzen (Geschlecht, deutsches Wort).
 
 Stand mit `Trainings_Videos/` – alles automatisch, ohne `--pitch`:
 
@@ -861,6 +870,102 @@ Maßstab aus der Handgröße
 um ~20–30 % abweichen; Greiferorientierung fest senkrecht (`--orientation yaw` übernimmt die Handdrehung);
 in der Simulation steht immer ein Würfel stellvertretend für das Objekt.
 
+### Gelerntes Verstehen: eigenes Netz und mehrere Beobachter (seit 21.12.)
+
+**Warum:** Welches Objekt wann gegriffen und abgelegt wird, bestimmen heute handgeschriebene Regeln über den Ausgaben
+vortrainierter Netze. Sie sind auf die eigenen Clips abgestimmt und versagen auf fremdem Material: Auf den 15 annotierten
+YouTube-Clips der Entwicklungshälfte finden sie 16 von 137 Schritten. Ein eigenes, kleines Netz soll diese Regelschicht
+ersetzen. **Stand:** Es wird offline gemessen und ist noch nicht in die Pipeline eingebaut.
+
+**Aufbau** (`vidlearn/understand/`):
+
+- **Eingaben**, 10-mal je Sekunde: beide Hände (Tempo, Öffnung, Krümmung, Lage) und bis zu acht Objekt-Spuren an der Hand
+  (Abstand, Bewegung, Aussehen aus DINOv2). Alles stammt aus Hand- und Objekterkennung, nichts aus den Regeln.
+- **Netz:** Aufmerksamkeit der Hand über die Objekte, dann Faltungen über die Zeit; rund 80 000 Parameter.
+- **Ausgabe:** je Bild „die Hand hält etwas“. Daraus macht eine physikalisch beschränkte Dekodierung ganze Schritte mit
+  Greif- und Ablegezeit.
+- **Messung:** Jeder Clip wird nur von Netzen bewertet, die ihn nicht gesehen haben, in drei Wiederholungen mit anderen
+  Aufteilungen. Ein Schritt gilt als gefunden, wenn Greifen *und* Ablegen je höchstens 1 s neben der Annotation liegen.
+  Alle Zahlen hier gelten ohne Labels.
+
+**Mehrere Agenten sehen dasselbe Video (Idee des Nutzers, 24.12.):** Mehrere voneinander unabhängige Agenten sehen sich das
+Video an. Sind sie sich einig, ist die Stelle verstanden. Sind sie uneinig, wird zurückgespult und genauer hingesehen. Bleibt
+es unklar, gilt die Stelle als „nicht verstanden“, und der Roboter lernt nicht daraus.
+
+Entscheidend ist, dass die Agenten nicht dieselben Fehler machen. Dreimal dasselbe Netz mit anderem Startwert bringt nichts:
+Wo zwei davon einig sind, stimmen nur 33 % der Schritte. Deshalb hat jeder Agent eigene „Augen“ und ein eigenes kleines Netz,
+das nur seine Eindrücke in „die Hand hält etwas“ übersetzt (`vidlearn/understand/agents.py`). Alle Modelle laufen lokal:
+
+| Agent | Was er sieht | Modell |
+|---|---|---|
+| Hände/Objekte | Handpunkte und erkannte Gegenstände, wie oben beschrieben | MediaPipe, YOLOE-26, DINOv2 |
+| Qwen | drei Bilder je Zeitpunkt, Frage „hält eine Hand etwas?“ | Qwen3.5-2B (Apache-2.0) |
+| InternVL | dieselben Bilder und dieselbe Frage | [InternVL3.5-2B](https://huggingface.co/OpenGVLab/InternVL3_5-2B-HF) (Apache-2.0) |
+| V-JEPA 2 | kurze Videostücke statt einzelner Bilder; erkennt Handlungen wie „nehmen“ oder „ablegen“ | [V-JEPA 2 ViT-L, SSv2](https://huggingface.co/facebook/vjepa2-vitl-fpc16-256-ssv2) (MIT) |
+
+Abgestimmt wird über den Mittelwert. An den 30 % unklarsten Stellen ersetzt ein zweiter, genauerer Blick den ersten; als Gegenprobe
+wird an gleich vielen zufälligen Stellen zurückgespult. Ein Schritt gilt als verstanden, wenn mindestens zwei Agenten ihn auch
+für sich allein sehen. Wie lange jeder Agent trainiert, wird nur auf den eigenen Clips entschieden.
+
+**Ergebnis** (gefundene Schritte, Mittel aus drei Wiederholungen; Bericht `data/eval/verstehen_gremium_20261224_180855.md`):
+
+| | eigene Clips (98) | Set B (30) | YouTube (137) | YouTube, 12 andere YouTube-Clips im Training (137) |
+|---|---|---|---|---|
+| Regeln | 57 | 10 | 16 | 16 |
+| Hände/Objekte allein | 55 | 11 | 5 | 6 |
+| Qwen allein | 77 | 19 | 14 | 29 |
+| InternVL allein | 71 | 12 | 21 | 25 |
+| V-JEPA 2 allein | 91 | 23 | **37** | 37 |
+| Abstimmung aller vier | 87 | 20 | 33 | 37 |
+| … bei Uneinigkeit zurückgespult | 86 | 21 | 27 | 36 |
+| … an zufälligen Stellen zurückgespult | 88 | 20 | 30 | 36 |
+| ein gemeinsames Netz aus Qwen und V-JEPA 2 | **92** | **25** | 24 | **48** |
+
+1. **Zuschauer schlagen die Regeln deutlich.** Die Abstimmung ist auf den eigenen Clips in 28 Clips besser und in 2 schlechter
+   (p < 0,001), in Set B in 11 besser und in keinem schlechter (p = 0,001). Auf YouTube ist der Vorsprung noch nicht gesichert
+   (9 zu 5; mit YouTube-Clips im Training 11 zu 3, p = 0,06).
+2. **Der größte Sprung kommt von V-JEPA 2**, dem einzigen Agenten, der Bewegung statt einzelner Bilder sieht. Er allein ist
+   so gut wie jede Abstimmung.
+3. **Abstimmen ist nicht besser als der beste Agent.** Die schwächeren Stimmen ziehen ihn mit herunter. Qwen und InternVL irren zudem
+   oft gemeinsam (Zusammenhang der Fehler 0,46–0,61; andere Paare 0,04–0,44), als vierte Stimme bringt InternVL nichts.
+4. **Zurückspulen bringt nichts Messbares.** Gezielt ist nie gesichert besser als an zufälligen Stellen oder gar nicht, auf YouTube
+   eher schlechter (3 Clips besser, 10 schlechter; p = 0,09). Der genauere Blick zeigt denselben Modellen dasselbe Bild, nur dichter.
+5. **Die Einigkeit zeigt gut an, was stimmt.** Das ist der eigentliche Nutzen der vielen Agenten. Schritte des gemeinsamen Netzes aus Qwen und
+   V-JEPA 2, geprüft durch die vier Einzelagenten:
+
+   | Schritt auch einzeln gesehen von | eigene Clips | Set B | YouTube | YouTube, mit YouTube im Training |
+   |---|---|---|---|---|
+   | mindestens zwei Agenten | 96 % richtig | 86 % | 53 % | 63 % |
+   | höchstens einem Agenten | 48 % richtig | 54 % | 23 % | 43 % |
+
+@@DAUER@@
+
+**Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
+314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
+Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
+
+**Weitere Versuche ohne Gewinn** (mit 150 Durchgängen gemessen):
+
+- **Einigkeit als Lehrer:** Stellen unannotierter Videos, an denen sich die Beobachter einig sind, wurden Trainingsdaten. Der Schüler findet auf
+  YouTube 11 bzw. 18 Schritte, ohne diese Daten 18. Die Labels sind entweder zu ungenau („hält“ zu 74 % richtig) oder zu selten.
+- **Nur bestätigte Schritte als Quelle der Fähigkeitsdaten** (`run_multistep.py --nur-verstanden`): Vom Zuschauer bestätigte Schritte der Regeln
+  stimmen auf eigenen Clips zu 93 statt 59 %. Von den 22 Trainingsclips fielen aber 8 ganz weg, darunter 3 richtig verstandene. Bleibt Option.
+- **Zweite Netzstufe**, die den ersten Durchgang korrigiert: 36,7 von 61 Clips, genau wie vorher (mit Labels). Dieselben Merkmale noch einmal
+  zu verrechnen reicht nicht.
+- **Selbstüberwachung** mit Pseudo-Labels eines einzelnen Netzes: 35 → 33 von 61 Clips; jeder fünfte Pseudo-Schritt war falsch.
+- **Öffentlicher Datensatz** PhysicalAI-Human (kleine Stichprobe): Die Handhaltung überträgt kaum (AUC 0,60–0,64 gegen 0,80 mit
+  eigenen Clips).
+
+**Korrektur früherer Aussagen:** Die ersten Messungen mit Zuschauer (Berichte `verstehen_beobachter_ohne_20261224_132634.md` und
+`verstehen_sicherheit_ohne_20261224_132725.md`) liefen mit 150 Durchgängen, zu lang für wenige, ähnliche Clips. Der damals genannte kleine
+Gewinn durch Zurückspulen hat sich mit kurzem Training nicht bestätigt, und zusätzliche YouTube-Clips im Training helfen doch.
+Das damalige „Netz nur aus Zuschauer-Eingaben“ sah außerdem noch zwei Angaben der Hand- und Objekterkennung; die Agenten hier tun das nicht.
+
+**Grenzen:** Das Netz liefert bisher nur Zeiten, noch keine Objekte und keine Relationen. Auf YouTube bleibt es schwach. Von 137 Schritten sieht V-JEPA 2
+allein 42 als einen Schritt zusammen mit dem Nachbarn, 31 gar nicht, 27 mit falscher Zeit und 37 richtig: Zwischen Ablegen und nächstem Greifen
+liegen dort oft nur 0,5–1,5 s. Die YouTube-Clips im Training stammen aus derselben Entwicklungshälfte wie die Prüfclips, zum Teil mit ähnlichem
+Material. Die YouTube-Testhälfte ist weiterhin ungesehen.
+
 ## Phase 3: Vom Video zum Handeln
 
 Ziel: aus wenigen unbeschrifteten Videos eine Policy gewinnen, die die Aufgabe in **neuen, zufälligen Szenen** löst –
@@ -1247,10 +1352,19 @@ vidlearn/video/evaluation.py  Annotationen lesen, Abweichungen und Zusammenfassu
 vidlearn/video/interaction.py  Greifen/Loslassen aus Objektbewegung + Handnähe
 vidlearn/video/geometry.py  Kameramodell, 3D-Rekonstruktion der Hand, Kamera → Tisch
 vidlearn/video/retarget.py  Handbahn → ee_abs-Trajektorie + nachgestellte Szene
-vidlearn/video/preview.py   Kontrollvideos (eingezeichnete Hand, Video ↔ Simulation)
+vidlearn/video/preview.py   Kontrollvideos (eingezeichnete Hand, Video ↔ Simulation mit Tafel der verstandenen Schritte)
 vidlearn/video/synthetic.py Synthetische Handbewegungen mit bekannter Wahrheit (Tests, Vorführung)
 vidlearn/task/spec.py       TaskSpec: was im Video passiert (Objekte, Schritte, Zielrelation, Bezugsobjekte)
+vidlearn/task/language.py   TaskSpec → deutsche Sätze (Tafel im Vergleichsvideo, <name>_schritte.txt)
 vidlearn/task/grounding.py  TaskSpec → Sim-Aufgabe (Zielobjekt, Ziel pro Schritt)
+vidlearn/understand/tracklets.py, features.py  Verstehens-Netz: Objekt-Spuren ohne Regeln, Merkmale je Bild, schwache Labels
+vidlearn/understand/model.py, train.py, decode.py  Netz (verschiedene Größen), Training in Faltungen, Dekodierung zu Schritten
+vidlearn/understand/agents.py  Gremium: vier Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
+vidlearn/understand/watch.py, action.py  Zuschauer: Qwen und InternVL (Bilder), V-JEPA 2 (Bewegung)
+vidlearn/understand/inputs.py  Eingabe-Fassungen des ersten Netzes mit Zuschauer
+vidlearn/understand/committee.py, observers.py  Mehrere Beobachter: Einigkeit, Lehrer, sicher / nicht verstanden, Berichte
+vidlearn/understand/unseen.py  Prüfung auf fremdem Material (YouTube-Entwicklung), Netzgrößen
+vidlearn/understand/refine.py, second_look.py, uncertainty.py, selfsup.py  Versuche ohne Gewinn: zweite Stufe, Pseudo-Labels
 vidlearn/learn/segments.py  Objektbezogene Umrechnung einer Demo auf eine neue Szene + Retiming
 vidlearn/learn/datagen.py   Datenmaschine (viele Szenen, nur Erfolge), Übertragungsrate je Video
 vidlearn/learn/dataset.py   Demo-Datensätze (Speichern/Laden, Teilmengen)

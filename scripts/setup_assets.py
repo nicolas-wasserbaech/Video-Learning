@@ -4,6 +4,7 @@
 - optional: YOLOE-26 (Objekterkennung), MoGe-2 (Kamerageometrie) und Qwen3.5 (Bild-Sprach-Modell), falls installiert
 
 Aufruf:  python scripts/setup_assets.py
+         python scripts/setup_assets.py --gremium    # zusätzlich die Zuschauer InternVL3.5 und V-JEPA 2 (6 GB, vidlearn/understand/agents.py)
 """
 
 from __future__ import annotations
@@ -121,6 +122,22 @@ def setup_segment() -> bool:
     return True
 
 
+def setup_committee() -> bool:
+    """Zwei weitere Zuschauer für das Gremium einmalig laden: InternVL3.5-2B (Apache-2.0) und V-JEPA 2 (MIT). Danach offline."""
+    sys.path.insert(0, str(ROOT))
+    from vidlearn.understand.action import ACTION_MODEL, action_available, download_action
+    from vidlearn.video.vlm import SECOND_VLM, download_model, vlm_available
+
+    if not vlm_available(SECOND_VLM):
+        print(f"Lade {SECOND_VLM} (einmalig, nur Download) ...")
+        download_model(SECOND_VLM)
+    if not action_available():
+        print(f"Lade {ACTION_MODEL} (einmalig, nur Download) ...")
+        download_action()
+    print(f"Gremium OK ({SECOND_VLM}, {ACTION_MODEL}, lokal)")
+    return True
+
+
 def main() -> int:
     ok = setup_menagerie()
     ok = setup_hand_model() and ok
@@ -128,6 +145,8 @@ def main() -> int:
     ok = setup_geometry() and ok
     ok = setup_vlm() and ok
     ok = setup_segment() and ok
+    if "--gremium" in sys.argv[1:]:
+        ok = setup_committee() and ok
     return 0 if ok else 1
 
 
