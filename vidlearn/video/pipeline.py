@@ -86,6 +86,10 @@ class PipelineOptions:
     # Loslassen auch am Öffnen der Hand erkennen (interaction.hand_opening_time): langsames Loslassen bewegt den Handteller
     # kaum, die Finger öffnen sich aber am Objekt
     oeffnen: bool = False  # Option (Nutzer 21.12.), nicht Standard
+    # wer entscheidet, wann gegriffen und abgelegt wird: "netz" (Standard seit 24.12.) = das Gremium aus zwei unabhängigen Modellen
+    # mit gelernter Auswertung (understand/apply.py), das Objekt je Schritt bestimmt dann step_carries; "regeln" = carries.find_carries
+    # (auch der Rückfall, wenn ein Modell fehlt)
+    verstehen: str = "netz"
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -197,6 +201,9 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
         wanted.update(zustandswechsel=True)
     if opts.ortswechsel:
         wanted.update(ortswechsel=True)
+    learned = learned_steps(video, track, out, opts, ranges) if opts.verstehen == "netz" and opts.tracker == "greifen" else None
+    if learned:
+        wanted.update(verstehen=learned["model"])
     manual = bool(opts.object_box) or opts.object == "mark"
     # greifzentriert: Objektspur immer aus den (zwischengespeicherten) Tragephasen neu ableiten – billig, und
     # Änderungen an Zuordnung/Handspur wirken ohne neuen SAM-Lauf
@@ -239,6 +246,14 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                 if opts.oeffnen:  # (nur eingeschaltet im Schlüssel – Zwischenspeicher ohne bleiben gültig)
                     ckey["oeffnen"] = 1
                 cfile = out.with_name(f"{out.stem}_carries.pkl")
+                steps = None
+                if learned:  # Schritte und Zeiten vom Gremium statt aus Regeln (eigener Zwischenspeicher)
+                    from vidlearn.video.step_carries import STEP_CARRY_VERSION
+
+                    steps = [(s["t_grasp"], s["t_release"]) for s in learned["steps"]]
+                    ckey = {k: v for k, v in ckey.items() if k not in ("zustandswechsel", "oeffnen")}
+                    ckey.update(schritte=[[round(x, 3) for x in s] for s in steps], schritt_version=STEP_CARRY_VERSION)
+                    cfile = out.with_name(f"{out.stem}_carries_netz.pkl")
                 if opts.redetect:
                     from vidlearn.video.carries import mask_cache_path
 
@@ -251,7 +266,8 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                         cache=cfile, key=ckey,
                                                                         by_object=opts.zustandswechsel,
                                                                         drop_repeats=opts.zustandswechsel and not defer,
-                                                                        relocate=opts.ortswechsel, opening=opts.oeffnen)  # fmt: skip
+                                                                        relocate=opts.ortswechsel, opening=opts.oeffnen,
+                                                                        steps=steps)  # fmt: skip
                 replay_info = None
                 if obj is not None and opts.replays:
                     # zeitverzögerte Schnitte: wiederholt die neue Einstellung ein Stück der Handlung, wird sie dort
@@ -264,14 +280,15 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                         r2, g2, skip2 = split_for_replays(ranges, groups, track.t, reps)
                         ckey2 = {**ckey, "shots": [list(r) for r in r2], "ignore": sorted(skip2),
                                  "replay_version": REPLAY_CACHE_VERSION}
-                        cfile2 = out.with_name(f"{out.stem}_carries_replay.pkl")
+                        cfile2 = cfile.with_name(f"{cfile.stem}_replay.pkl")
                         if opts.redetect:
                             for f in (cfile2, cfile2.with_name(f"{cfile2.stem}_ortswechsel.pkl")):
                                 f.unlink(missing_ok=True)
                         obj_r, hand_r, choice_r, _ = track_objects_by_carries(video, dets, hand_track, r2, g2, cache=cfile2,
                                                                               key=ckey2, ignore=skip2,
                                                                               by_object=opts.zustandswechsel,
-                                                                              relocate=opts.ortswechsel, opening=opts.oeffnen)  # fmt: skip
+                                                                              relocate=opts.ortswechsel, opening=opts.oeffnen,
+                                                                              steps=steps)  # fmt: skip
                         if obj_r is not None:
                             obj, hand2, choice2 = obj_r, hand_r, choice_r
                             replay_info = {"replays": [{"shot": r.shot, "t_cut": round(r.t_cut, 3), "delay": round(r.delay, 3),
@@ -282,12 +299,15 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                         obj, hand2, choice2, carries = track_objects_by_carries(video, dets, hand_track, ranges, groups,
                                                                                 cache=cfile, key=ckey, by_object=True,
                                                                                 drop_repeats=True,
-                                                                                relocate=opts.ortswechsel, opening=opts.oeffnen)  # fmt: skip
+                                                                                relocate=opts.ortswechsel, opening=opts.oeffnen,
+                                                                                steps=steps)  # fmt: skip
                 if obj is not None:
                     # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
                     final = (["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
                              if len(choice) == len(choice2) else list(choice2))  # fmt: skip
                     obj.meta.update(wanted, hand_choice=final)
+                    if learned:
+                        obj.meta["gremium"] = learned
                     if replay_info:
                         obj.meta.update(replay_info)
                     obj.save(cache)
@@ -338,6 +358,23 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
     obj.meta.update(wanted, method=method)
     obj.save(cache)
     return obj, track
+
+
+def learned_steps(video: Path, track: HandTrack, out: Path, opts, ranges) -> dict | None:
+    """Schritte des Gremiums (understand/apply.py): {"steps": [{"t_grasp", "t_release", "einig", "p"}], "quelle", "model"};
+    None, wenn ein Modell fehlt oder es keinen Schritt sieht – dann entscheiden wie bisher die Regeln."""
+    from vidlearn.understand import apply
+
+    why = apply.available()
+    if why:
+        print(f"WARNUNG: gelerntes Verstehen nicht verfügbar ({why}) – die Regeln entscheiden.")
+        return None
+    r = apply.understand(video, track.t, ranges, out.with_name(f"{out.stem}_blicke.pkl"))
+    known = "Netze, die diesen Clip nicht kennen" if r["quelle"] == "ungesehen" else "fertiges Modell"
+    print(f"Gremium (Qwen + V-JEPA 2, {known}): {len(r['steps'])} Schritte")
+    for n, s in enumerate(r["steps"]):
+        print(f"  Schritt {n + 1}: {s['t_grasp']:5.2f} bis {s['t_release']:5.2f} s, {s['einig']} von 2 Agenten einig")
+    return r if r["steps"] else None
 
 
 def _track_several(video, dets, hand, size, fps, ranges, max_objects: int = MAX_OBJECTS,

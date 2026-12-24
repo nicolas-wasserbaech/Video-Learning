@@ -47,7 +47,7 @@ CHECKS = ("eigene", "setb", "fremd", "gemischt")
 # ------------------------------------------------------------------------------------------------ Eindrücke der Agenten
 def _vlm_view(c: dict, who: str, close: bool) -> np.ndarray:
     t = c["feat"]["t"]
-    looks = load_watch(c["set"], c["stem"], WATCH_DIRS[who]) or {}
+    looks = (c.get("looks") or {}).get(who) or load_watch(c["set"], c["stem"], WATCH_DIRS[who]) or {}
     names = FIRST + (REWIND if close else ())
     if any(n not in looks for n in names):
         raise SystemExit(f"Blicke fehlen für {c['key']} ({who}) – erst scripts/watch_videos.py --zuschauer {who}")
@@ -56,7 +56,7 @@ def _vlm_view(c: dict, who: str, close: bool) -> np.ndarray:
 
 
 def _action_view(c: dict, close: bool) -> np.ndarray:
-    d = action.load_looks(c["set"], c["stem"])
+    d = (c.get("looks") or {}).get("handlung") or action.load_looks(c["set"], c["stem"])
     names = action.FIRST + (action.REWIND if close else ())
     if any(n not in d for n in names):
         raise SystemExit(f"Blicke fehlen für {c['key']} (handlung) – erst scripts/watch_videos.py --zuschauer handlung")
@@ -103,6 +103,12 @@ def splits(own: list[dict], yt: list[dict], check: str, rep: int, folds: int = 5
     if check == "gemischt":  # Faltungen über die YouTube-Clips: eigene + übrige YouTube-Clips → ungesehene YouTube-Clips
         fy = _folds(yt, folds, np.random.default_rng(600 + rep))
         return [(ks + [k for k in fy if fy[k] != g], [k for k in fy if fy[k] == g]) for g in range(folds)], 850 + rep
+    if check == "anwendung":  # wie das fertige Modell der Pipeline (apply.py): eigene + YouTube-Clips. Set B als fremdes
+        # Material nur von Netzen, die keinen Set-B-Clip kennen; alle anderen Clips aus Faltungen über alles
+        sb, both = {c["key"] for c in own if c["set"] == "setb"}, own + yt
+        f, ak = _folds(both, folds, np.random.default_rng(650 + rep)), [c["key"] for c in both]
+        out = [([k for k in ak if k not in sb], [k for k in ak if k in sb])]
+        return out + [([k for k in ak if f[k] != g], [k for k in ak if f[k] == g and k not in sb]) for g in range(folds)], 950 + rep
     return [([k for k in ks if fold[k] != g], [k for k in ks if fold[k] == g]) for g in range(folds)], 900 + rep
 
 

@@ -78,6 +78,24 @@ def _edge_dist(p: np.ndarray, box: np.ndarray) -> float:
     return float(np.hypot(dx, dy))
 
 
+def time_grid(t: np.ndarray, ranges: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """10-Hz-Raster je Einstellung: (Bild der Handspur, Einstellung, Schnitt-Merkmale: Zeit seit / bis zum Schnitt, Schnitt)."""
+    grid, shot_of = [], []
+    for si, (a, b) in enumerate(ranges):
+        tg = np.arange(t[a], t[b - 1] + 1e-6, 1 / HZ)
+        f = np.clip(np.searchsorted(t, tg), a, b - 1)
+        f0 = np.clip(f - 1, a, b - 1)
+        f = np.where(np.abs(t[f0] - tg) < np.abs(t[f] - tg), f0, f)
+        grid += list(f); shot_of += [si] * len(f)  # fmt: skip
+    fr, shot_of = np.array(grid, int), np.array(shot_of, int)
+    since, until, cut = np.zeros(len(fr)), np.zeros(len(fr)), np.zeros(len(fr))
+    for si, (a, b) in enumerate(ranges):
+        m = shot_of == si
+        if m.any():
+            since[m] = t[fr[m]] - t[a]; until[m] = t[b - 1] - t[fr[m]]; cut[np.flatnonzero(m)[0]] = 1  # fmt: skip
+    return fr, shot_of, np.stack([np.minimum(since, 3), np.minimum(until, 3), cut], 1)
+
+
 def clip_features(hand, dets, ranges: list[tuple[int, int]]) -> dict:
     """Merkmale eines Clips auf einem 10-Hz-Raster je Einstellung. hand = Handspur nach choose_interacting_hand."""
     t = hand.t
@@ -91,16 +109,7 @@ def clip_features(hand, dets, ranges: list[tuple[int, int]]) -> dict:
     dt = float(np.median(np.diff(t))) if len(t) > 1 else 1 / 30
     gap = max(1, int(round(1.0 / dt)))
     k3, k10 = max(1, int(round(0.3 / dt))), max(1, int(round(1.0 / dt)))
-    # Raster: je Einstellung 10 Hz, nächstes Bild der Handspur
-    grid, shot_of = [], []
-    for si, (a, b) in enumerate(ranges):
-        tg = np.arange(t[a], t[b - 1] + 1e-6, 1 / HZ)
-        f = np.clip(np.searchsorted(t, tg), a, b - 1)
-        f0 = np.clip(f - 1, a, b - 1)
-        f = np.where(np.abs(t[f0] - tg) < np.abs(t[f] - tg), f0, f)
-        grid += list(f); shot_of += [si] * len(f)  # fmt: skip
-    fr = np.array(grid, int)
-    shot_of = np.array(shot_of, int)
+    fr, shot_of, cuts = time_grid(t, ranges)
     T = len(fr)
     O = np.zeros((T, K, len(OBJ_NAMES)), np.float32)
     ids = np.full((T, K), -1, int)
@@ -153,13 +162,8 @@ def clip_features(hand, dets, ranges: list[tuple[int, int]]) -> dict:
             c0 = tr.boxes[0][:2] + tr.boxes[0][2:] / 2
             row[15] = min(np.linalg.norm(c - c0) / hs, 5.0)
     Hfeat = np.concatenate([Hm[fr], Ha[fr]], 1)
-    since = np.zeros(T); until = np.zeros(T); cut = np.zeros(T)  # fmt: skip
-    for si, (a, b) in enumerate(ranges):
-        m = shot_of == si
-        if m.any():
-            since[m] = t[fr[m]] - t[a]; until[m] = t[b - 1] - t[fr[m]]; cut[np.flatnonzero(m)[0]] = 1  # fmt: skip
     hd = np.where(okm[fr] & oka[fr], np.linalg.norm(palm[fr] - palm_a[fr], axis=1) / hs, np.nan)
-    C = np.stack([hd, np.minimum(since, 3), np.minimum(until, 3), cut, (ids >= 0).sum(1)], 1)
+    C = np.column_stack([hd, cuts, (ids >= 0).sum(1)])
     return dict(t=t[fr], frames=fr, shot=shot_of, H=Hfeat.astype(np.float32), C=C.astype(np.float32), O=O, ids=ids,
                 tracks=tracks, hand_size=hs, ranges=np.array(ranges))  # fmt: skip
 

@@ -14,7 +14,9 @@ A video shows **what** should change in the world: the cup ends up next to the b
 stages:
 
 1. **Understand.** Extract the task from the video: which objects are moved, in which order, and where they end up
-   (*next to X*, *on top of X*, *anywhere free*), together with the 3D path of the hand.
+   (*next to X*, *on top of X*, *anywhere free*), together with the 3D path of the hand. Two independent models watch the
+   clip, one looking at single frames, the other at motion, and a small learned network turns their impressions into the
+   moments of grasping and releasing.
 2. **Transfer.** Rebuild the scene in a physics simulator and adapt the human motion to a robot arm in many randomized
    scenes. Only attempts that actually succeed are kept, so a handful of videos becomes a large set of verified
    demonstrations.
