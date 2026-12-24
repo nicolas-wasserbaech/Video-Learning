@@ -78,9 +78,10 @@ slashes separate different objects (`--object-prompt "mug,cup / book"`). The res
 | File | Content |
 |---|---|
 | `my_clip_task.json` | the task as understood from the video |
+| `my_clip_schritte.txt` | the same steps as sentences (in German) |
 | `my_clip.npz` | the robot trajectory |
 | `my_clip_preview.mp4` | the video with tracked hand and object |
-| `my_clip_compare.mp4` | video and simulated robot side by side |
+| `my_clip_compare.mp4` | video and simulated robot side by side, with the understood steps in words next to them |
 
 **Train a policy** on all clips processed this way, then watch it in new scenes:
 

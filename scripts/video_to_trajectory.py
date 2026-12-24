@@ -36,7 +36,8 @@ mit --out frei wählbar:
   <name>_object.npz     Zwischenergebnis der Objektverfolgung (Cache; wird bei anderem Prompt/Modus neu berechnet)
   <name>_camera.json    geschätzte Kamerageometrie (Cache)
   <name>_preview.mp4    Video mit eingezeichneter Hand, Objekt und Greifzustand (--preview)
-  <name>_compare.mp4    Video und Simulation nebeneinander (--compare)
+  <name>_compare.mp4    Video und Simulation nebeneinander, rechts die verstandenen Schritte in Worten (--compare)
+  <name>_schritte.txt   die verstandenen Schritte in Worten
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ def default_out(video: Path) -> Path:
     return folder / f"{Path(video).stem}.npz"
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import run_trajectory
+from vidlearn.task.language import as_text
 from vidlearn.video.detector import DEFAULT_MODEL, DEFAULT_PROMPT
 from vidlearn.video.pipeline import PipelineOptions, make_spec, process_track, run_video
 from vidlearn.video.preview import write_comparison, write_preview
@@ -177,12 +179,13 @@ def main() -> int:
     print(f"Simulation: {result.sim.summary()}")
     if result.spec is not None:
         print(f"\nAufgabe ({out.with_name(out.stem + '_task.json')}):")
-        print(result.spec.describe())
+        print(as_text(result.spec))
 
     if args.preview:
         print(f"Vorschau: {write_preview(track, res, out.with_name(f'{out.stem}_preview.mp4'), video, obj)}")
     if frames:
-        cmp = write_comparison(track, res, frames, out.with_name(f"{out.stem}_compare.mp4"), video, fps=1 / traj.dt, obj=obj)
+        cmp = write_comparison(track, res, frames, out.with_name(f"{out.stem}_compare.mp4"), video, fps=1 / traj.dt, obj=obj,
+                               spec=result.spec)
         print(f"Vergleich: {cmp}")
 
     if args.play:

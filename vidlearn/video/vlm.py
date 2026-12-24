@@ -22,6 +22,7 @@ import numpy as np
 from vidlearn.paths import MODEL_DIR
 
 DEFAULT_VLM = "Qwen/Qwen3.5-2B"
+SECOND_VLM = "OpenGVLab/InternVL3_5-2B-HF"  # zweiter, unabhängiger Zuschauer (Apache-2.0; understand/agents.py)
 VLM_DIR = MODEL_DIR / "vlm"
 FRAME_WIDTH = 640  # Schlüsselbilder für das Modell verkleinern (weniger Bild-Tokens, weniger Grafikspeicher)
 

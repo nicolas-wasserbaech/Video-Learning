@@ -13,6 +13,7 @@ ungestörte Plan – so sieht die Policy Abweichungen samt Korrektur. Pro Quelle
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -51,6 +52,29 @@ def find_video_sources(folder: str | Path, names=None) -> list[tuple[str, Path]]
 
 def load_sources(paths) -> list[SourceDemo]:
     return [source_from_trajectory(Trajectory.load(p), name) for name, p in paths]
+
+
+def load_certainty(path: str | Path) -> dict:
+    """Sicherheitsurteil je Clip (scripts/train_understanding.py sicherheit): {Clip: {"schritte": [{"sicher": bool}, …]}}."""
+    return json.loads(Path(path).read_text(encoding="utf-8"))["clips"]
+
+
+def understood_only(paths, certainty: dict) -> tuple[list[tuple[str, Path]], set[str], list[str]]:
+    """Nur Quellen, die verstanden wurden: Schritte, die kein unabhängiger Beobachter bestätigt, gelten als nicht verstanden,
+    der Roboter lernt nicht daraus. Clips ohne Urteil auch nicht. Gibt (Videobahnen mit mindestens einem sicheren Schritt,
+    unsichere Schritte "<Clip>#<k>" der übrigen, Hinweise) zurück."""
+    keep, unsure, notes = [], set(), []
+    for name, p in paths:
+        steps = certainty.get(name, {}).get("schritte", [])
+        bad = [k + 1 for k, s in enumerate(steps) if not s["sicher"]]
+        if len(bad) == len(steps):
+            notes.append(f"{name}: " + ("nicht verstanden" if steps else "kein Urteil"))
+            continue
+        keep.append((name, p))
+        unsure |= {f"{name}#{k}" for k in bad}
+        if bad:
+            notes.append(f"{name}: Schritt {', '.join(map(str, bad))} nicht verstanden")
+    return keep, unsure, notes
 
 
 STEP_SETTLE_S = 0.5  # so lange nach dem Loslassen gilt die Objektlage als Ablage (Objekt kommt zur Ruhe) [s]
@@ -124,11 +148,13 @@ def step_sources_from_trajectory(traj: Trajectory, name: str) -> tuple[list[Sour
     return out, notes
 
 
-def load_step_sources(paths, verbose: bool = True) -> list[SourceDemo]:
-    """Schritt-Quellen aller Mehrschritt-Videobahnen (siehe step_sources_from_trajectory)."""
+def load_step_sources(paths, verbose: bool = True, skip=()) -> list[SourceDemo]:
+    """Schritt-Quellen aller Mehrschritt-Videobahnen (siehe step_sources_from_trajectory), ohne die Schritte in skip."""
     out = []
     for name, p in paths:
         srcs, notes = step_sources_from_trajectory(Trajectory.load(p), name)
+        notes += [f"{s.name}: nicht verstanden" for s in srcs if s.name in skip]
+        srcs = [s for s in srcs if s.name not in skip]
         out += srcs
         if verbose:
             kept = ", ".join(s.name.split("#")[1] for s in srcs) or "keiner"
