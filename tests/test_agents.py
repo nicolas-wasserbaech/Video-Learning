@@ -134,3 +134,39 @@ def test_committee_result_is_rebuilt_from_saved_predictions(tmp_path, monkeypatc
     single = [G.decide(clips, "eigene", 0, [a], ep)["steps"]["d"] for a in p]
     assert G.support(step, single) == 2
     assert G.frame_auc(clips, X["p"]) > 0.99
+
+
+def test_two_video_models_are_separate_agents(monkeypatch):
+    t = np.arange(0, 5, 0.1)
+    c, grid = _clip("a", t, 1.0, 3.0), np.arange(0, 5, 0.5)
+    lab = ["Holding [something]", "Putting [something] down"]
+    P = {V.ACTION_DIR: [0.9, 0.1], V.MOTION_DIR: [0.2, 0.8]}
+    monkeypatch.setattr(V, "class_names", lambda: lab)
+    monkeypatch.setattr(V, "load_looks", lambda s, stem, folder=V.ACTION_DIR: {n: {"t": grid, "p": np.tile(P[folder], (10, 1))} for n in V.FIRST})
+    one, two, both = (G.view(c, a)["feat"]["H"] for a in ("handlung", "bewegung", "handlung+bewegung"))
+    assert one.shape == two.shape == (50, 4) and not np.allclose(one, two)
+    assert np.allclose(both, np.concatenate([one, two], 1))
+
+
+def test_internvideo2_sees_all_sixteen_frames_in_two_halves():
+    torch = pytest.importorskip("torch")
+    from vidlearn.understand import internvideo2 as I
+
+    net = I.InternVideo2(dim=32, depth=1, heads=2, out=16, pool_heads=2).eval()
+    assert net(torch.zeros(2, 3, I.FRAMES, I.SIDE, I.SIDE)).shape == (2, I.CLASSES)
+    seen = []
+
+    class Fake:
+        def __call__(self, x):
+            seen.append(x.shape)
+            out = torch.zeros(len(x), I.CLASSES)
+            out[:, 0] = 100.0 * (x.mean((1, 2, 3, 4)) > 0)  # helle Bilder → Klasse 0
+            return out
+
+    w = I.MotionWatcher.__new__(I.MotionWatcher)
+    w.model, w.dev, w.dtype = Fake(), "cpu", torch.float32
+    batch = np.zeros((1, 16, I.SIDE, I.SIDE, 3), np.uint8)
+    batch[:, ::2] = 255  # nur die geraden Bilder sind hell
+    p = w(batch)
+    assert seen == [(1, 3, 8, I.SIDE, I.SIDE)] * 2 and np.isclose(p.sum(), 1, atol=1e-5)
+    assert np.isclose(p[0, 0], (1 + 1 / I.CLASSES) / 2, atol=1e-3)

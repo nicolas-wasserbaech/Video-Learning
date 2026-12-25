@@ -249,6 +249,8 @@ Zahlen in der Form \q{a / b / c} beziehen sich, wenn nicht anders angegeben, auf
 24.12. & Idee des Nutzers: mehrere unabhängige Agenten sehen das Video. Abstimmung aus Qwen und V-JEPA~2 schlägt die Regeln auf allen Sets und
          ersetzt sie in der Pipeline (\texttt{--verstehen netz}): ehrlich 43 / 36 / 14 \pf{} 62 / 56 / 22\pct. Verstandene Schritte
          stehen als deutsche Sätze im Vergleichsvideo. \\
+25.12. & InternVideo2 als dritter Agent getestet: eigene Clips 89 \pf{} 93 von 98 Schritten, YouTube 59 \pf{} 58 von 137. Nicht übernommen.
+         Befund: Die Dekodierung überbrückt Pausen, die die Netze sehen. \\
 \bottomrule
 \end{longtable}
 
@@ -470,6 +472,8 @@ die Policy sieht Zustände (Objektposen), keine Bilder.
         Gegenstand, notfalls vom Ablegen her rückwärts. Fehlt ein Modell, entscheiden die Regeln.
   \item \Verw{} \textbf{Zurückspulen an unklaren Stellen:} kein messbarer Gewinn, auf YouTube eher schlechter. Dieselben Modelle sehen dasselbe Bild nur dichter.
   \item \Verw{} \textbf{InternVL als weiterer Agent:} irrt oft gemeinsam mit Qwen und verwässert die Abstimmung.
+  \item \Verw{} \textbf{InternVideo2 als dritter Agent} (zweites Video-Modell, gleiche Handlungsklassen wie V-JEPA~2): hilft auf eigenen Clips
+        (89 \pf{} 93 von 98), auf YouTube nicht (59 \pf{} 58 von 137). Bleibt als Option im Code.
   \item \Verw{} \textbf{Größere Netze und längeres Training:} kein Gewinn über 81\,000 Parameter bzw.\ 50 Durchgänge hinaus.
   \item \Verw{} \textbf{Pseudo-Labels, Einigkeit als Lehrer, zweite Netzstufe:} kein Gewinn.
 \end{itemize}
@@ -848,6 +852,7 @@ Farbprofile als Identität & trennen dieselbe Tasse nicht & \Verw \\
 Eigenes Netz auf Hand- und Objektmerkmalen & nur Regelniveau, auf YouTube schlechter & \Verw \\
 Zwei unabhängige Agenten (Qwen + V-JEPA~2) mit eigenen Netzen & ehrlich 43 / 36 / 14 \pf{} 62 / 56 / 22\pct, YouTube 16 \pf{} 64 Schritte & \Std \\
 Zurückspulen bei Uneinigkeit & kein messbarer Gewinn & \Verw \\
+InternVideo2 als dritter Agent & eigene Clips besser, YouTube gleich & \Verw{} (Option) \\
 Einigkeit als Maß für \q{verstanden} & YouTube 77 gegen 61\pct\ richtig & \Std{} (Messung) \\
 Größeres Netz, längeres Training & kein Gewinn & \Verw \\
 Qwen benennt Objekte (ohne Labels) & etwa gleich gut wie Labels (Ende-zu-Ende 40 / 37 / 0 gegen 43 / 32 / 3\pct) & \Opt \\
@@ -947,6 +952,7 @@ Ablegen = letzter Kontakt vor Trennung (2D-Box) & Set~B $+$, T1--T23 85 \pf{} 61
   \item \textbf{Mehr annotierte YouTube-Clips:} Der bisher größte Gewinn kam, als 12 andere YouTube-Clips mit im Training waren. Die Testhälfte wird
         einmal am Ende gemessen.
   \item \textbf{Greifen und Ablegen getrennt ausgeben} statt nur \q{hält etwas}, dazu Tempo-Variation der Trainingsclips.
+  \item \textbf{Dekodierung für kurze Pausen:} Zwei Drittel der überbrückten Pausen auf YouTube (Median 1\,s) sind in den Netz-Ausgaben sichtbar.
   \item \textbf{Schritte über bleibende Zustandswechsel:} Ein Schritt ist eine bleibende Änderung der Ruhelage eines
         Objekts zwischen handfreien Schnappschüssen. Die Kontinuität über Schnitte und der Wegfall doppelter Ablagen sind
         seit 14.12.\ Standard; zu prüfen auf der YouTube-Entwicklungshälfte.
