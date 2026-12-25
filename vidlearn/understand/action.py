@@ -26,6 +26,7 @@ from vidlearn.paths import MODEL_DIR
 
 ACTION_MODEL = "facebook/vjepa2-vitl-fpc16-256-ssv2"
 ACTION_DIR = Path("data/understand/handlung_blick")
+MOTION_DIR = Path("data/understand/bewegung_blick")  # zweites Video-Modell (internvideo2.py), gleiche Blicke und Klassen
 N_FRAMES = 16
 SIDE = 256  # Eingabegröße des Modells
 READ_SIDE = 960  # Bilder beim Lesen höchstens so groß
@@ -68,8 +69,8 @@ def motion_center(grays: list[np.ndarray]) -> tuple[float, float] | None:
     return float(np.median(ys)) / d.shape[0], float(np.median(xs)) / d.shape[1]
 
 
-def square(im: np.ndarray, center: tuple[float, float] | None, zoom: bool) -> np.ndarray:
-    """Quadratischer Ausschnitt um die Bewegung, auf SIDE verkleinert: ganz (kürzere Bildseite) oder vergrößert."""
+def square(im: np.ndarray, center: tuple[float, float] | None, zoom: bool, side: int = SIDE) -> np.ndarray:
+    """Quadratischer Ausschnitt um die Bewegung, auf side verkleinert: ganz (kürzere Bildseite) oder vergrößert."""
     import cv2
 
     H, W = im.shape[:2]
@@ -79,7 +80,7 @@ def square(im: np.ndarray, center: tuple[float, float] | None, zoom: bool) -> np
     cy, cx = center or (0.5, 0.5)
     y0 = int(np.clip(cy * H - s / 2, 0, H - s))
     x0 = int(np.clip(cx * W - s / 2, 0, W - s))
-    return cv2.resize(im[y0 : y0 + s, x0 : x0 + s], (SIDE, SIDE), interpolation=cv2.INTER_AREA)
+    return cv2.resize(im[y0 : y0 + s, x0 : x0 + s], (side, side), interpolation=cv2.INTER_AREA)
 
 
 def windows(video: str | Path, times: np.ndarray, half: float) -> Iterator[tuple[list[np.ndarray], list[np.ndarray]]]:
@@ -154,13 +155,14 @@ class ActionWatcher:
 def look(video: str | Path, name: str, t0: float, t1: float, watcher) -> dict:
     """Ein Blick über [t0, t1): {"t", "p"} mit p (T, Klassen)."""
     half, grid, zoom = ACTION_LOOKS[name]
+    side = getattr(watcher, "side", SIDE)
     ts = np.arange(t0, t1, grid)
 
     def batches():
         batch = []
         for ims, grays in windows(video, ts, half):
             c = motion_center(grays)
-            batch.append(np.stack([square(i, c, zoom) for i in ims]))
+            batch.append(np.stack([square(i, c, zoom, side) for i in ims]))
             if len(batch) == BATCH:
                 yield np.stack(batch)
                 batch = []

@@ -4,7 +4,7 @@
 - optional: YOLOE-26 (Objekterkennung), MoGe-2 (Kamerageometrie) und Qwen3.5 (Bild-Sprach-Modell), falls installiert
 
 Aufruf:  python scripts/setup_assets.py
-         python scripts/setup_assets.py --gremium    # zusätzlich die Zuschauer InternVL3.5 und V-JEPA 2 (6 GB, vidlearn/understand/agents.py)
+         python scripts/setup_assets.py --gremium    # zusätzlich die Zuschauer InternVL3.5, V-JEPA 2 und InternVideo2 (6,6 GB, vidlearn/understand/agents.py)
 """
 
 from __future__ import annotations
@@ -123,8 +123,10 @@ def setup_segment() -> bool:
 
 
 def setup_committee() -> bool:
-    """Zwei weitere Zuschauer für das Gremium einmalig laden: InternVL3.5-2B (Apache-2.0) und V-JEPA 2 (MIT). Danach offline."""
+    """Weitere Zuschauer für das Gremium einmalig laden: InternVL3.5-2B (Apache-2.0), V-JEPA 2 (MIT) und InternVideo2 L/14 (für die
+    Gewichte ist keine Lizenz angegeben, Code Apache-2.0). Danach offline."""
     sys.path.insert(0, str(ROOT))
+    from vidlearn.understand import internvideo2
     from vidlearn.understand.action import ACTION_MODEL, action_available, download_action
     from vidlearn.video.vlm import SECOND_VLM, download_model, vlm_available
 
@@ -134,7 +136,10 @@ def setup_committee() -> bool:
     if not action_available():
         print(f"Lade {ACTION_MODEL} (einmalig, nur Download) ...")
         download_action()
-    print(f"Gremium OK ({SECOND_VLM}, {ACTION_MODEL}, lokal)")
+    if not internvideo2.available():
+        print(f"Lade {internvideo2.REPO}, {internvideo2.FILE} (einmalig, nur Download) ...")
+        internvideo2.download()
+    print(f"Gremium OK ({SECOND_VLM}, {ACTION_MODEL}, InternVideo2 L/14, lokal)")
     return True
 
 

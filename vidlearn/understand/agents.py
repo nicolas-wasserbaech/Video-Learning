@@ -1,10 +1,11 @@
 """Gremium: mehrere Agenten sehen dasselbe Video, stimmen ab und spulen dort zurück, wo sie sich uneinig sind (Idee des Nutzers).
 
-Vier Agenten mit verschiedenen "Augen"; keiner teilt eine Eingabe mit einem anderen:
+Agenten mit verschiedenen "Augen"; keiner teilt eine Eingabe mit einem anderen:
   hand       Handspur und Objekt-Spuren (MediaPipe, YOLOE, DINOv2)
   qwen       Bild-Sprach-Modell Qwen3.5-2B (watch.py)
   intern     Bild-Sprach-Modell InternVL3.5-2B, andere Bilderkennung, dieselben Fragen
   handlung   Video-Modell V-JEPA 2, erkennt Handlungen an der Bewegung (action.py)
+  bewegung   Video-Modell InternVideo2 L/14, dieselben Handlungsklassen, anders vortrainiert (internvideo2.py)
 Jeder Agent ist ein kleines Netz, das nur die Eindrücke *seines* Beobachters in "die Hand hält etwas" (je Bild, 0…1) übersetzt,
 gelernt auf den annotierten eigenen Clips. Alle kennen die Schnittmarken, sonst nichts Gemeinsames.
 
@@ -39,6 +40,7 @@ from vidlearn.understand.watch import FIRST, REWIND, WATCH_DIR, load_watch
 
 AGENTS = ("hand", "qwen", "intern", "handlung")
 WATCH_DIRS = {"qwen": WATCH_DIR, "intern": Path("data/understand/intern_blick")}
+ACTION_DIRS = {"handlung": action.ACTION_DIR, "bewegung": action.MOTION_DIR}
 OUT = Path("data/understand/ohne/agenten")
 CUT_COLUMNS = (1, 2, 3)  # Spalten von feat["C"], die nur aus den Schnitten kommen (0 und 4: Hand- bzw. Objekterkennung)
 CHECKS = ("eigene", "setb", "fremd", "gemischt")
@@ -55,11 +57,11 @@ def _vlm_view(c: dict, who: str, close: bool) -> np.ndarray:
     return np.stack([*X, np.mean(X[:2], 0)], 1)
 
 
-def _action_view(c: dict, close: bool) -> np.ndarray:
-    d = (c.get("looks") or {}).get("handlung") or action.load_looks(c["set"], c["stem"])
+def _action_view(c: dict, who: str, close: bool) -> np.ndarray:
+    d = (c.get("looks") or {}).get(who) or action.load_looks(c["set"], c["stem"], ACTION_DIRS[who])
     names = action.FIRST + (action.REWIND if close else ())
     if any(n not in d for n in names):
-        raise SystemExit(f"Blicke fehlen für {c['key']} (handlung) – erst scripts/watch_videos.py --zuschauer handlung")
+        raise SystemExit(f"Blicke fehlen für {c['key']} ({who}) – erst scripts/watch_videos.py --zuschauer {who}")
     t, lab = c["feat"]["t"], action.class_names()
     cols = []
     for n in names:
@@ -73,7 +75,7 @@ def view(c: dict, agent: str, close: bool = False) -> dict:
     if agent == "hand":
         return c
     parts = agent.split("+")  # "hand+qwen+…" = ein Netz mit allen Eindrücken
-    X = np.concatenate([_action_view(c, close) if a == "handlung" else _vlm_view(c, a, close) for a in parts if a != "hand"], 1)
+    X = np.concatenate([_action_view(c, a, close) if a in ACTION_DIRS else _vlm_view(c, a, close) for a in parts if a != "hand"], 1)
     c = copy.copy(c)
     f = c["feat"] = dict(c["feat"])
     if "hand" in parts:
@@ -209,7 +211,7 @@ def decide(clips: list[dict], check: str, rep: int, who: list[str], epochs: dict
 
 
 # ------------------------------------------------------------------------------------------------ Bericht
-NAMES = {"hand": "Hände/Objekte", "qwen": "Qwen", "intern": "InternVL", "handlung": "V-JEPA 2"}
+NAMES = {"hand": "Hände/Objekte", "qwen": "Qwen", "intern": "InternVL", "handlung": "V-JEPA 2", "bewegung": "InternVideo2"}
 TITLES = {"eigene": "Eigene Clips (61, Kreuzvalidierung)", "setb": "Set B, gelernt nur auf Training + T1–T23",
           "fremd": "YouTube-Entwicklung, gelernt nur auf eigenen Clips",
           "gemischt": "YouTube-Entwicklung, gelernt auf eigenen und den übrigen 12 YouTube-Clips"}  # fmt: skip

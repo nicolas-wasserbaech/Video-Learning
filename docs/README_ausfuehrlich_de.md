@@ -961,6 +961,28 @@ auf YouTube, mit je 12 anderen YouTube-Clips im Training:
 - **Vorbehalt:** Die beste Zusammenstellung wurde auf denselben Clips aus rund 35 Fassungen herausgesucht. Ob sie auf neuen Videos genauso gut ist, zeigt
   erst neues Material.
 
+**InternVideo2 als dritter Agent** (25.12., `--zuschauer bewegung`): ein zweites Video-Modell mit denselben 174 Handlungsklassen wie V-JEPA 2, aber
+anders vortrainiert ([InternVideo2 L/14, SSv2](https://huggingface.co/OpenGVLab/InternVideo2_distillation_models); Code Apache-2.0, für die Gewichte ist
+keine Lizenz angegeben). `internvideo2.py` baut es ohne `flash_attn` nach und rechnet gleich wie das Original (Unterschied unter 10⁻⁶).
+Vergleiche vorab festgelegt, 50 Durchgänge:
+
+| gefundene Schritte | Eigene Clips (98) | Set B (30) | YouTube, nur eigene Clips im Training (137) | YouTube, auch YouTube-Clips im Training (137, 5 frische Wiederholungen) |
+|---|---|---|---|---|
+| InternVideo2 allein | 91 | 23 | 19 | 29 |
+| V-JEPA 2 allein | 90 | 24 | 20 | 36 |
+| **Qwen + V-JEPA 2** (Pipeline) | 89 | 25 | 28 | **59** |
+| Qwen + V-JEPA 2 + InternVideo2 | **93** | 25 | 35 | 58 |
+
+- **Nicht übernommen:** Auf eigenen Clips hilft die dritte Stimme (7 Clips besser, 0 schlechter; p = 0,02), auf YouTube in der Fassung der Pipeline
+  nicht. Beide Video-Modelle sind auf denselben Videos gelernt und irren öfter gemeinsam (Zusammenhang der Fehler 0,35–0,57) als
+  jedes von ihnen mit Qwen (0,07–0,41). Bleibt Option.
+- **Die heutige Abstimmung hat sich bestätigt:** Qwen + V-JEPA 2 findet auch in den frischen Wiederholungen 59 Schritte (vorher 61).
+- **Nebenbefund:** Mit drei Agenten urteilt das Gremium je Bild besser (AUC 0,88 statt 0,87), verschmilzt aber mehr Nachbarschritte (44 statt 35 von
+  137). Bei zwei Dritteln der überbrückten Pausen sehen die Netze die Pause (Median 1 s), die Dekodierung verschluckt sie. Deren Werte sind vor allem
+  auf eigene Clips mit langen Pausen eingestellt.
+
+Berichte: `data/eval/verstehen_internvideo2_20261225_130016.md`, `verstehen_internvideo2_wiederholungen_20261225.md`.
+
 **Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
 314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
 Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
@@ -1417,8 +1439,9 @@ vidlearn/understand/tracklets.py, features.py  Verstehens-Netz: Objekt-Spuren oh
 vidlearn/understand/model.py, train.py, decode.py  Netz (verschiedene Größen), Training in Faltungen, Dekodierung zu Schritten
 vidlearn/understand/apply.py  Gremium in der Pipeline (`--verstehen netz`): fertiges Modell, Schritte und Zeiten je Video
 vidlearn/video/step_carries.py  Welcher Gegenstand gehört zu jedem gelernten Schritt (SAM 2 vorwärts, rückwärts, notfalls Hand)
-vidlearn/understand/agents.py  Gremium: vier Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
+vidlearn/understand/agents.py  Gremium: Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
 vidlearn/understand/watch.py, action.py  Zuschauer: Qwen und InternVL (Bilder), V-JEPA 2 (Bewegung)
+vidlearn/understand/internvideo2.py  Zuschauer InternVideo2 L/14 (Bewegung, Option): Nachbau ohne flash_attn
 vidlearn/understand/inputs.py  Eingabe-Fassungen des ersten Netzes mit Zuschauer
 vidlearn/understand/committee.py, observers.py  Mehrere Beobachter: Einigkeit, Lehrer, sicher / nicht verstanden, Berichte
 vidlearn/understand/unseen.py  Prüfung auf fremdem Material (YouTube-Entwicklung), Netzgrößen
