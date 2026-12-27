@@ -2,8 +2,9 @@
 import numpy as np
 import pytest
 
-from vidlearn.understand.decode import decode_steps, segments, viterbi_hold
+from vidlearn.understand.decode import decode_steps, segments, viterbi_grid, viterbi_hold
 from vidlearn.understand.tracklets import build_tracklets
+from vidlearn.understand.train import choose_by_steps, choose_params
 from vidlearn.video.object_states import N_HIST, FrameDetections
 
 
@@ -46,6 +47,35 @@ def test_viterbi_suppresses_short_blips_and_keeps_long_carry():
     p[80:81] = 0.8  # einzelnes Flackern
     s = viterbi_hold(p, switch=4.0)
     assert s[20:60].all() and not s[61:].any()
+
+
+def test_viterbi_grid_equals_single_runs():
+    rng = np.random.default_rng(3)
+    p = np.clip(np.convolve(rng.random(300), np.ones(7) / 7, "same") * 1.8 - 0.4, 0, 1)
+    sw = [0.0, 0.5, 2.0, 8.0]
+    for s, row in zip(sw, viterbi_grid(p, sw)):
+        assert (row == viterbi_hold(p, s)).all()
+
+
+def test_values_are_chosen_by_steps_so_that_short_pauses_stay():
+    """Schneller Clip: Ein Schritt ist immer falsch, der Clip also nie ganz richtig. Nach ganzen Clips gewählt überbrückt die
+    Dekodierung seine kurzen Pausen; nach gefundenen Schritten bleiben sie. Der langsame Clip mit kurzem Zweifel bleibt heil."""
+    t = np.arange(0, 30, 0.1)
+    fast = [(1.0 + 3 * i, 3.2 + 3 * i) for i in range(9)]
+    p = np.full(len(t), 0.05)
+    for g, r in fast:
+        p[(t >= g) & (t <= r)] = 0.95
+    p[(t > 3.25) & (t < 3.95) | (t > 6.25) & (t < 6.95) | (t > 9.25) & (t < 9.95)] = 0.4  # Pause nur schwach zu sehen
+    q = np.full(len(t), 0.05)
+    q[(t >= 5) & (t <= 15)] = 0.95
+    q[(t > 9) & (t < 9.3)] = 0.45
+    ids = np.full((len(t), 1), -1)
+    clips = [{"key": "schnell", "feat": {"t": t, "ids": ids}, "ann": [*fast, (28.5, 29.5)]}, {"key": "langsam", "feat": {"t": t, "ids": ids}, "ann": [(5.0, 15.0)]}]
+    par = choose_by_steps(clips, {"schnell": p, "langsam": q})
+    steps = lambda x: [(s["t_grasp"], s["t_release"]) for s in decode_steps(t, x, np.zeros((len(t), 1)), ids, par)]  # noqa: E731
+    assert len(steps(p)) == 9 and len(steps(q)) == 1
+    old = choose_params(clips, {"schnell": (p, np.zeros((len(t), 1))), "langsam": (q, np.zeros((len(t), 1)))})
+    assert len(decode_steps(t, p, np.zeros((len(t), 1)), ids, old)) < 9
 
 
 def test_decode_steps_picks_source_and_target_tracks():

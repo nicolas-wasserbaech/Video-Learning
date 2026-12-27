@@ -1,7 +1,7 @@
 """B1: physikalisch beschränkte Dekodierung – aus den Netz-Ausgaben je Bild ganze Schritte machen.
 
 Zwei Zustände (Hand frei / hält ein Objekt), Viterbi über den Clip: Wechsel kosten SWITCH (gelernt auf den
-Trainingsfaltungen, nicht von Hand gesetzt), Tragephasen kürzer als MIN_CARRY und Pausen kürzer als MIN_GAP gibt es nicht.
+Trainingsclips, nicht von Hand gesetzt; `choose_by_steps`), Tragephasen kürzer als MIN_CARRY und Pausen kürzer als MIN_GAP gibt es nicht.
 Je Schritt dann das Objekt: Ausgangsspur = Spur mit der größten Summe p(Objekt der Handlung) kurz vor/nach dem Greifen,
 Zielspur entsprechend um das Ablegen."""
 from __future__ import annotations
@@ -28,6 +28,24 @@ def viterbi_hold(p: np.ndarray, switch: float, eps: float = 1e-4) -> np.ndarray:
     s[-1] = int(np.argmax(score))
     for i in range(T - 1, 0, -1):
         s[i - 1] = back[i, s[i]]
+    return s
+
+
+def viterbi_grid(p: np.ndarray, switches, eps: float = 1e-4) -> np.ndarray:
+    """viterbi_hold für viele Wechselkosten auf einmal, Ergebnis (len(switches), T) – für die Wahl der Dekodier-Werte."""
+    p = np.clip(p, eps, 1 - eps)
+    x, sw = np.log(p) - np.log(1 - p), np.asarray(switches, float)  # nur der Unterschied hält − frei zählt
+    T, n = len(p), len(sw)
+    free, hold = np.zeros(n), np.full(n, x[0])
+    keep = np.ones((T, 2, n), bool)  # Zustand kommt aus demselben Zustand
+    for i in range(1, T):
+        a, b = hold - sw, free - sw
+        keep[i] = free >= a, hold >= b
+        free, hold = np.maximum(free, a), np.maximum(hold, b) + x[i]
+    s = np.zeros((n, T), int)
+    s[:, -1] = hold > free
+    for i in range(T - 1, 0, -1):
+        s[:, i - 1] = np.where(keep[i, s[:, i], np.arange(n)], s[:, i], 1 - s[:, i])
     return s
 
 

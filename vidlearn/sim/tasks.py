@@ -374,7 +374,7 @@ class SpecTask(Task):
 
 
 TASKS: dict[str, type[Task]] = {t.name: t for t in (ReachTask, PickPlaceTask, StackTask)}
-SPEC_COLORS = ("red", "blue", "yellow", "orange", "purple")
+SPEC_COLORS = ("red", "blue", "yellow", "orange", "purple", "green", "cyan", "pink", "brown", "white")
 NEAR_MIN, NEAR_MAX = 0.065, 0.15  # Abstand der Würfelmitten bei "near" [m] (5-cm-Würfel berühren sich nicht)
 
 

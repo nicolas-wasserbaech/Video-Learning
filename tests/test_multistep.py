@@ -60,7 +60,7 @@ def test_spec_task_desc_validation():
     with pytest.raises(ValueError):
         spec_task_desc(2, [{"obj": 0, "goal": "fly"}])
     with pytest.raises(ValueError):
-        spec_task_desc(9, [{"obj": 0, "goal": "zone"}])
+        spec_task_desc(11, [{"obj": 0, "goal": "zone"}])
 
 
 # ------------------------------------------------------------------ Verstehen: mehrere Objekte, Stapeln

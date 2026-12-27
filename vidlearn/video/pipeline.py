@@ -38,6 +38,7 @@ from vidlearn.video.object_states import (
 )
 from vidlearn.video.objects import ObjectTrack, find_moved_object, select_object_interactive, track_object
 from vidlearn.video.retarget import RetargetConfig, RetargetResult, retarget
+from vidlearn.video.storyboard import prompt_from_story, storyboard
 from vidlearn.video.shots import camera_groups, detect_shots, merge_same_camera, shot_ranges
 
 # Eine Einstellung wird nur verworfen, wenn MoGe praktisch keine Tischebene findet. Der Ebenenanteil liegt bei gültigen
@@ -74,6 +75,8 @@ class PipelineOptions:
     # (object_states: genannte Objekte, Viterbi)
     tracker: str = "greifen"
     # nie bewegte Objekte (Tasse, Maus, Buch …) am Clipanfang erkennen und als ruhende Würfel in die Szene stellen
+    kamerabewegung: bool = True  # Schwenk/Zoom der Kamera herausrechnen (camera_motion.py; nur mit verstehen "netz")
+    bestand: bool = True  # laufende Bestandsaufnahme der Plätze (inventory.py; nur mit Drehbuch): verschmolzene Schritte teilen
     static_objects: bool = False
     # zeitverzögerte Schnitte erkennen (die neue Einstellung wiederholt ein Stück der Handlung) und überspringen
     replays: bool = True
@@ -90,6 +93,9 @@ class PipelineOptions:
     # mit gelernter Auswertung (understand/apply.py), das Objekt je Schritt bestimmt dann step_carries; "regeln" = carries.find_carries
     # (auch der Rückfall, wenn ein Modell fehlt)
     verstehen: str = "netz"
+    # Drehbuch (storyboard.py; nur ohne vorgegebene Namen und mit "netz"): erst je gelerntem Schritt den gegriffenen Gegenstand
+    # bestimmen, danach Hand und Objekte suchen – statt alle Objekte des Clips auf einmal aufzählen zu lassen
+    drehbuch: bool = True
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -180,7 +186,8 @@ def load_or_detect(video: Path, det, cache: Path, opts) -> FrameDetections:
 
 
 def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=None,
-                         groups=None) -> tuple[ObjectTrack | None, HandTrack]:  # fmt: skip
+                         groups=None, learned: dict | None = None,
+                         named: list | None = None) -> tuple[ObjectTrack | None, HandTrack]:  # fmt: skip
     """Objekt bestimmen und verfolgen; Ergebnis zwischenspeichern. Gibt (Objektspur, Handspur) zurück – die
     Handspur ggf. mit der Hand, die mit dem Objekt hantiert (pro Einstellung gewählt).
 
@@ -201,7 +208,8 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
         wanted.update(zustandswechsel=True)
     if opts.ortswechsel:
         wanted.update(ortswechsel=True)
-    learned = learned_steps(video, track, out, opts, ranges) if opts.verstehen == "netz" and opts.tracker == "greifen" else None
+    if learned is None and uses_net(opts):
+        learned = learned_steps(video, track, out, opts, ranges)
     if learned:
         wanted.update(verstehen=learned["model"])
     manual = bool(opts.object_box) or opts.object == "mark"
@@ -248,11 +256,33 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                 cfile = out.with_name(f"{out.stem}_carries.pkl")
                 steps = None
                 if learned:  # Schritte und Zeiten vom Gremium statt aus Regeln (eigener Zwischenspeicher)
-                    from vidlearn.video.step_carries import STEP_CARRY_VERSION
+                    from vidlearn.video.step_carries import STEP_CARRY_VERSION, STORY_CARRY_VERSION
 
+                    cam = None
+                    if opts.kamerabewegung:
+                        from vidlearn.video import camera_motion
+
+                        cam = camera_motion.load_or_estimate(video, track, ranges, out.with_name(f"{out.stem}_kamerabewegung.npz"),
+                                                             opts.redetect)  # fmt: skip
+                        if cam.any():
+                            print("  Kamera bewegt sich (bis " + ", ".join(f"{s:.0%}" for s, m in zip(cam.shift, cam.moving) if m)
+                                  + " der Bildbreite) – wird herausgerechnet")
+                            dets.cam = cam
+                    if opts.bestand and named is not None:  # zwei neue Gegenstände nach einem Schritt = zwei Schritte
+                        from vidlearn.video.inventory import split_steps
+
+                        parts, owner = split_steps(learned["steps"], dets, ranges, width)
+                        if len(parts) > len(learned["steps"]):
+                            print("  Mehrere Gegenstände in einem Schritt dazugekommen – geteilt: " + ", ".join(
+                                f"{s['t_grasp']:.1f}-{s['t_release']:.1f} s" for s in parts if s.get("geteilt")))
+                            learned, named = {**learned, "steps": parts}, [named[k] for k in owner]
                     steps = [(s["t_grasp"], s["t_release"]) for s in learned["steps"]]
                     ckey = {k: v for k, v in ckey.items() if k not in ("zustandswechsel", "oeffnen")}
                     ckey.update(schritte=[[round(x, 3) for x in s] for s in steps], schritt_version=STEP_CARRY_VERSION)
+                    if named is not None:
+                        ckey["drehbuch"] = [STORY_CARRY_VERSION, named]
+                    if dets.cam is not None:  # (nur dann im Schlüssel – mit stehender Kamera ändert sich nichts)
+                        ckey["kamera"] = camera_motion.VERSION
                     cfile = out.with_name(f"{out.stem}_carries_netz.pkl")
                 if opts.redetect:
                     from vidlearn.video.carries import mask_cache_path
@@ -267,7 +297,7 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                         by_object=opts.zustandswechsel,
                                                                         drop_repeats=opts.zustandswechsel and not defer,
                                                                         relocate=opts.ortswechsel, opening=opts.oeffnen,
-                                                                        steps=steps)  # fmt: skip
+                                                                        steps=steps, named=named if learned else None)  # fmt: skip
                 replay_info = None
                 if obj is not None and opts.replays:
                     # zeitverzögerte Schnitte: wiederholt die neue Einstellung ein Stück der Handlung, wird sie dort
@@ -278,6 +308,8 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                     reps = detect_replays(hand2, ranges, carries, assign) if len(assign) == len(carries) else []
                     if reps:
                         r2, g2, skip2 = split_for_replays(ranges, groups, track.t, reps)
+                        if dets.cam is not None:
+                            dets.cam = dets.cam.split(r2)
                         ckey2 = {**ckey, "shots": [list(r) for r in r2], "ignore": sorted(skip2),
                                  "replay_version": REPLAY_CACHE_VERSION}
                         cfile2 = cfile.with_name(f"{cfile.stem}_replay.pkl")
@@ -288,7 +320,7 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                               key=ckey2, ignore=skip2,
                                                                               by_object=opts.zustandswechsel,
                                                                               relocate=opts.ortswechsel, opening=opts.oeffnen,
-                                                                              steps=steps)  # fmt: skip
+                                                                              steps=steps, named=named if learned else None)  # fmt: skip
                         if obj_r is not None:
                             obj, hand2, choice2 = obj_r, hand_r, choice_r
                             replay_info = {"replays": [{"shot": r.shot, "t_cut": round(r.t_cut, 3), "delay": round(r.delay, 3),
@@ -300,7 +332,7 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                                 cache=cfile, key=ckey, by_object=True,
                                                                                 drop_repeats=True,
                                                                                 relocate=opts.ortswechsel, opening=opts.oeffnen,
-                                                                                steps=steps)  # fmt: skip
+                                                                                steps=steps, named=named if learned else None)  # fmt: skip
                 if obj is not None:
                     # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
                     final = (["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
@@ -311,6 +343,10 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                     if replay_info:
                         obj.meta.update(replay_info)
                     obj.save(cache)
+                    from vidlearn.video.inventory import in_sight
+
+                    obj.motion = dets.cam  # (für Retargeting und Bildpunkte → Roboter; nicht gespeichert)
+                    obj.in_sight = in_sight(dets, obj)  # (nur für die Vorschau, nicht gespeichert)
                     hand2.save(cache.with_name(f"{out.stem}_hands_carries.npz"))  # Hand am Objekt (Retargeting)
                     return obj, hand2
                 print("  Keine Tragephase gefunden – Zustands-Tracker.")
@@ -358,6 +394,11 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
     obj.meta.update(wanted, method=method)
     obj.save(cache)
     return obj, track
+
+
+def uses_net(opts) -> bool:
+    """Entscheidet das gelernte Verstehen, wann gegriffen und abgelegt wird?"""
+    return opts.verstehen == "netz" and opts.tracker == "greifen"
 
 
 def learned_steps(video: Path, track: HandTrack, out: Path, opts, ranges) -> dict | None:
@@ -454,6 +495,22 @@ def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, opts
     return cams
 
 
+def step_places(track: HandTrack, obj: ObjectTrack | None, steps: list[dict] | None, groups=None, skip=()) -> list | None:
+    """Je Schritt: (Frame, Box) des Gegenstands kurz vor dem Greifen und kurz nach dem Ablegen (retarget, Lagen aus dem Bild). None, wenn der
+    Clip mehrere Kameras hat: Ohne die Handbahn ist ihre Lage zueinander unbekannt."""
+    used = {g for i, g in enumerate(groups or [0]) if i not in (skip or ())}
+    if not steps or len(used) != 1 or any(s.get("t_grasp") is None for s in steps):
+        return None
+
+    def at(i, o):
+        i = int(np.clip(i, 0, len(track) - 1))
+        b = np.asarray(obj.obj_boxes[i, o], float)
+        return i, (b if np.isfinite(b).all() and b[2] > 0 and b[3] > 0 else None)
+
+    ends = [track.t[-1] if s.get("t_release") is None else s["t_release"] for s in steps]
+    return [(at(np.searchsorted(track.t, s["t_grasp"]) - 1, s["obj"]), at(np.searchsorted(track.t, e) + 1, s["obj"])) for s, e in zip(steps, ends)]
+
+
 def process_track(
     track: HandTrack,
     obj: ObjectTrack | None,
@@ -498,7 +555,8 @@ def process_track(
     replay_skips = set(extra_skip or ())
     skip |= replay_skips
     res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera, shots=ranges, cameras=cameras,
-                   groups=groups, skip=skip, steps_info=steps_info, replay_skips=replay_skips)  # fmt: skip
+                   groups=groups, skip=skip, steps_info=steps_info, replay_skips=replay_skips,
+                   motion=getattr(obj, "motion", None), places=step_places(track, obj, steps_info, groups, skip))  # fmt: skip
     sim, frames = simulate(res.trajectory, cfg.task, record_camera)
     return PipelineResult(track, obj, ranges, cameras, cfg, groups, skip, res, sim, frames)
 
@@ -861,6 +919,18 @@ def vlm_answer(video: Path, track: HandTrack, out: Path, opts: PipelineOptions) 
     return data
 
 
+def tell_story(video: Path, out: Path, opts, steps: list[dict]) -> list[dict] | None:
+    """Drehbuch (storyboard.py): Gegenstand je gelerntem Schritt, bevor Hand und Objekte gesucht werden."""
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    told = storyboard(video, [(s["t_grasp"], s["t_release"]) for s in steps], out.with_name(f"{out.stem}_drehbuch.json"), redo=opts.redetect)
+    if told:
+        print("Reihenfolge der Gegenstände: " + ", ".join(" ".join(s["names"][0][:2]).strip() if s["names"] else "?" for s in told))
+    return told
+
+
 def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str | None = None) -> PipelineResult:
     """Kompletter Ablauf für eine Videodatei: Hand, Schnitte, Objekt, Kamera, Retargeting, Simulation."""
     video, out = Path(video), Path(out)
@@ -879,15 +949,22 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
     if len(ranges) > 1:
         print(f"{len(ranges)} Einstellungen (Schnitte bei " + ", ".join(f"{track.t[a]:.1f} s" for a, _ in ranges[1:]) + ")")
     vlm = vlm_answer(video, track, out, opts)  # lokales Bild-Sprach-Modell (falls installiert): Objekte, Unterlagen
+    learned = named = None
     if opts.object_prompt.strip().lower() == "auto":  # ohne Annotation: das Modell benennt die bewegten Objekte
         from vidlearn.video.vlm import prompt_from_answer
 
-        prompt = (prompt_from_answer(vlm) if vlm else None) or DEFAULT_PROMPT
+        prompt = prompt_from_answer(vlm) if vlm else None
+        if opts.drehbuch and uses_net(opts):  # erst das ganze Video: was wird in welcher Reihenfolge gegriffen?
+            learned = learned_steps(video, track, out, opts, ranges)
+            told = tell_story(video, out, opts, learned["steps"]) if learned else None
+            by_step, owner = prompt_from_story(told, prompt) if told else (None, None)
+            prompt, named = (by_step, owner) if by_step else (prompt, None)
+        prompt = prompt or DEFAULT_PROMPT
         print(f"Objekte (lokales Bild-Sprach-Modell): {prompt}")
         opts = replace(opts, object_prompt=normalize_prompt(prompt))
     obj = None
     if opts.object != "none" or opts.object_box:
-        obj, track = load_or_track_object(video, track, out, opts, ranges, groups)
+        obj, track = load_or_track_object(video, track, out, opts, ranges, groups, learned, named)
     replay_skip: set[int] = set()
     if obj is not None and obj.meta.get("replays"):  # Einstellungen nach Wiederholungen geteilt (load_or_track_object)
         ranges = [tuple(r) for r in obj.meta["shots"]]
@@ -906,9 +983,9 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
     result = process_track(track, obj, opts, ranges, cameras, record_camera, groups, extra_skip=replay_skip)
     result.vlm = vlm
     result.replays = obj.meta.get("replays") if obj is not None else None
-    result.spec = make_spec(result, video, out, opts)
+    result.spec = make_spec(result, video, out, opts, twins=named is not None)
     notes = add_reference_objects(result, result.spec)  # Bezugsobjekte ("neben X") an ihrer Lage aus dem Video
-    if opts.static_objects:  # nie bewegte Objekte (Option)
+    if opts.static_objects:  # nie bewegte Objekte mit in die Szene (Option)
         notes += add_static_objects(result, result.spec)
     if notes:
         for n in notes:
@@ -923,7 +1000,7 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
     return result
 
 
-def make_spec(result: PipelineResult, video: Path | None, out: Path | None, opts: PipelineOptions) -> TaskSpec:
+def make_spec(result: PipelineResult, video: Path | None, out: Path | None, opts: PipelineOptions, twins: bool = False) -> TaskSpec:
     """Aufgabenbeschreibung erzeugen (mit Bezugsobjekten, falls Video + Detektor vorhanden) und als
     <name>_task.json speichern."""
     det = None
@@ -935,7 +1012,9 @@ def make_spec(result: PipelineResult, video: Path | None, out: Path | None, opts
     extra = []  # Unterlagen und Bezüge, die das Bild-Sprach-Modell genannt hat (z. B. "cutting board")
     for e in ((result.vlm or {}).get("supports") or []) + ((result.vlm or {}).get("references") or []):
         extra += [e["name"], *e.get("synonyms", [])[:2]]
-    spec = spec_from_result(result, video, det, opts.object_prompt, context_extra=extra, static=opts.static_objects)
+    names = tuple(dict.fromkeys(x for g in prompt_groups(opts.object_prompt) for x in g)) if twins else ()
+    spec = spec_from_result(result, video, det, opts.object_prompt, context_extra=extra, static=opts.static_objects,
+                            twins=names)  # fmt: skip
     if out is not None:
         spec.save(Path(out).with_name(f"{Path(out).stem}_task.json"))
     return spec

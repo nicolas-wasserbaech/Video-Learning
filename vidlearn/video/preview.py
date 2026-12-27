@@ -1,7 +1,9 @@
 """Vorschau-/Vergleichsvideos zur Kontrolle der Video-Pipeline.
 
-- write_preview:    Quellvideo mit erkannten Landmarks, Greifpunkt (grün = offen, rot = geschlossen), Objektbox
-                    (gelb = liegt, rot = gegriffen) und Messwerten
+- write_preview:    Quellvideo mit erkannten Landmarks, Greifpunkt (grün = offen, rot = geschlossen), Objektboxen
+                    (rot = in der Hand, gelb = wird als Nächstes gegriffen, grau = liegt; dünn = in diesem Bild nicht gemessen,
+                    sondern überbrückt; die Nummer ist die aus der Schrittliste) und Messwerten. Es sind genau die Boxen, mit
+                    denen die Pipeline rechnet, für jedes Videobild einzeln.
 - write_comparison: Quellvideo (links) und Simulation (rechts) zeitlich synchron nebeneinander; mit TaskSpec rechts daneben
                     eine Tafel mit den verstandenen Schritten in Worten (der laufende Schritt ist hervorgehoben)
 Bei synthetischen Tracks (kein Video) wird auf einen neutralen Hintergrund gezeichnet.
@@ -22,7 +24,9 @@ from vidlearn.video.objects import ObjectTrack
 from vidlearn.video.retarget import RetargetResult
 
 OPEN_RGB, CLOSED_RGB = (40, 220, 80), (235, 50, 50)
+NEXT_RGB, REST_RGB = (250, 210, 40), (190, 195, 205)
 MAX_WIDTH = 960
+NO_SCENE = ["Szene NICHT aus dem Video:", "Würfel zufällig gestellt"]  # steht im Bild, wenn sich die Szene nicht nachstellen ließ
 PANEL_WIDTH = 440  # Tafel mit den verstandenen Schritten [px] bei 480 px Bildhöhe
 PANEL_BG, PANEL_NOW = (28, 30, 34), (52, 60, 76)
 STATUS_RGB = {"erledigt": (110, 200, 130), "läuft": (255, 190, 70), "kommt noch": (140, 145, 155)}
@@ -79,13 +83,42 @@ def _source_frames(track: HandTrack, video: str | Path | None):
         yield i, rgb
 
 
+def _box(img, box, scale: float, color, thick: int, label: str = "") -> None:
+    x, y, w, h = (np.asarray(box) * scale).astype(int)
+    cv2.rectangle(img, (x, y), (x + w, y + h), color, thick, cv2.LINE_AA)
+    if label:
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        x0, y0 = int(np.clip(x, 0, max(img.shape[1] - tw - 6, 0))), max(y - th - 7, 0)
+        cv2.rectangle(img, (x0, y0), (x0 + tw + 6, y0 + th + 7), color, -1)
+        cv2.putText(img, label, (x0 + 3, y0 + th + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (20, 20, 20), 1, cv2.LINE_AA)
+
+
+def draw_objects(img: np.ndarray, obj: ObjectTrack, i: int, scale: float) -> None:
+    """Alle verfolgten Gegenstände in Bild i, mit Nummer wie in der Schrittliste (verschieden benannte: mit Namen)."""
+    names = [str(o.get("name", "")) for o in obj.meta.get("objects") or []]
+    tag = lambda k: str(k + 1) if k >= len(names) or not names[k] or names[k][-1].isdigit() else names[k]  # noqa: E731
+    n = obj.obj_state.shape[1]
+    held = [k for k in range(n) if obj.obj_state[i, k] == -1]
+    grasps = [(s["t_grasp"], s["obj"]) for s in obj.meta.get("steps") or [] if s.get("t_grasp") is not None]
+    soon = next((o for t, o in sorted(grasps) if t >= obj.t[i]), None) if not held else None
+    seen = getattr(obj, "in_sight", None)  # inventory.in_sight: was gerade niemand sieht, bekommt keinen Kasten
+    for k in sorted(range(n), key=lambda k: (k in held, k == soon)):  # das Wichtige zuletzt, also obenauf
+        if seen is not None and k not in held and not seen[i, k]:
+            continue
+        color, thick, label = (CLOSED_RGB, 3, f"{tag(k)} in der Hand") if k in held else \
+            (NEXT_RGB, 2, f"{tag(k)} als Nächstes") if k == soon else (REST_RGB, 1, tag(k))
+        _box(img, obj.obj_boxes[i, k], scale, color, thick, label)
+
+
 def _annotate(img, track: HandTrack, res: RetargetResult, i: int, obj: ObjectTrack | None = None) -> np.ndarray:
     scale = min(MAX_WIDTH, img.shape[1]) / img.shape[1]
     img = _resize(img, width=min(MAX_WIDTH, img.shape[1]))
     closed = bool(res.frame_closed[i])
-    if obj is not None and i < len(obj):
+    if obj is not None and i < len(obj) and obj.obj_state is not None:
+        draw_objects(img, obj, i, scale)
+    elif obj is not None and i < len(obj):
         x, y, w, h = (obj.boxes[i] * scale).astype(int)
-        color = CLOSED_RGB if closed else (250, 210, 40)
+        color = CLOSED_RGB if closed else NEXT_RGB
         detected = obj.detected is None or bool(obj.detected[i])  # ohne Detektor: Tracker-Box
         thick = 3 if detected and obj.valid[i] else 1  # dünn = überbrückt (Objekt gerade nicht erkannt)
         cv2.rectangle(img, (x, y), (x + w, y + h), color, thick, cv2.LINE_AA)
@@ -186,6 +219,7 @@ def write_comparison(
     cur_i, cur_img = next(frames_iter)
     nxt = next(frames_iter, None)
     out_frames = []
+    shown = res.trajectory.meta.get("scene") is not None
     h = sim_frames[0].shape[0]
     for k, sim in enumerate(sim_frames):
         st = src_time[k] if k < len(src_time) and np.isfinite(src_time[k]) else (t_first if k < len(src_time) // 2 else t_last)
@@ -195,6 +229,6 @@ def write_comparison(
         left = _resize(_annotate(cur_img.copy(), track, res, cur_i, obj), height=h)
         right = sim.copy()
         phase = "Anfahrt" if k < len(src_time) and not np.isfinite(src_time[k]) and st == t_first else ""
-        _text(right, ["Simulation" + (f" ({phase})" if phase else "")])
+        _text(right, ["Simulation" + (f" ({phase})" if phase else "")] + ([] if shown else NO_SCENE))
         out_frames.append(np.hstack([left, right] + ([step_panel(steps, st, h)] if steps is not None else [])))
     return save_video(out_frames, out, fps=fps)

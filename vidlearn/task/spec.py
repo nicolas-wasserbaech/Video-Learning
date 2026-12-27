@@ -182,7 +182,7 @@ def _rests_on(box, obj_box) -> bool:
 
 
 def choose_reference(obj_box, detections: list[list], max_size: float, raised: bool | None = None,
-                     exclude_labels=(), max_dim: float | None = None) -> dict | None:  # fmt: skip
+                     exclude_labels=(), max_dim: float | None = None, twins: bool = False) -> dict | None:  # fmt: skip
     """Bezugsobjekt aus Kontext-Erkennungen mehrerer Frames wählen.
 
     detections: pro Frame eine Liste von (label, box, score). Ignoriert werden schwache, zu große (Laptop, Person)
@@ -194,18 +194,20 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
     raised: Ablegehöhe aus der Handbahn – False (auf Tischhöhe): keine Unterlage, "auf" ausgeschlossen (in
     Schrägsicht sieht *dahinter* oft wie *darauf* aus); True/None: Bildgeometrie (die Pipeline übergibt None – die
     Ablegehöhe ist Rauschen). exclude_labels: Begriffe des bewegten Objekts selbst (dessen Erkennung unter einem
-    dieser Namen ist kein Bezug)."""
+    dieser Namen ist kein Bezug). twins: ein gleichnamiger Gegenstand *daneben* ist doch ein Bezug (Dose neben Dose); nur als
+    Unterlage bleibt er ausgeschlossen, dort ist es meist eine zu große Box des Objekts selbst."""
     exclude = {str(x).strip().lower() for x in exclude_labels}
     o_size = float(np.sqrt(obj_box[2] * obj_box[3]))
     oc = np.array([obj_box[0] + obj_box[2] / 2, obj_box[1] + obj_box[3] / 2])
     groups: list[dict] = []
     for frame in detections:
         for label, box, score in frame:
-            if str(label).strip().lower() in exclude:
+            own = str(label).strip().lower() in exclude
+            if own and not twins:
                 continue  # das bewegte Objekt selbst
             size = float(np.sqrt(box[2] * box[3]))
             c = np.array([box[0] + box[2] / 2, box[1] + box[3] / 2])
-            support = raised is not False and _rests_on(box, obj_box)
+            support = raised is not False and not own and _rests_on(box, obj_box)
             too_big = size > max_size or (max_dim is not None and max(box[2], box[3]) > max_dim)
             # eine Unterlage genügt mit schwächerer Erkennung – außer sie ist für einen Bezug zu groß
             min_score = SUPPORT_MIN_SCORE if (support and not too_big) else REF_MIN_SCORE
@@ -311,26 +313,16 @@ def _project(res, t: float, box) -> list | None:
 
 
 def _project_footprint(res, t: float, box) -> list | None:
-    """Mitte der Standfläche eines ruhenden Objekts aus seiner Bildbox: Unterkante = vorderer Fußpunkt auf dem Tisch,
-    die Mitte liegt um die halbe Breite dahinter (rund/quadratisch angenommen). Bei flacher Kamera liegt die Boxmitte
+    """Mitte der Standfläche eines ruhenden Objekts aus seiner Bildbox (retarget.footprint). Bei flacher Kamera liegt die Boxmitte
     eines hohen Objekts weit über dem Tisch – ihre Projektion verrutscht (TT1-Tasse: 6 cm)."""
-    from vidlearn.video.retarget import image_to_robot
+    from vidlearn.video.retarget import footprint, image_to_robot
 
     frame = getattr(res.retarget, "frame", None)
     if frame is None or box is None:
         return None
     i = min(int(np.searchsorted(res.track.t, t)), len(res.track) - 1)
-    x, y, w, h = box
-    pts = [image_to_robot(frame, i, uv, 0.0) for uv in ((x, y + h), (x + w, y + h), (x + w / 2, y + h),
-                                                        (x + w / 2, y + h - max(2.0, 0.05 * h)))]  # fmt: skip
-    if any(p is None for p in pts):
-        return None
-    bl, br, bc, up = (np.asarray(p, float) for p in pts)
-    away = up - bc
-    if np.linalg.norm(away) < 1e-9:
-        return None
-    c = bc + away / np.linalg.norm(away) * 0.5 * float(np.linalg.norm(br - bl))
-    return [round(float(v), 3) for v in c]
+    c = footprint(lambda uv: image_to_robot(frame, i, uv, 0.0), box)
+    return None if c is None else [round(float(v), 3) for v in c]
 
 
 def _mean_color(video, t: float, box) -> list | None:
@@ -389,11 +381,26 @@ def _static_objects(res, video, detector, tracks, objects: list) -> list:
     return out
 
 
+def add_named(frame: list, named: list, own) -> list:
+    """Kontext-Erkennungen eines Bildes um die des Drehbuchs ergänzen. Beide werden getrennt gesucht: Zusammen verdrängt der Begriff des
+    bewegten Gegenstands den der Unterlage darunter (T13: Verpackung als "puzzle cube" statt "remote control"). An derselben Stelle zählt der
+    sicherere Name, der des bewegten Gegenstands selbst (own) aber nur, wo sonst nichts erkannt wurde."""
+    out, own = list(frame), {str(x).strip().lower() for x in own}
+    for label, box, score in named:
+        k = next((i for i, d in enumerate(frame) if _iou(d[1], box) > 0.5), None)
+        if k is None:
+            out.append((label, box, score))
+        elif score > out[k][2] and str(label).strip().lower() not in own:
+            out[k] = (label, box, score)
+    return out
+
+
 def spec_from_result(res, video: str | Path | None = None, detector=None, prompt: str | None = None,
-                     context_extra=None, static: bool = False) -> TaskSpec:  # fmt: skip
+                     context_extra=None, static: bool = False, twins: tuple = ()) -> TaskSpec:  # fmt: skip
     """TaskSpec aus einem PipelineResult. Mit `video` + `detector` (OpenVocabDetector) werden Bezugsobjekte am
     Ablageort gesucht, sonst gilt jede Ablage als 'frei'. Der Detektor bekommt dabei das Kontext-Vokabular, erweitert um
-    `context_extra` (z. B. Unterlagen und Bezüge, die das lokale Bild-Sprach-Modell genannt hat)."""
+    `context_extra` (z. B. Unterlagen und Bezüge, die das lokale Bild-Sprach-Modell genannt hat). twins: Begriffe
+    der gegriffenen Gegenstände laut Drehbuch – auch sie können Bezug sein (Stein neben Stein, siehe choose_reference)."""
     traj = res.retarget.trajectory
     acts = traj.actions
     st = traj.extras.get("source_time")
@@ -435,7 +442,8 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
     if use_context:
         vocab = [t.strip() for t in CONTEXT_PROMPT.split(",")]
         vocab += [t.strip().lower() for t in context_extra or [] if t and t.strip() and t.strip().lower() not in vocab]
-        detector.set_prompts(list(dict.fromkeys(vocab)))
+        vocab = list(dict.fromkeys(vocab))
+        detector.set_prompts(vocab)
     from vidlearn.video.detector import prompt_groups
 
     groups_p = prompt_groups(prompt) if prompt else []
@@ -485,11 +493,17 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                 from vidlearn.video.object_states import hand_extent, hand_size
                 from vidlearn.video.objects import _read_frame
 
-                frames = []
+                frames, images = [], []
                 for t in times:
                     rgb = _read_frame(video, t)
                     if rgb is not None:
                         frames.append([(d.label, d.box, d.score) for d in detector.detect(rgb)])
+                        images.append(rgb)
+                if twins and images:
+                    detector.set_prompts(list(twins))
+                    found = [[(d.label, d.box, d.score) for d in detector.detect(rgb)] for rgb in images]
+                    detector.set_prompts(vocab)
+                    frames = [add_named(f, more, own_terms(oi)) for f, more in zip(frames, found)]
                 from vidlearn.video.retarget import placed_height
 
                 h_up = placed_height(getattr(res.retarget, "frame", None), res.track.t, tg, tr) if tg is not None else None
@@ -497,7 +511,8 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                 # −7,7…+8,5 cm, "frei" −7,8…+8,6 cm, bei jeder Kameraneigung) – sie zählt nicht mehr, nur das Bild
                 raised = None
                 he = hand_extent(res.track, same_camera(tr))  # in der Kamera des Ablegens
-                ref = choose_reference(box, frames, REF_MAX_HANDS * he, raised, own_terms(oi), max_dim=REF_MAX_DIM * he)
+                ref = choose_reference(box, frames, REF_MAX_HANDS * he, raised, own_terms(oi), max_dim=REF_MAX_DIM * he,
+                                       twins=bool(twins))  # fmt: skip
                 if ref is not None:
                     # ein anderes verfolgtes Objekt? (dann darauf verweisen statt ein neues Bezugsobjekt anzulegen)
                     same = [j for j, trj in enumerate(tracks) if j != oi and trj is not None

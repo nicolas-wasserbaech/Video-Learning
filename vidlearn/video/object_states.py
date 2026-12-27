@@ -79,6 +79,7 @@ class FrameDetections:
     label: np.ndarray  # (M,) Index in meta["prompts"]
     hist: np.ndarray  # (M, H) normiertes Farbprofil (HSV, Maskenpixel)
     meta: dict
+    cam: object = None  # camera_motion.CameraMotion, nur wenn sich die Kamera bewegt (nicht gespeichert)
 
     @property
     def size(self) -> np.ndarray:

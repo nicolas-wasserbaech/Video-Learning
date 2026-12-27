@@ -13,6 +13,7 @@
   python scripts/train_understanding.py sicherheit --modus ohne   # je Schritt sicher/unsicher, Urteil je Clip
   python scripts/train_understanding.py agenten --modus ohne      # Gremium: vier Agenten sehen das Video, stimmen ab, spulen zurück
   python scripts/train_understanding.py modell    # Netze für die Pipeline (--verstehen netz) → data/models/verstehen_<Stempel>/
+  python scripts/train_understanding.py modell --nur-dekodierung   # gleiche Netze, nur die Dekodier-Werte neu (Minuten, ohne GPU)
   python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
 
 Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
@@ -164,6 +165,8 @@ def main():
     ap.add_argument("--gemeinsam", default="hand+qwen+intern+handlung",
                     help="agenten: zum Vergleich ein Netz mit den Eindrücken mehrerer Agenten auf einmal (mit Komma mehrere, leer = keins)")
     ap.add_argument("--dauern", default="5,15", help="agenten: Trainingsdauern, aus denen je Agent auf den eigenen Clips gewählt wird")
+    ap.add_argument("--nur-dekodierung", action="store_true",
+                    help="modell: Netze des neuesten Modells behalten, nur die Dekodier-Werte neu bestimmen")
     args = ap.parse_args()
     if args.schritt == "merkmale":
         if args.youtube:
@@ -205,7 +208,7 @@ def main():
     elif args.schritt == "modell":
         from vidlearn.understand import apply
 
-        apply.train_final()
+        apply.renew_decoding() if args.nur_dekodierung else apply.train_final()
     elif args.schritt in ("lehrer", "beobachter", "sicherheit"):
         from vidlearn.understand import inputs, observers
 

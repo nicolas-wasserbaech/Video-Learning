@@ -23,6 +23,11 @@ CUBE_COLORS = {
     "yellow": (0.95, 0.8, 0.1, 1.0),
     "orange": (0.95, 0.5, 0.1, 1.0),
     "purple": (0.55, 0.25, 0.75, 1.0),
+    "green": (0.2, 0.65, 0.3, 1.0),
+    "cyan": (0.2, 0.75, 0.85, 1.0),
+    "pink": (0.95, 0.55, 0.75, 1.0),
+    "brown": (0.5, 0.32, 0.18, 1.0),
+    "white": (0.92, 0.92, 0.92, 1.0),
 }
 PREFIX = "panda/"  # Namenspräfix aller Roboterelemente im kompilierten Modell
 ARM_JOINTS = tuple(f"{PREFIX}joint{i}" for i in range(1, 8))

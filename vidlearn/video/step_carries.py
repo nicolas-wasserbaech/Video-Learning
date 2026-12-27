@@ -13,7 +13,7 @@ die Hand, wo gegriffen und abgelegt wurde (`carry_from_hand`). Nur ohne Hand *un
 entfällt das Stück."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -45,11 +45,21 @@ from vidlearn.video.carries import (
 from vidlearn.video.hands import INDEX_TIP
 
 STEP_CARRY_VERSION = 5  # Cache-Schlüssel von <name>_carries_netz.pkl
+STORY_CARRY_VERSION = 4  # dazu, wenn die Gegenstände je Schritt schon feststehen (Drehbuch)
 MIN_PIECE = 0.3  # kürzere Stücke am Schnitt sind Rundung des 10-Hz-Rasters [s]
 GRASP_NEAR = 1.0  # Markierungen, bei denen die Hand höchstens so weit vom gelernten Greifen verweilt [s]
 STAYS = 0.75  # überlappt die Maske ihren Ausgangsort in jedem Bild mindestens so stark, wurde das Objekt nicht getragen
 MASK_TRIES = 2  # so viele weitere Maskenvorschläge an derselben Stelle, wenn die Maske an ihrem Platz bleibt
 AFTER_WINDOW = 1.5  # Ablage = Median der Maske in dieser Zeit nach dem Ablegen [s]
+BLIND = 0.3  # ist in weniger als diesem Anteil der Tragezeit eine Hand erkannt, wird keine Hand am Gegenstand verlangt
+SCENE = 4.0  # Vergleich der Szene vor dem Greifen und nach dem Ablegen über höchstens so lange [s]
+STAYS_SEEN, WAS_SEEN = 0.3, 0.1  # neuer Platz: in mindestens / vorher in höchstens so vielen Bildern (Anteil) dort erkannt
+HINDSIGHT = 2.0  # so lange vor dem Greifen bzw. nach dem Ablegen wird nachgesehen, ob ein Gegenstand an seinem Platz liegt [s]
+LEFT = 0.3  # verlassen: so viel seltener (Anteil der Bilder) dort gesehen als vorher
+SURE = 0.3  # Ankunft unter anderem Namen als im Drehbuch: nur, wenn sie so deutlich ist (Anteil der Bilder × Sicherheit)
+MAX_CHANGES = 3  # so viele Ankünfte bzw. Abgänge je Schritt werden höchstens verfolgt
+FIRST_MARKS = 2  # so viele Markierungen am Greifort werden zuerst vorwärts bis zur Ankunft verfolgt
+MAX_MARKS = 6  # so viele Markierungen je Richtung werden höchstens verfolgt (mit Drehbuch)
 LATE_REST = 0.5  # liegt ein erst nach dem Greifen markierter Gegenstand so lange still, ist die Markierung sein Ausgangsort [s]
 
 
@@ -76,9 +86,14 @@ def stays_in_place(boxes: np.ndarray, start: np.ndarray) -> float:
 
 
 def carry_in_span(video, hands, views, cand: Candidate, shot: int, a: int, b: int, hs: float, o: float, ts, boxes, near, near_hand,
-                  palms, crop_before, last_mask, idx) -> Carry | None:  # fmt: skip
+                  palms, crop_before, last_mask, idx, cam=None) -> Carry | None:  # fmt: skip
     """Verfolgung zu bekannten Zeiten auswerten (ersetzt carries._analyse): Ist die Maske das getragene Objekt, und wo lag es
     vorher und nachher? cand.why nennt den Grund, wenn nicht."""
+    seen, fr = boxes, np.asarray(idx[: len(ts)])  # seen: wie im Bild; boxes: ohne den Schwenk der Kamera
+    if cam is not None and cam.moving[shot]:
+        boxes = cam.boxes(seen, fr)
+    else:
+        cam = None
     ci, valid = _centers(ts, boxes)
     if valid.sum() < 3:
         cand.why = "Maske verloren"
@@ -98,12 +113,12 @@ def carry_in_span(video, hands, views, cand: Candidate, shot: int, a: int, b: in
             cand.rejected = [*(cand.rejected or []), b0]
             return None
     at_hand = inside & (near_hand >= 0)
-    if at_hand.sum() < ONSET_NEAR_FRAMES and not (cand.by_object or cand.still_ok):
+    if at_hand.sum() < ONSET_NEAR_FRAMES and not (cand.by_object or cand.still_ok or cand.blind):
         cand.why = "keine Hand am Objekt"
         return None
     gh = int(np.bincount(near_hand[at_hand]).argmax()) if at_hand.any() else cand.hand
     if cand.held and (at_hand.any() or not cand.by_object):
-        cand.why = _held_problem(ci, valid, palms[:, gh], int(np.searchsorted(ts, t1)), hs) or ""
+        cand.why = _held_problem(_centers(ts, seen)[0], valid, palms[:, gh], int(np.searchsorted(ts, t1)), hs) or ""
         if cand.why:
             return None
     calm = np.flatnonzero((d0 <= ONSET_NEAR_START) & (ts <= t1))
@@ -118,6 +133,8 @@ def carry_in_span(video, hands, views, cand: Candidate, shot: int, a: int, b: in
         else:  # Maske beim Ablegen verloren: die Hand zeigt den Ort, das Objekt die Größe
             last = boxes[valid & (ts <= r)][-1] if (valid & (ts <= r)).any() else boxes[valid][-1]
             p = _grasp_point(views, hands[0].t, r, gh)
+            if p is not None and cam is not None:
+                p = cam.points(p, _frame(hands[0].t, r))
             box_after = last if p is None else np.r_[p - last[2:] / 2, last[2:]]
         rest = np.linalg.norm(ci - _center(box_after), axis=1) / o < STILL_NET
         away = np.flatnonzero(~rest & (ts <= r))
@@ -130,9 +147,26 @@ def carry_in_span(video, hands, views, cand: Candidate, shot: int, a: int, b: in
 
                 crop_after = masked_crop(resize_frames([rgb])[0][0], last_mask)
     seg = (ts >= t0) & (ts <= t1)
+    box_before = None if cand.held else boxes[int(np.argmax(valid))]
+    if cam is not None:  # Orte wie im Bild beim Greifen bzw. Ablegen
+        box_before = None if box_before is None else cam.back(box_before, _frame(hands[0].t, g))
+        box_after = None if box_after is None else cam.back(box_after, _frame(hands[0].t, r))
     return Carry(shot, None if cand.held else float(g), None if r is None else float(r), onset, t_stop,
-                 None if cand.held else boxes[int(np.argmax(valid))], box_after, float(o), disp, float(near[seg].mean()) if seg.any() else 0.0,
-                 ts, boxes, crop_before, crop_after, (float(ts[0]), float(cand.point[0]), float(cand.point[1])), gh, near_hand)  # fmt: skip
+                 box_before, box_after, float(o), disp, float(near[seg].mean()) if seg.any() else 0.0,
+                 ts, seen, crop_before, crop_after, (float(ts[0]), float(cand.point[0]), float(cand.point[1])), gh, near_hand)  # fmt: skip
+
+
+def _frame(t: np.ndarray, tm: float) -> int:
+    return int(np.clip(np.searchsorted(t, tm), 0, len(t) - 1))
+
+
+def _seen_boxes(dets) -> np.ndarray:
+    """Boxen der Objekterkennung ohne den Schwenk der Kamera (steht sie: wie erkannt)."""
+    if getattr(dets, "cam", None) is None:
+        return dets.box
+    if "_ruhig" not in dets.__dict__:
+        dets.__dict__["_ruhig"] = dets.cam.boxes(dets.box, dets.frame) if len(dets.box) else dets.box
+    return dets.__dict__["_ruhig"]
 
 
 def _grasp_point(views, t: np.ndarray, tm: float, hand: int | None = None, window: float = 0.3) -> np.ndarray | None:
@@ -146,12 +180,30 @@ def _grasp_point(views, t: np.ndarray, tm: float, hand: int | None = None, windo
     return None
 
 
+def _places(dets, views, a, b, hs, t, size_hs) -> list[Candidate]:
+    """place_candidates, je Einstellung nur einmal gerechnet (bei vielen Erkennungen mehrere Sekunden); jedes Mal frische Kopien."""
+    if dets is None:
+        return []
+    memo = dets.__dict__.setdefault("_orte", {})
+    key = (a, b, hs, size_hs, float(t[0]))
+    if key not in memo:
+        cam = getattr(dets, "cam", None)
+        if cam is None:
+            memo[key] = place_candidates(dets, views, a, b, hs, t, size_hs=size_hs)
+        else:  # Orte ohne den Schwenk der Kamera sammeln, Markierung wieder im Bild
+            calm = replace(dets, box=_seen_boxes(dets), center=cam.points(dets.center, dets.frame), cam=None)
+            hands = [(np.stack([cam.points(p[:, k], np.arange(len(p))) for k in range(p.shape[1])], 1), hv) for p, hv in views]
+            memo[key] = [replace(c, box=(bx := cam.back(c.box, c.i_prompt)), point=_center(bx))
+                         for c in place_candidates(calm, hands, a, b, hs, t, size_hs=size_hs)]  # fmt: skip
+    return [replace(c, point=np.array(c.point, float)) for c in memo[key]]
+
+
 def grasp_marks(hands, views, dets, a: int, b: int, g: float, hsz, size_hs, until: float | None = None) -> list[Candidate]:
     """Markierungen für das Objekt, das zur Zeit g gegriffen wird, beste zuerst: wo eine Hand um g verweilt, wo sie zu g ist, und
     Gegenstände, die um g von ihrem Platz verschwinden. Jede mit dem letzten freien Blick davor.
     until: stattdessen die übrigen Stellen, die nach g, aber vor `until` verlassen werden (freier Blick erst nach dem Greifen)."""
     t = hands[0].t
-    hs_max = max(x for x in hsz if x)
+    hs_max = max([x for x in hsz if x], default=size_hs)
     marks: list[tuple[float, int, Candidate]] = []
     for k, (h, (p, hv)) in enumerate(zip(hands, views)):
         if hsz[k] is None:
@@ -163,7 +215,7 @@ def grasp_marks(hands, views, dets, a: int, b: int, g: float, hsz, size_hs, unti
         free = _free_view(views, a, i, L, hsz[k], t) if L is not None else None
         if free is not None:
             marks.append((0.1, 1, Candidate(i, i + 1, L, free, hand=k)))
-    for c in place_candidates(dets, views, a, b, hs_max, t, size_hs=size_hs):
+    for c in _places(dets, views, a, b, hs_max, t, size_hs):
         marks.append((max(t[c.i_start] - g, g - t[min(c.i_end, b - 1)], 0.0), 2, c))
     marks.sort(key=lambda m: m[:2])
     before = lambda d, c: d <= GRASP_NEAR and t[c.i_prompt] <= g + 0.3  # noqa: E731
@@ -184,6 +236,17 @@ def start_of_late(got: Carry, views, t: np.ndarray, g: float) -> None:
         got.box_before = np.r_[p - got.box_before[2:] / 2, got.box_before[2:]]
 
 
+def _of_another_step(dets, c: Candidate, group: int | None) -> bool:
+    """Liegt die Markierung auf einem Gegenstand, der laut Drehbuch zu einem anderen Schritt gehört (und nicht auch zu diesem)?"""
+    if dets is None or group is None:
+        return False
+    lo, hi = dets.box[:, :2], dets.box[:, :2] + dets.box[:, 2:]
+    m = (np.abs(dets.frame - c.i_prompt) <= 2) & ((lo <= c.point) & (c.point <= hi)).all(1)
+    terms = list(dets.meta["prompts"])
+    seen = {terms[k] for k in dets.label[m] if 0 <= k < len(terms)}
+    return bool(seen) and not seen & set(dets.meta["groups"][group])
+
+
 class Reversed:
     """Der Clip rückwärts: gleiche Bilder, Zeit T − t. Ablegen wird zu Greifen – dieselben Verfahren finden das Objekt vom Ende her."""
 
@@ -195,7 +258,8 @@ class Reversed:
             "frame_idx", "valid", "image_lm", "world_lm", "score", "alt_valid", "alt_image_lm", "alt_world_lm", "alt_score")}) for h in hands]
         self.views = [hand_points(h) for h in self.hands]
         self.dets = None if dets is None else replace(dets, t=self.T - rev(dets.t), frame=len(dets.t) - 1 - rev(dets.frame), **{
-            k: rev(getattr(dets, k)) for k in ("box", "center", "score", "label", "hist")})
+            k: rev(getattr(dets, k)) for k in ("box", "center", "score", "label", "hist")},
+            cam=None if dets.cam is None else dets.cam.reversed())
 
     def carry(self, c: Carry, g: float | None, r: float) -> Carry:
         """Rückwärts gefundene Tragephase in die wirkliche Zeitrichtung übersetzen."""
@@ -217,19 +281,61 @@ def _follow(video, hands, views, seg, c: Candidate, a: int, b: int, hs: float, s
 
 
 def follow_back(video, back: Reversed, seg, shot: int, a: int, b: int, g: float | None, r: float, hsz, hs: float, size_hs,
-                verbose=False, still=False) -> Carry | None:  # fmt: skip
+                verbose=False, still=False, blind=False, name: tuple | None = None) -> Carry | None:  # fmt: skip
     """Objekt vom freien Blick nach dem Ablegen (r) bis zum Greifen (g; None = bis zum Schnitt) zurückverfolgen. still: auch ein
     Gegenstand, der seit dem Schnitt schon am Ziel ist – die Hand hat ihn dort losgelassen."""
     a2, b2 = back.n - b, back.n - a
     t = back.hands[0].t
-    for c in grasp_marks(back.hands, back.views, back.dets, a2, b2, back.T - r, hsz, size_hs):
+    marks = grasp_marks(back.hands, back.views, back.dets, a2, b2, back.T - r, hsz, size_hs)
+    if name is not None:  # (Drehbuch: name = (Begriffsgruppe,))
+        marks = in_hindsight(marks, back.dets, name[0], back.T - r, back.T - (g if g is not None else back.T - t[b2 - 1]), MAX_MARKS, a2, b2)
+    for c in marks:
         c.span, c.may_stay, c.still_ok = (back.T - r, None if g is None else back.T - g), g is None, still
+        c.blind = blind
+        if still and name is not None and _of_another_step(back.dets, c, name[0]):
+            continue
         got = _follow(video, back.hands, back.views, seg, c, a2, b2, hsz[c.hand] or hs, shot, hs, back.dets)
         if verbose == 2:
             print(f"    Markierung {back.T - t[c.i_prompt]:.2f} s rückwärts{' (ruht)' if still else ''} bei "
                   f"{np.round(c.point).astype(int).tolist()}: {c.why or 'Objekt'}")
         if got is not None:
             return back.carry(got, g, r)
+    return None
+
+
+def _to_arrival(video, hands, views, seg, shot, a, b, g, r, marks, came, hsz, hs, dets, blind, verbose) -> Carry | None:
+    """Die wahrscheinlichsten Markierungen am Greifort vorwärts verfolgen; es zählt nur, was an einer Ankunft endet. Die Maske beginnt am
+    einzelnen Gegenstand – vom neuen Platz her gehört leicht die Unterlage dazu (T13: Würfel samt Verpackung)."""
+    for c in marks:
+        c = replace(c, span=(g, r), blind=blind)
+        got = _follow(video, hands, views, seg, c, a, b, hsz[c.hand] or hs, shot, hs, dets)
+        fits = got is not None and at_arrival(got.box_after, came)
+        if verbose == 2:
+            print(f"    Greifort bei {np.round(c.point).astype(int).tolist()}: {c.why or ('Objekt' if fits else 'endet an keinem neuen Platz')}")
+        if fits:
+            return got
+    return None
+
+
+def _from_changes(video, hands, views, back: Reversed, seg, shot, a, b, g, r, came, gone, hs, size_hs, dets, verbose) -> Carry | None:
+    """Gegenstand aus der Veränderung der Szene bestimmen: jede Ankunft rückwärts bis zum Greifen verfolgen, jeden Abgang vorwärts bis zu
+    einer Ankunft."""
+    n, t = back.n, hands[0].t
+    for c in came[:MAX_CHANGES]:
+        i = n - 1 - c.i
+        m = Candidate(i, i + 1, _center(c.box), i, box=c.box, by_object=True, span=(back.T - r, back.T - g))
+        got = _follow(video, back.hands, back.views, seg, m, n - b, n - a, hs, shot, size_hs, back.dets)
+        if verbose == 2:
+            print(f"    Ankunft {t[c.i]:.2f} s bei {np.round(_center(c.box)).astype(int).tolist()}: {m.why or 'Objekt'}")
+        if got is not None:
+            return back.carry(got, g, r)
+    for c in gone[:MAX_CHANGES] if came else []:
+        m = Candidate(c.i, c.i + 1, _center(c.box), c.i, box=c.box, by_object=True, span=(g, r))
+        got = _follow(video, hands, views, seg, m, a, b, hs, shot, size_hs, dets)
+        if verbose == 2:
+            print(f"    Abgang {t[c.i]:.2f} s bei {np.round(_center(c.box)).astype(int).tolist()}: {m.why or 'Objekt'}")
+        if got is not None and at_arrival(got.box_after, came):
+            return got
     return None
 
 
@@ -262,12 +368,139 @@ def carry_from_hand(hands, views, shot: int, a: int, b: int, g: float | None, r:
                  None, hand, np.where(hv[js], hand, -1))  # fmt: skip
 
 
-def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, verbose=True) -> list[Carry]:
-    """Tragephasen zu den Schritten [(Greifen, Ablegen) in s], je Einstellung eine. ignore: übersprungene Einstellungen (replay.py)."""
+def _ious(boxes: np.ndarray, box) -> np.ndarray:
+    """IoU jeder Box (N, 4; x, y, w, h) mit einer Box."""
+    lo, hi = np.maximum(boxes[:, :2], box[:2]), np.minimum(boxes[:, :2] + boxes[:, 2:], np.asarray(box[:2]) + box[2:])
+    inter = np.prod(np.clip(hi - lo, 0, None), axis=1)
+    return inter / np.maximum(np.prod(boxes[:, 2:], axis=1) + float(box[2] * box[3]) - inter, 1e-9)
+
+
+@dataclass
+class Change:
+    """Gegenstand, der nach dem Schritt an einem neuen Platz liegt (Ankunft) bzw. vorher an einem Platz lag, der danach leer ist (Abgang)."""
+
+    box: np.ndarray
+    i: int  # Bild (Handspur), in dem er dort am sichersten erkannt wird
+    named: bool  # so heißt laut Drehbuch der Gegenstand dieses Schritts
+    weight: float  # Anteil der Bilder × Sicherheit
+    here: np.ndarray | None = None  # derselbe Ort im Bild beim Ablegen (Ankunft) bzw. Greifen (Abgang); None: wie box (Kamera steht)
+
+
+def changes(dets, group: int | None, a: int, b: int, g: float, r: float, t_prev: float, t_next: float) -> tuple[list[Change], list[Change]]:
+    """Was hat der Schritt (g, r) in der Szene verändert? (Ankünfte, Abgänge) laut Objekterkennung, deutlichste zuerst. Gegenstände
+    bewegen sich nicht von selbst: Der gegriffene liegt nachher neu da und fehlt an seinem alten Platz. t_prev/t_next: Ablegen davor
+    bzw. Greifen danach (weiter reicht der Vergleich nicht, sonst mischen sich die Schritte)."""
+    if dets is None or not len(dets.box):
+        return [], []
+    t, terms = dets.t, list(dets.meta["prompts"])
+    names = set(dets.meta["groups"][group]) if group is not None else set()
+    js = np.arange(len(t))
+    ok = (js >= a) & (js < b)
+    before = np.flatnonzero(ok & (t >= max(t_prev, g - SCENE)) & (t <= g))
+    after = np.flatnonzero(ok & (t >= r) & (t <= min(t_next, r + SCENE)))
+    if len(before) < 3 or len(after) < 3:
+        return [], []
+
+    box, cam = _seen_boxes(dets), dets.cam
+
+    def new(here: np.ndarray, there: np.ndarray, tm: float) -> list[Change]:
+        m = np.flatnonzero(np.isin(dets.frame, here))
+        other = np.flatnonzero(np.isin(dets.frame, there))
+        out: list[Change] = []
+        m = m[np.argsort(-dets.score[m])]
+        open_ = np.ones(len(m), bool)  # (jede Stelle nur einmal, ab ihrer sichersten Erkennung)
+        for q, i in enumerate(m):
+            if not open_[q]:
+                continue
+            v = _ious(box[m], box[i])
+            open_ &= v <= 0.3
+            same = m[v > 0.5]
+            part = len(set(dets.frame[same])) / len(here)
+            if part < STAYS_SEEN:
+                continue
+            was = np.unique(dets.frame[other][_ious(box[other], box[i]) > 0.3])
+            if len(was) > max(WAS_SEEN * len(there), 1):
+                continue
+            called = any(0 <= dets.label[k] < len(terms) and terms[dets.label[k]] in names for k in same)
+            out.append(Change(dets.box[i].copy(), int(dets.frame[i]), called, part * float(dets.score[i]),
+                              None if cam is None else cam.back(box[i], _frame(t, tm))))  # fmt: skip
+        return sorted(out, key=lambda c: (not c.named, -c.weight))
+
+    return new(after, before, r), new(before, after, g)
+
+
+def at_arrival(box, arrivals: list[Change]) -> bool:
+    """Liegt die Maske nach dem Ablegen dort, wo ein Gegenstand neu dazugekommen ist?"""
+    c = _center(np.asarray(box, float))
+    return any(np.linalg.norm(c - _center(x.box if x.here is None else x.here)) <= 0.75 * np.sqrt(x.box[2] * x.box[3]) for x in arrivals)
+
+
+def carry_from_ends(hands, views, shot: int, a: int, b: int, g: float, r: float, new: Change, old: Change | None) -> Carry | None:
+    """Unterwegs verdeckt, aber beide Enden bekannt: neuer Platz (Ankunft) und alter Platz (Abgang, sonst die Hand beim Greifen)."""
+    new, old = (x if x is None or x.here is None else replace(x, box=x.here) for x in (new, old))
+    t, size = hands[0].t, float(np.sqrt(new.box[2] * new.box[3]))
+    p = _grasp_point(views, t, g) if old is None else None
+    if old is None and p is None:
+        return None
+    first = old.box if old is not None else np.r_[p - new.box[2:] / 2, new.box[2:]]
+    js = np.arange(a, b)[(t[a:b] >= g) & (t[a:b] <= r)][::STRIDE]
+    if len(js) < 3:
+        return None
+    boxes, near = np.full((len(js), 4), np.nan), np.full(len(js), -1)
+    d = [np.mean(hv[js]) * (np.ptp(q[js[hv[js]]][:, PALM].mean(1), axis=0).max() if hv[js].sum() > 2 else 0.0) for q, hv in views]
+    k = int(np.argmax(d))  # die Hand, die sich in dieser Zeit am meisten bewegt
+    q, hv = views[k]
+    c = 0.5 * (q[js, THUMB_TIP] + q[js, INDEX_TIP])
+    boxes[hv[js]] = np.column_stack([c - new.box[2:] / 2, np.tile(new.box[2:], (len(js), 1))])[hv[js]]
+    near[hv[js]] = k
+    boxes[0], boxes[-1] = first, new.box
+    way = float(np.linalg.norm(_center(new.box) - _center(first))) / size
+    return Carry(shot, g, r, g, r, first.copy(), new.box.copy(), size, way, 0.0, t[js], boxes, None, None, None, k, near)
+
+
+def in_hindsight(marks: list[Candidate], dets, group: int | None, g: float, r: float, limit: int, a: int, b: int) -> list[Candidate]:
+    """Markierungen im Rückblick ordnen: Der gegriffene Gegenstand liegt vor dem Greifen g an seinem Platz und fehlt dort nach dem
+    Ablegen r. Zuerst Stellen, die so verlassen werden, dann solche ohne Aussage der Objekterkennung, zuletzt Gegenstände, die danach
+    noch daliegen; bei Gleichstand zuerst, was das Drehbuch für diesen Schritt nennt (Begriffsgruppe), sonst wie gehabt. Höchstens
+    `limit` werden verfolgt. Das ist nur eine Reihenfolge – ob etwas getragen wurde, zeigt weiterhin die Verfolgung.
+    Verglichen wird nur innerhalb der Einstellung [a, b): Hinter einem Schnitt zeigt die andere Kamera alles an neuen Plätzen (TT4)."""
+    if dets is None or not len(dets.box):
+        return marks[:limit]
+    terms = list(dets.meta["prompts"])
+    names = set(dets.meta["groups"][group]) if group is not None else set()
+    right = np.array([0 <= k < len(terms) and terms[k] in names for k in dets.label])
+    lo, hi, calm = dets.box[:, :2], dets.box[:, :2] + dets.box[:, 2:], _seen_boxes(dets)
+    t, shot = dets.t, (np.arange(len(dets.t)) >= a) & (np.arange(len(dets.t)) < b)
+    win = [np.flatnonzero(shot & (t >= g - HINDSIGHT) & (t <= g)), np.flatnonzero(shot & (t >= r) & (t <= r + HINDSIGHT))]
+    part = [np.flatnonzero((dets.frame >= w[0]) & (dets.frame <= w[-1])) if len(w) else np.zeros(0, int) for w in win]
+
+    def key(c: Candidate) -> tuple:
+        m = np.flatnonzero((np.abs(dets.frame - c.i_prompt) <= 2) & ((lo <= c.point) & (c.point <= hi)).all(1))
+        if not len(m):
+            return 1, True
+        if not (len(win[0]) and len(win[1])):
+            return 1, not right[m].any()
+        best = max(m, key=lambda i: (right[i], dets.score[i]))
+        there = []
+        for w, ks in zip(win, part):
+            same = np.unique(dets.frame[ks][_ious(calm[ks], calm[best]) > 0.5])
+            there.append(len(same) / max(len(w), 1))
+        left = there[0] - there[1]
+        return (0 if left >= LEFT else 2 if there[1] >= LEFT else 1), not right[m].any()
+
+    return sorted(marks, key=key)[:limit]
+
+
+def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, verbose=True, named=None) -> list[Carry]:
+    """Tragephasen zu den Schritten [(Greifen, Ablegen) in s], je Einstellung eine. ignore: übersprungene Einstellungen (replay.py).
+    named (Drehbuch): Begriffsgruppe des Gegenstands je Schritt. Dann gelten Markierungen auf einem solchen Gegenstand zuerst, und wo
+    kaum eine Hand erkannt wird, genügt die bewegte Maske – dass gegriffen wurde, weiß das Gremium aus den Bildern."""
     hands = [hand] + ([hand.swapped(0, len(hand))] if hand.alt_valid is not None and hand.alt_valid.any() else [])
     views = [hand_points(h) for h in hands]
     t = hand.t
     back = None  # der Clip rückwärts (erst bei Bedarf)
+    sizes = [_shot_hand_scale(p, h.valid, h.world_lm) for h, (p, _) in zip(hands, views) if h.valid.sum() >= 3]
+    any_hs = max(sizes, default=None)  # Handgröße des Clips, für Einstellungen ohne erkannte Hand
     out: list[Carry] = []
     for n, step in enumerate(steps):
         done: list[Carry] = []
@@ -276,22 +509,51 @@ def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, 
             hsz = [_shot_hand_scale(p[a:b], h.valid[a:b], h.world_lm[a:b]) if h.valid[a:b].sum() >= 3 else None
                    for h, (p, _) in zip(hands, views)]  # fmt: skip
             hs = max([x for x in hsz if x], default=None)
+            blind = False
+            if named is not None:
+                q = (t >= step[0]) & (t <= step[1]) & (np.arange(len(t)) >= a) & (np.arange(len(t)) < b)
+                blind = bool(q.any()) and float(np.mean(np.any([hv[q] for _, hv in views], axis=0))) < BLIND
+                hs = hs or any_hs
             if hs is None:
                 continue  # keine Hand in dieser Einstellung: ohne sie ist kein Ort bestimmbar
-            size_hs = _shot_hand_extent(hands, views, a, b)
+            size_hs = _shot_hand_extent(hands, views, a, b) or hs
             prev = done[-1] if done else None
             if g is None and prev is None:
                 g = float(t[a])  # das Stück mit dem Greifen fehlt: genau am Schnitt gegriffen
             before, held = _marks(hands, views, dets, prev, a, b, g, hsz, hs, size_hs)
             late = grasp_marks(hands, views, dets, a, b, g, hsz, size_hs, until=r if r is not None else float(t[b - 1])) if g is not None else []
             got, how = None, "verfolgt"
+            came: list[Change] = []
+            if named is not None and g is not None and r is not None:  # Drehbuch: zuerst fragen, was sich in der Szene verändert hat
+                t_prev = steps[n - 1][1] if n else -np.inf
+                t_next = steps[n + 1][0] if n + 1 < len(steps) else np.inf
+                came, gone = changes(dets, named[n], a, b, *step, t_prev, t_next)
+                if came and not came[0].named:
+                    came = [c for c in came if c.weight >= SURE]
+                if came:  # Einigkeit von beiden Enden: am Greifort markiert und am neuen Platz angekommen
+                    got = _to_arrival(video, hands, views, seg, si, a, b, g, r, in_hindsight(before, dets, named[n], *step, FIRST_MARKS, a, b),
+                                      came, hsz, hs, dets, blind, verbose)  # fmt: skip
+                if got is None:
+                    back = back or Reversed(hands, dets)
+                    got = _from_changes(video, hands, views, back, seg, si, a, b, g, r, came, gone, hs, size_hs, dets, verbose)
+                    if got is not None:
+                        how = "vom neuen Platz her verfolgt"
             rest = next((k for k, c in enumerate(held) if c.still_ok), len(held))
-            for c in [*before, "zurück", *held[:rest], *(["zurück, ruht"] if g is None else []), *held[rest:], *late]:
+            if named is not None:
+                before = in_hindsight(before, dets, named[n], *step, MAX_MARKS, a, b)
+                late = in_hindsight(late, dets, named[n], *step, MAX_MARKS // 2, a, b)
+                for c in (*before, *held, *late):
+                    c.blind = blind
+                held = [c for c in held if not (c.still_ok and _of_another_step(dets, c, named[n]))]
+            for c in [] if got is not None else [*before, "zurück", *held[:rest], *(["zurück, ruht"] if g is None else []), *held[rest:], *late]:
                 if isinstance(c, str):  # vor den Markierungen am Objekt in der Hand: rückwärts vom Ablegen her
                     if r is None:
                         continue
                     back = back or Reversed(hands, dets)
-                    got = follow_back(video, back, seg, si, a, b, g, r, hsz, hs, size_hs, verbose, "ruht" in c)
+                    got = follow_back(video, back, seg, si, a, b, g, r, hsz, hs, size_hs, verbose, "ruht" in c, blind,
+                                      None if named is None else (named[n],))  # fmt: skip
+                    if got is not None and came and came[0].named and not at_arrival(got.box_after, came):
+                        got = None
                     if got is not None and (prev is None or not _off_object(dets, prev, got, a, b, hs, size_hs)):
                         how = "rückwärts verfolgt"
                         break
@@ -299,6 +561,8 @@ def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, 
                     continue
                 c.span = (g if g is not None else float(t[a]), r)
                 got = _follow(video, hands, views, seg, c, a, b, hsz[c.hand] or hs, si, hs, dets)
+                if got is not None and came and came[0].named and not at_arrival(got.box_after, came):
+                    got, c.why = None, "liegt danach an keinem neuen Platz"
                 if got is not None and prev is not None and _off_object(dets, prev, got, a, b, hs, size_hs):
                     got, c.why = None, "nicht das getragene Objekt (Erkennung bewegt sich anderswo)"
                 if verbose == 2:
@@ -309,6 +573,9 @@ def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, 
                         start_of_late(got, views, t, g)
                         how = "verfolgt, erst nach dem Greifen markiert"
                     break
+            if got is None and came and came[0].named:  # unterwegs verloren: die beiden Plätze sind trotzdem bekannt
+                got = carry_from_ends(hands, views, si, a, b, g, r, came[0], next((c for c in gone if c.named), None))
+                how = "alter und neuer Platz"
             if got is None:
                 size = float(np.median([c.size for c in done])) if done and prev.shot == si else 0.8 * hs
                 got, how = carry_from_hand(hands, views, si, a, b, g, r, size, prev.hand if prev else None), "nur über die Hand"

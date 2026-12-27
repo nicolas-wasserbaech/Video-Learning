@@ -12,7 +12,7 @@ Ablauf:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
@@ -41,6 +41,9 @@ CLEAR_P0, CLEAR_P1 = 0.05, 0.065
 # beim Tragen ragt der Würfel unter den TCP und seitlich über die Finger hinaus: mehr Abstand zu anderen Objekten
 CLEAR_C0, CLEAR_C1, CARRY_EXTRA_Z = 0.065, 0.085, 0.015
 FINAL_RETREAT = 1.0  # Mehrschritt: nach dem letzten Ablegen nur noch so lange (nach oben) zurückziehen [s]
+LAYOUT_BELOW = 0.5  # Müsste die Handbahn stärker verkleinert werden, ist ihre Tiefe (aus der Handgröße) unbrauchbar: Lagen aus dem Bild
+LAYOUT_CORE = 12.5  # … Maßstab aus den mittleren 75 % der Greif-/Ablegepunkte; weiter entfernte rücken an den Rand [Perzentil]
+LAYOUT_PAD = 1.0  # … Bahn beginnt/endet so lange vor dem ersten Greifen bzw. nach dem letzten Ablegen, auch ohne erkannte Hand [s]
 SCENE_MIN_DIST = 0.09  # Mehrschritt: Mittenabstand der Stellvertreter-Würfel mindestens – offene Finger ±4 cm + Fingerbreite + halbe Kante des Nachbarn [m]
 SETTLE_SPEED = 0.25  # springt die Bahn an einem Greiferwechsel (Schnitt), so viel länger warten: Sprung / Tempo [m/s]
 V_VERTICAL = 0.15  # Mehrschritt: senkrechtes Absenken vor dem Greifen / Hochziehen nach dem Ablegen [m/s]
@@ -314,6 +317,50 @@ def _line_at(ts: np.ndarray, xs: np.ndarray, t: float) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------- Hauptfunktion
+def _table_point(shot: dict, uv, h: float, height: float = 0.0) -> np.ndarray | None:
+    """Bildpunkt → Punkt auf der waagrechten Ebene `height` über dem Tisch, h = Höhe der Kamera über dem Tisch (xy, Ursprung unter der Kamera)."""
+    fx, fy, cx, cy = shot["K"]
+    d = np.asarray(shot["R"]) @ np.array([(uv[0] - cx) / fx, (uv[1] - cy) / fy, 1.0])
+    if d[2] > -0.05:  # (fast) waagrechter Sehstrahl: trifft den Tisch nicht oder beliebig weit weg
+        return None
+    return (d * ((height - h) / d[2]))[:2]
+
+
+def footprint(point, box) -> np.ndarray | None:
+    """Mitte der Standfläche eines ruhenden Objekts: Unterkante der Bildbox = vorderer Fußpunkt auf dem Tisch, die Mitte liegt um die halbe
+    Breite dahinter (rund/quadratisch angenommen). point: Bildpunkt → Tischpunkt."""
+    x, y, w, h = box
+    pts = [point(uv) for uv in ((x, y + h), (x + w, y + h), (x + w / 2, y + h), (x + w / 2, y + h - max(2.0, 0.05 * h)))]
+    if any(p is None for p in pts):
+        return None
+    bl, br, bc, up = (np.asarray(p, float) for p in pts)
+    away = up - bc
+    n = float(np.linalg.norm(away))
+    return None if n < 1e-9 else bc + away / n * 0.5 * float(np.linalg.norm(br - bl))
+
+
+def image_layout(places: list, shots: list[dict], h: float, motion=None):
+    """Greif- und Ablegepunkte aus dem Bild statt aus der Handtiefe. places: (Frame, Box im Bild oder None) je Ereignis. → (Lage je Ereignis im
+    Roboterframe oder None, Abbildung {h, center, scale, target} für image_to_robot). Abstände bleiben erhalten, solange die mittleren Punkte
+    in den Arbeitsraum passen; einzelne weit entfernte (von außerhalb geholt) rücken an den Rand."""
+    pts = []
+    for i, box in places:
+        shot = next((sh for sh in shots if sh["a"] <= i < sh["b"]), shots[0] if i < shots[0]["a"] else shots[-1])
+
+        def point(uv, i=i, shot=shot):
+            return _table_point(shot, uv if motion is None else motion.points(np.asarray(uv, float), i), h)
+
+        pts.append(None if box is None else footprint(point, box))
+    ok = np.array([q for q in pts if q is not None])
+    if len(ok) < 2:
+        return None
+    lo, hi = np.percentile(ok, [LAYOUT_CORE, 100 - LAYOUT_CORE], axis=0)
+    size = (WS_HI - WS_LO) - 2 * CUBE_HALF
+    scale = float(min(1.0, (size / np.maximum(hi - lo, 1e-6)).min()))
+    m = {"h": float(h), "center": 0.5 * (lo + hi), "scale": scale, "target": 0.5 * (WS_LO + WS_HI)}
+    return [None if q is None else np.clip((q - m["center"]) * scale + m["target"], WS_LO, WS_HI) for q in pts], m
+
+
 def retarget(
     track: HandTrack,
     cfg: RetargetConfig = RetargetConfig(),
@@ -326,6 +373,9 @@ def retarget(
     skip: set[int] | None = None,
     steps_info: list[dict] | None = None,
     replay_skips: set[int] | None = None,
+    motion=None,
+    places: list | None = None,
+    layout: bool = False,
 ) -> RetargetResult:
     """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
     ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt.
@@ -336,7 +386,18 @@ def retarget(
     eine Wiederholung zeigen (replay.py) – die Einstellung danach setzt zur selben Weltzeit fort wie die davor.
     steps_info: Mehrschritt-Videos (object_states.object_steps) – je Tragephase {obj, t_grasp, on, grasp_level,
     release_level}: Höhen beim Greifen/Ablegen je Stapelebene, Sicherheitstrichter um alle ruhenden Objekte, Szene
-    mit einem Würfel je Objekt und Schrittfolge (meta["task_desc"], tasks.SpecTask)."""
+    mit einem Würfel je Objekt und Schrittfolge (meta["task_desc"], tasks.SpecTask).
+    places: je Schritt aus steps_info ((Frame, Box) vor dem Greifen, (Frame, Box) nach dem Ablegen) – nur bei durchgehend derselben Kamera.
+    Reicht die Handbahn viel weiter als der Arbeitsraum (LAYOUT_BELOW), stammen die Lagen daraus (layout, image_layout)."""
+    again = dict(track=track, cfg=cfg, closed_override=closed_override, grip_source=grip_source, camera=camera, shots=shots, cameras=cameras,
+                 groups=groups, skip=skip, steps_info=steps_info, replay_skips=replay_skips, motion=motion, places=places, layout=True)  # fmt: skip
+    seen_lm = track.image_lm  # (Bildrand: wie im Bild)
+    if motion is not None and motion.any():  # camera_motion.CameraMotion: Hände ohne Schwenk und Zoom der Kamera
+        size = np.array([track.width, track.height], float)
+        lm = track.image_lm.copy()
+        for k in range(lm.shape[1]):
+            lm[:, k, :2] = motion.points(lm[:, k, :2] * size, np.arange(len(lm))) / size
+        track = replace(track, image_lm=lm)
     if cfg.task not in ("pick_place", "stack"):
         raise ValueError("task muss 'pick_place' oder 'stack' sein")
     if cfg.orientation not in ("fixed", "yaw"):
@@ -352,6 +413,10 @@ def retarget(
     elif cameras is None:
         cameras = [None] * len(shots)
     first, last = np.flatnonzero(track.valid)[[0, -1]]
+    if layout:  # Schritte vor der ersten bzw. nach der letzten erkannten Hand gehören dazu: ihre Lagen sind aus dem Bild bekannt
+        held = np.flatnonzero(closed_override)
+        first = min(first, max(int(np.searchsorted(track.t, track.t[held[0]] - LAYOUT_PAD)), 0))
+        last = max(last, min(int(np.searchsorted(track.t, track.t[held[-1]] + LAYOUT_PAD)), N - 1))
     sl = slice(first, last + 1)
     t = track.t[sl]
     valid = track.valid[sl]
@@ -394,7 +459,7 @@ def retarget(
         # Bildrand, wirkt sie kleiner (= weiter weg) und die Bahn "stürzt" (in Draufsicht nach unten). Dort die Tiefe
         # aus den Nachbarframes interpolieren und den Punkt auf dem Sehstrahl des (sichtbaren) Greifpunkts neu setzen.
         g_raw = lifted.grasp_cam[a2:b2].copy()
-        lm = track.image_lm[a2:b2, :, :2]
+        lm = seen_lm[a2:b2, :, :2]
         cut = v & ((lm < BORDER_MARGIN) | (lm > 1.0 - BORDER_MARGIN)).any(axis=(1, 2))
         good = v & ~cut
         if cut.any() and good.sum() >= 2:
@@ -527,12 +592,28 @@ def retarget(
     if over.max() > 1.0:
         if cfg.fit_workspace:
             scale_fit = 1.0 / over.max()
+            if scale_fit < LAYOUT_BELOW and multi and places and not layout:
+                return retarget(**again)
             rel = rel * scale_fit
-            warnings.append(f"Greif-/Ablegebewegung größer als der Arbeitsraum – auf {scale_fit * 100:.0f} % verkleinert.")
+            if not layout:
+                warnings.append(f"Greif-/Ablegebewegung größer als der Arbeitsraum – auf {scale_fit * 100:.0f} % verkleinert.")
         else:
             warnings.append("Bahn verlässt den Arbeitsraum (fit_workspace=False).")
     r = rel + target
     r[:, :2] = np.clip(r[:, :2], WS_LO, WS_HI)
+    seen_at, layout_map = {}, None  # Bildindex (Beginn, Ende der Tragephase) → Lage aus dem Bild
+    if layout and shot_frames:
+        hand_z = p[closed & valid, 2] if (closed & valid).any() else p[valid, 2]
+        found = image_layout([q for pair in places for q in pair], shot_frames, GRASP_Z - float(np.median(hand_z)),
+                             motion if motion is not None and motion.any() else None)  # fmt: skip
+        if found is not None:
+            lay, layout_map = found
+            for (s, e), info in zip(grasp_runs, run_info):
+                k = next(k for k, x in enumerate(steps_info) if x is info)
+                at_s, at_e = lay[2 * k], lay[2 * k + 1]
+                seen_at[s] = at_s if at_s is not None else at_e
+                seen_at[e] = at_e if at_e is not None else at_s
+            warnings.append(f"Lage der Gegenstände aus dem Bild (Handtiefe unbrauchbar), Maßstab {layout_map['scale'] * 100:.0f} %.")
 
     # --- Mehrschritt: Lagekorrektur. Die Handposition ist zum Stapeln zu ungenau (auf 2 cm genau nötig). Aus der
     # Schrittfolge ist bekannt, wo jedes Objekt liegt: Ablegen "auf" j → Ablegepunkt = aktuelle Lage von j; erneutes
@@ -548,7 +629,7 @@ def retarget(
         stacked: set[int] = set()  # liegt anfangs auf einem anderen Objekt (gleiche Lage wie dieses)
         for k, ((s, _), o) in enumerate(zip(grasp_runs, run_obj)):
             if o not in start:
-                start[o] = r[s, :2].copy()
+                start[o] = r[s, :2].copy() if seen_at.get(s) is None else seen_at[s].copy()
                 if run_levels[k][0] > 0:
                     stacked.add(o)
         start = _relax_layout(start, SCENE_MIN_DIST, skip=stacked)
@@ -567,13 +648,14 @@ def retarget(
                 pos_of[o] = pos_of[on].copy()
             else:
                 resting = [pos_of.get(j, start[j]) for j in start if j != o]
-                place = _keep_clear(r[e, :2].copy(), resting, SCENE_MIN_DIST)
+                put = r[e, :2] if seen_at.get(e) is None else seen_at[e]
+                place = _keep_clear(put.copy(), resting, SCENE_MIN_DIST)
                 corr.append(place - r[e, :2])
                 pos_of[o] = place
         corr = np.array(corr)
         big = np.linalg.norm(corr, axis=1).max() if len(corr) else 0.0
         r[:, :2] += np.stack([np.interp(np.arange(len(r)), idx, corr[:, j]) for j in (0, 1)], axis=1)
-        if big > 0.03:
+        if big > 0.03 and layout_map is None:
             warnings.append(f"Greif-/Ablegepunkte an die Objektlage angepasst (max. {big * 100:.0f} cm).")
 
     # --- Kontaktkorrektur der Höhe: bei jedem Greifen/Loslassen steht das Objekt auf dem Tisch (bzw. beim letzten
@@ -846,6 +928,10 @@ def retarget(
     frame = {"first": int(first), "shots": shot_frames, "scale": float(cfg.scale), "anchor": anchor_vec,
              "scale_fit": float(scale_fit), "target": target, "contact_idx": contact_idx, "contact_off": contact_off,
              "width": track.width, "height": track.height}  # fmt: skip
+    if motion is not None and motion.any():
+        frame["motion"] = motion
+    if layout_map is not None:
+        frame["layout"] = layout_map
     return RetargetResult(traj, report, track.t.copy(), f_closed, f_ap, f_pos, lifted, frame)
 
 
@@ -884,10 +970,16 @@ def image_to_robot(frame: dict, frame_index: int, uv, height: float = CUBE_HALF)
     Frame in keiner verwendeten Einstellung liegt oder der Strahl die Ebene nicht trifft."""
     if not frame or not frame.get("shots"):
         return None
+    if frame.get("motion") is not None:
+        uv = frame["motion"].points(np.asarray(uv, float), int(np.clip(frame_index, 0, len(frame["motion"].M) - 1)))
     shots = frame["shots"]
     shot = next((sh for sh in shots if sh["a"] <= frame_index < sh["b"]), None)
     if shot is None:  # Frame in ausgelassener Einstellung: nächstgelegene Einstellung derselben Bahn
         shot = min(shots, key=lambda sh: min(abs(frame_index - sh["a"]), abs(frame_index - (sh["b"] - 1))))
+    if frame.get("layout") is not None:  # Lagen aus dem Bild (image_layout)
+        m = frame["layout"]
+        q = _table_point(shot, uv, m["h"], height)
+        return None if q is None else (q - m["center"]) * m["scale"] + m["target"]
     fx, fy, cx, cy = shot["K"]
     d_cam = np.array([(uv[0] - cx) / fx, (uv[1] - cy) / fy, 1.0])
     sf = frame["scale"] * frame["scale_fit"]

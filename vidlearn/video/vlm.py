@@ -93,6 +93,31 @@ class LocalVLM:
             out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         return self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip()
 
+    def complete(self, batch: list[list[np.ndarray]], prompt: str, prefix: str, max_new_tokens: int = 16,
+                 size: int = 4) -> list[tuple[str, float]]:  # fmt: skip
+        """Dieselbe Frage zu mehreren Bilderlisten, der Anfang der Antwort ist vorgegeben (hält das Modell beim geforderten Format).
+        Je Bilderliste (Fortsetzung, Sicherheit = kleinste Wahrscheinlichkeit der ersten drei Zeichen)."""
+        import torch
+        from PIL import Image
+
+        def small(im):
+            s = min(1.0, FRAME_WIDTH / max(im.shape[:2]))
+            return Image.fromarray(np.ascontiguousarray(im)).resize((max(int(im.shape[1] * s), 32), max(int(im.shape[0] * s), 32)))
+
+        pr, out = self.processor, []
+        pr.tokenizer.padding_side = "left"
+        for k in range(0, len(batch), size):
+            part = batch[k:k + size]
+            text = [pr.apply_chat_template([{"role": "user", "content": [{"type": "image"}] * len(ims) + [{"type": "text", "text": prompt}]}],
+                                           add_generation_prompt=True, tokenize=False, enable_thinking=False) + prefix for ims in part]  # fmt: skip
+            x = pr(text=text, images=[[small(im) for im in ims] for ims in part], return_tensors="pt", padding=True).to(self.device)
+            with torch.no_grad():
+                g = self.model.generate(**x, max_new_tokens=max_new_tokens, do_sample=False, return_dict_in_generate=True, output_scores=True)
+            seq = g.sequences[:, x["input_ids"].shape[1]:]
+            p = torch.stack([torch.softmax(s.float(), -1).gather(1, seq[:, j:j + 1])[:, 0] for j, s in enumerate(g.scores[:3])], 1)
+            out += list(zip(pr.batch_decode(seq, skip_special_tokens=True), p.min(1).values.cpu().tolist()))
+        return out
+
     def close(self) -> None:
         import torch
 

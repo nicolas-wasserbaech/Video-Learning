@@ -6,7 +6,7 @@ bewertet das Ergebnis in der Simulation.
 
 Beispiele:
   python scripts/video_to_trajectory.py --synthetic --play                          # Vorführung ohne Video
-  python scripts/video_to_trajectory.py meinvideo.mp4 --preview --compare         # Kamera wird automatisch geschätzt
+  python scripts/video_to_trajectory.py meinvideo.mp4 --preview --compare         # Kamera und Gegenstände werden selbst bestimmt
   python scripts/video_to_trajectory.py meinvideo.mp4 --pitch 90                     # Neigung von Hand vorgeben
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "rubik's cube"  # Objekt per Text-Prompt
   python scripts/video_to_trajectory.py meinvideo.mp4 --object-prompt "rubik's cube / cylinder,soap bubbles"  # mehrere Objekte
@@ -79,10 +79,11 @@ def main() -> int:
     g.add_argument("--redetect", action="store_true", help="Cache ignorieren")
     g = ap.add_argument_group("Objekt & Greiferkennung")
     g.add_argument("--object", default="auto", choices=["auto", "prompt", "change", "mark", "none"], help="siehe oben")
-    g.add_argument("--object-prompt", default=DEFAULT_PROMPT,
-                   help=f"Objektbegriff(e), englisch, kommagetrennt; mehrere Objekte mit '/' trennen, z. B. "
-                        f"\"toy cube,rubik's cube / blue rubik's cube\" (Standard: {DEFAULT_PROMPT}); 'auto' = das "
-                        f"lokale Bild-Sprach-Modell (Qwen3.5, offline) benennt die bewegten Objekte selbst")
+    g.add_argument("--object-prompt", default="auto",
+                   help=f"auto (Standard) = das lokale Bild-Sprach-Modell (Qwen3.5, offline) bestimmt selbst, was gegriffen wird; "
+                        f"sonst Objektbegriff(e), englisch, kommagetrennt, mehrere Objekte mit '/' trennen, z. B. "
+                        f"\"toy cube,rubik's cube / blue rubik's cube\" – nur dann vorgeben, wenn sie sicher stimmen "
+                        f"(ohne Modell gilt: {DEFAULT_PROMPT})")
     g.add_argument("--tracker", default="greifen", choices=["greifen", "zustaende"],
                    help="Objektverfolgung: greifen = greifzentriert (Standard) – Tragephasen aus der Hand, Objekt per "
                         "SAM 2 an der Greifstelle (ohne SAM 2 automatisch zustaende); zustaende = genannte Objekte + "
@@ -104,6 +105,14 @@ def main() -> int:
     g.add_argument("--verstehen", choices=["regeln", "netz"], default="netz",
                     help="wer entscheidet, wann gegriffen und abgelegt wird: netz (Standard) = zwei unabhängige Modelle sehen das Video "
                          "an, gelernte Auswertung (docs/README_ausfuehrlich_de.md); regeln = feste Regeln, auch wenn ein Modell fehlt")
+    g.add_argument("--kamerabewegung", action=argparse.BooleanOptionalAction, default=True,
+                   help="Schwenk und Zoom der Kamera herausrechnen (nur mit --verstehen netz); --no-kamerabewegung = aus")
+    g.add_argument("--bestand", action=argparse.BooleanOptionalAction, default=True,
+                   help="laufend prüfen, welche Plätze belegt sind: verschmolzene Schritte teilen "
+                        "(nur mit Drehbuch); --no-bestand = aus")
+    g.add_argument("--drehbuch", action=argparse.BooleanOptionalAction, default=True,
+                   help="ohne vorgegebene Namen (Standard): erst aus dem ganzen Video bestimmen, welcher Gegenstand in welchem Schritt "
+                        "gegriffen wird, danach Hand und Objekte suchen; --no-drehbuch = Aufzählung für den ganzen Clip")
     g.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=False,
                    help="Loslassen auch am Öffnen der Hand erkennen (Option): bleibt die Hand am abgestellten Objekt, "
                         "zählt, wann sich Daumen und Zeigefinger dort öffnen, nicht erst das Wegbewegen")
@@ -145,6 +154,7 @@ def main() -> int:
         ortswechsel=args.ortswechsel,
         oeffnen=args.oeffnen,
         verstehen=args.verstehen,
+        drehbuch=args.drehbuch, kamerabewegung=args.kamerabewegung, bestand=args.bestand,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),
@@ -193,7 +203,7 @@ def main() -> int:
         print(f"Vergleich: {cmp}")
 
     if args.play:
-        env = TabletopEnv(task=cfg.task, render_mode="human", max_steps=None)
+        env = TabletopEnv(task=traj.meta.get("task_desc") or cfg.task, render_mode="human", max_steps=None)
         env.speed = args.speed
         env.status_text = f"Quelle={name}"
         env.reset(seed=0, options=traj.meta.get("scene"))

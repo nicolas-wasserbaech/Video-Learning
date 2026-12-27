@@ -55,3 +55,12 @@ def test_texts_for_already_processed_videos(tmp_path):
     assert main([str(tmp_path)]) == 0
     text = (tmp_path / "T1_schritte.txt").read_text(encoding="utf-8")
     assert text == "T1\n1. Die Hand nimmt die Tasse und stellt sie an einer freien Stelle ab. (1,0–2,0 s)\n"
+
+
+def test_names_from_the_storyboard_are_translated():
+    from vidlearn.task.language import phrase
+
+    assert phrase("silver tin can 2").the == "die silberne Blechdose 2"
+    assert phrase("light brown block").the == "den hellbraunen Klotz"
+    assert phrase("light wood disk").the == "die helle hölzerne Scheibe"
+    assert phrase("black and white rubik's cube").the == "den schwarz-weißen Zauberwürfel"

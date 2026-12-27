@@ -9,12 +9,14 @@ es war, bestimmt danach die Objektverfolgung (video/step_carries.py).
   netze.pt        Netze beider Agenten, gelernt auf allen annotierten Clips (eigene + YouTube-Entwicklung) – für neue Videos
   ungesehen.pkl   für jeden dieser Clips die Vorhersage von Netzen, die ihn *nicht* kennen (agents.splits, Prüfung "anwendung").
                   `understand` nimmt bei bekannten Clips immer diese: Sonst mäße man auswendig Gelerntes.
+Die Dekodier-Werte sind nach gefundenen Schritten gewählt, damit kurze Pausen Pausen bleiben (train.choose_by_steps, 26.12.).
 Alles läuft lokal; die Modelle rechnen nacheinander (8 GB Grafikspeicher)."""
 from __future__ import annotations
 
 import json
 import pickle
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -45,43 +47,97 @@ def decide_steps(t: np.ndarray, p: dict[str, np.ndarray], params: dict[str, dict
     return out
 
 
-def _median_params(ps: list[dict]) -> dict:
-    return {k: float(np.median([p[k] for p in ps])) for k in ps[0]}
+def _choose_all(clips: dict[str, dict], P: dict[str, dict[str, np.ndarray]]) -> dict[str, dict]:
+    """Dekodier-Werte je Agent und für die Abstimmung aus ungesehenen Vorhersagen P[Agent][Clip] (train.choose_by_steps)."""
+    from vidlearn.understand.train import choose_by_steps
 
-
-def _choose(clips: dict[str, dict], P: dict[str, np.ndarray]) -> dict:
-    """Dekodier-Parameter aus ungesehenen Vorhersagen P der Trainingsclips."""
-    from vidlearn.understand.train import choose_params
-
-    tr = [{**clips[k], "feat": {**clips[k]["feat"], "ids": np.full((len(P[k]), 1), -1)}} for k in P]
-    return choose_params(tr, {k: (v, np.zeros((len(v), 1))) for k, v in P.items()})
+    keys = list(P[WHO[0]])
+    P = {**P, JOINT: {k: A.vote([P[a][k] for a in WHO]) for k in keys}}
+    return {n: choose_by_steps([clips[k] for k in keys], P[n]) for n in (*WHO, JOINT)}
 
 
 # ------------------------------------------------------------------------------------------------ Modell anlegen
-def unseen(clips: dict[str, dict], epochs: int, reps: int) -> dict:
-    """{(Set, Clip): {"t", "p" je Agent, "params"}}: Mittel der Wiederholungen, jedes Netz kannte den Clip nicht."""
-    acc: dict[str, dict] = {}
-    for r in range(reps):
-        d = {a: pickle.load(open(A.agent_file("anwendung", a, False, epochs, r), "rb")) for a in WHO}
-        for i in range(len(d[WHO[0]])):
-            inner = {a: d[a][i]["inner"] for a in WHO}
-            par = {a: _choose(clips, inner[a]) for a in WHO}
-            par[JOINT] = _choose(clips, {k: A.vote([inner[a][k] for a in WHO]) for k in inner[WHO[0]]})
-            for k in d[WHO[0]][i]["test"]:
-                e = acc.setdefault(k, {"p": {a: [] for a in WHO}, "params": []})
-                e["params"].append(par)
-                for a in WHO:
-                    e["p"][a].append(d[a][i]["test"][k])
+_CLIPS: dict[str, dict] = {}  # Clips im Arbeitsprozess
+
+
+def _init(clips):
+    _CLIPS.update(clips)
+
+
+def _choose_job(P):
+    return _choose_all(_CLIPS, P)
+
+
+def unseen(clips: dict[str, dict], epochs: int, reps: int, workers: int = 8) -> dict:
+    """{(Set, Clip): {"t", "p" je Agent, "params"}}: Mittel der Wiederholungen, jedes Netz kannte den Clip nicht. Auch die
+    Dekodier-Werte kennen ihn nicht: Sie kommen aus den inneren Vorhersagen genau der Teilungen, in denen er Testclip war,
+    gemittelt über die Wiederholungen."""
+    files = [{a: pickle.load(open(A.agent_file("anwendung", a, False, epochs, r), "rb")) for a in WHO} for r in range(reps)]
+    at = [{k: i for i, sp in enumerate(d[WHO[0]]) for k in sp["test"]} for d in files]  # je Wiederholung: Clip → Teilung
+    groups: dict[tuple, list[str]] = {}
+    for k in at[0]:
+        groups.setdefault(tuple(m[k] for m in at), []).append(k)
+    inner = []
+    for g in groups:
+        P: dict = {a: {} for a in WHO}
+        for a in WHO:
+            for d, i in zip(files, g):
+                for j, p in d[a][i]["inner"].items():
+                    P[a].setdefault(j, []).append(p)
+        inner.append({a: {j: np.mean(v, 0) for j, v in P[a].items()} for a in WHO})
+    slim = {k: {"key": k, "ann": c["ann"], "feat": {"t": c["feat"]["t"]}} for k, c in clips.items()}
+    if workers > 1:
+        with ProcessPoolExecutor(workers, initializer=_init, initargs=(slim,)) as ex:
+            pars = list(ex.map(_choose_job, inner))
+    else:
+        pars = [_choose_all(slim, P) for P in inner]
     return {(clips[k]["set"], clips[k]["stem"]): {
-        "t": clips[k]["feat"]["t"], "p": {a: np.mean(v, 0) for a, v in e["p"].items()},
-        "params": {n: _median_params([q[n] for q in e["params"]]) for n in (*WHO, JOINT)}} for k, e in acc.items()}  # fmt: skip
+        "t": clips[k]["feat"]["t"], "p": {a: np.mean([d[a][m[k]]["test"][k] for d, m in zip(files, at)], 0) for a in WHO},
+        "params": par} for ks, par in zip(groups.values(), pars) for k in ks}  # fmt: skip
+
+
+def _save_model(nets: dict, clips: dict[str, dict], epochs: int, reps: int, **info) -> Path:
+    """Modellordner schreiben. Dekodier-Werte für neue Videos aus den ungesehenen Vorhersagen aller annotierten Clips (dort
+    sind so viele Netze gemittelt wie im fertigen Modell)."""
+    import torch
+
+    un = unseen(clips, epochs, reps)
+    P = {a: {k: un[c["set"], c["stem"]]["p"][a] for k, c in clips.items()} for a in WHO}
+    params = _choose_all(clips, P)
+    out = MODELS / f"verstehen_{time.strftime('%Y%m%d_%H%M%S')}"
+    out.mkdir(parents=True, exist_ok=True)
+    pickle.dump(un, open(out / "ungesehen.pkl", "wb"))
+    torch.save({"nets": nets, "params": params, "size": "standard"}, out / "netze.pt")
+    info = {"agenten": WHO, "epochen": epochs, "wiederholungen": reps, "clips": [f"{c['set']}/{c['stem']}" for c in clips.values()],
+            "params": params, **info}  # fmt: skip
+    (out / "info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"Modell: {out}  Dekodierung: {params[JOINT]}")
+    return out
+
+
+def renew_decoding() -> Path:
+    """Neues Modell mit denselben Netzen wie das neueste, nur die Dekodier-Werte neu bestimmt (ohne Training, ohne GPU)."""
+    import torch
+
+    from vidlearn.understand.train import _load
+    from vidlearn.understand.unseen import load_youtube
+
+    old = latest_model()
+    if old is None:
+        raise SystemExit("kein Modell vorhanden – erst scripts/train_understanding.py modell")
+    info = json.loads((old / "info.json").read_text(encoding="utf-8"))
+    clips = {c["key"]: c for c in _load("ohne") + load_youtube()}
+    if sorted(info["clips"]) != sorted(f"{c['set']}/{c['stem']}" for c in clips.values()):
+        raise SystemExit("Die annotierten Clips haben sich geändert – das Modell muss neu gelernt werden (modell ohne --nur-dekodierung)")
+    nets = torch.load(old / "netze.pt", map_location="cpu", weights_only=False)["nets"]  # eigene Datei
+    return _save_model(nets, clips, info["epochen"], info["wiederholungen"], netze_aus=old.name)
 
 
 def train_final(epochs: int = EPOCHS, reps: int = REPS, seeds: int = 3) -> Path:
     """Fertiges Modell für die Pipeline anlegen (GPU, einige Minuten)."""
     import torch
 
-    from vidlearn.understand.train import INNER_FOLDS, _load, predict, train_many
+    from vidlearn.understand.train import _load, train_many
     from vidlearn.understand.unseen import load_youtube
 
     own, yt = _load("ohne"), load_youtube()
@@ -89,26 +145,12 @@ def train_final(epochs: int = EPOCHS, reps: int = REPS, seeds: int = 3) -> Path:
     for a in WHO:
         A.learn(own, yt, a, False, ("anwendung",), range(reps), epochs, seeds)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    keys, rng = list(clips), np.random.default_rng(77)
-    part = [set(p) for p in np.array_split(rng.permutation(keys), INNER_FOLDS)]
-    nets, inner = {}, {}
+    nets = {}
     for a in WHO:
-        by = {k: A.view(c, a) for k, c in clips.items()}
-        jobs = [([by[k] for k in keys if k not in p], 5000 + n) for n, p in enumerate(part)]
-        full = [by[k] for k in keys]
-        res = train_many(jobs + [(full, 6000 + s) for s in range(reps * seeds)], epochs, dev)
-        inner[a] = {k: predict([res[n]], by[k], dev)[0] for n, p in enumerate(part) for k in p}
-        nets[a] = [{"state": {n: v.cpu() for n, v in net.state_dict().items()}, "norm": st} for net, _, st in res[INNER_FOLDS:]]
-    params = {a: _choose(clips, inner[a]) for a in WHO}
-    params[JOINT] = _choose(clips, {k: A.vote([inner[a][k] for a in WHO]) for k in keys})
-    out = MODELS / f"verstehen_{time.strftime('%Y%m%d_%H%M%S')}"
-    out.mkdir(parents=True, exist_ok=True)
-    pickle.dump(unseen(clips, epochs, reps), open(out / "ungesehen.pkl", "wb"))
-    torch.save({"nets": nets, "params": params, "size": "standard"}, out / "netze.pt")
-    info = {"agenten": WHO, "epochen": epochs, "wiederholungen": reps, "clips": [f"{c['set']}/{c['stem']}" for c in clips.values()], "params": params}
-    (out / "info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
-    print(f"Modell: {out}")
-    return out
+        full = [A.view(c, a) for c in clips.values()]
+        res = train_many([(full, 6000 + s) for s in range(reps * seeds)], epochs, dev)
+        nets[a] = [{"state": {n: v.cpu() for n, v in net.state_dict().items()}, "norm": st} for net, _, st in res]
+    return _save_model(nets, clips, epochs, reps)
 
 
 # ------------------------------------------------------------------------------------------------ Anwenden

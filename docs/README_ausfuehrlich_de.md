@@ -47,16 +47,17 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 
 ```powershell
 .venv\Scripts\python scripts\video_to_trajectory.py Test_Videos\T18.mp4 --preview --compare `
-    --object-prompt "mobile phone packaging,cell phone packaging / rubik's cube,toy cube,puzzle cube"
+    --object-prompt "mobile phone packaging,cell phone packaging / rubik's cube,toy cube,puzzle cube"   # Namen vorgeben (optional)
 ```
 
 - **Ablage:** Videos außerhalb von `Trainings_Videos\` landen automatisch in `data\from_video_test\` (Bahn `<name>.npz`,
   Aufgabe `<name>_task.json`, dieselbe in Worten `<name>_schritte.txt`, `<name>_preview.mp4` mit eingezeichneter
   Hand/Objekt, `<name>_compare.mp4` Video ↔ Simulation mit den verstandenen Schritten daneben). Nur Videos aus `Trainings_Videos\` gehen nach `data\from_video\` – dort liest die Phase-3-
   Datenmaschine ihre Trainingsquellen; ein Testvideo darf dort nicht landen. Mit `--out <datei.npz>` frei wählbar.
-- **Muss ich `--object-prompt` angeben?** *Ja, sobald es nicht um würfelartige Objekte geht.* Ohne Prompt sucht
-  YOLOE nur nach `toy cube, rubik's cube, puzzle cube, cube` – andere Objekte (Tasse, Verpackung, Locher …) werden
-  dann gar nicht gesehen und nicht verfolgt. Regeln: englische Begriffe, mehrere Umschreibungen eines Objekts mit `,`
+- **Muss ich `--object-prompt` angeben?** *Nein (seit 26.12.).* Voreinstellung ist `auto`: Das lokale Bild-Sprach-Modell
+  bestimmt je Schritt selbst, welcher Gegenstand gegriffen wird (Abschnitt „Drehbuch“). Eigene Begriffe nur vorgeben, wenn sie
+  sicher stimmen: Es wird dann *nur* danach gesucht, und das Drehbuch entfällt – mit „brown cuboid“ findet die Pipeline keine
+  silberne Dose. Regeln für eigene Begriffe: englisch, mehrere Umschreibungen eines Objekts mit `,`
   (`mug,cup,coffee cup`), **verschiedene Objekte mit `/` trennen**, ein Eintrag je Objekt, das bewegt wird oder als
   Bezug dient; allgemeine Begriffe wie „case“ oder „box“ allein vermeiden. Gleichartige Objekte (z. B. zwei Würfel)
   findet auch *ein* Eintrag (`--objects auto`, Standard).
@@ -80,6 +81,7 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/end_to_end.py --set <Name> <bericht.csv> <yield.json>` (mehrfach) | Ehrliche Ende-zu-Ende-Zahl: Clips ganz verstanden × Policy-Erfolg, Verlust-Trichter und Fehlerstufe je Clip (`data/eval/e2e_*.md`) |
 | `python scripts/watch_videos.py --zuschauer qwen --blicke ganz,nah,fein` | Zuschauer (lokal) sehen sich die Videos an; auch `intern` und `handlung` (Blicke `lang,kurz,fein`), beide einmalig laden mit `python scripts/setup_assets.py --gremium` (6 GB) |
 | `python scripts/train_understanding.py agenten --modus ohne --gemeinsam qwen+handlung` | Gremium: Agenten trainieren, abstimmen lassen, zurückspulen; Bericht `data/eval/verstehen_gremium_*.md` |
+| `python scripts/train_understanding.py modell --nur-dekodierung` | Gleiche Netze, nur die Dekodier-Werte neu bestimmen (Sekunden, ohne GPU) |
 | `python scripts/train_understanding.py modell` | Fertiges Modell für `--verstehen netz` anlegen (alle annotierten Clips; dazu Vorhersagen, die den jeweiligen Clip nicht kennen) |
 | `python scripts/train_understanding.py fremd --modus ohne --groessen standard --eingaben hand,plus,plus_gezielt --nur-rechnen` | Verstehens-Netz trainieren und ungesehen bewerten (eigene Clips, YouTube-Entwicklung); weitere Schritte `lehrer`, `beobachter`, `sicherheit` siehe `--help` |
 
@@ -150,8 +152,8 @@ Ablauf:
      Trackers (Schritte, Stapel, Namen), dazu die Handspur „Hand am Objekt“ fürs Retargeting. Die teuren Tragephasen
      werden als `<name>_carries.pkl` zwischengespeichert; ohne SAM (Extra `segment` fehlt) gilt automatisch der
      Zustands-Tracker. Prüfwerkzeug: `scripts\inspect_objects.py` (erkannte gegen annotierte Tragephasen, Zeitleiste).
-   - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard
-     `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
+   - **Erkennung per Text-Prompt** (`--object-prompt`, englische Begriffe, kommagetrennt; Standard `auto` = vom Drehbuch
+     bestimmt, ohne Bild-Sprach-Modell `toy cube,rubik's cube,puzzle cube,cube`) mit **YOLOE-26** auf allen Frames. Mehrere Umschreibungen sind
      wichtig: „cube“ allein erkennt den bunten Würfel von oben kaum.
    - **Mehrere Objekte:** Verschiedene Objekte im Prompt mit `/` trennen, Umschreibungen eines Objekts mit `,`
      (z. B. `"toy cube,rubik's cube / cylinder,soap bubbles"`). Auch mit *einem* Prompt (z. B. zwei gleichartige
@@ -983,6 +985,60 @@ Vergleiche vorab festgelegt, 50 Durchgänge:
 
 Berichte: `data/eval/verstehen_internvideo2_20261225_130016.md`, `verstehen_internvideo2_wiederholungen_20261225.md`.
 
+**Dekodierung für kurze Pausen** (26.12., in der Pipeline): Die Netze bleiben gleich, neu ist nur, wie aus p(hält) Schritte werden
+(`train.choose_by_steps`):
+
+- **Auswahl nach gefundenen Schritten** statt nach ganz richtigen Clips. Clips mit vielen schnellen Schritten sind fast nie ganz richtig und
+  zählten vorher kaum mit.
+- **Feineres Raster** mit kleinen Wechselkosten (0 bis 64 statt 2 bis 64).
+- **Auswahl an gemittelten Vorhersagen**, wie sie die Pipeline benutzt. Der Mittelwert mehrerer Netze ist glatter als ein einzelnes Netz und
+  verträgt nur kleinere Wechselkosten.
+
+| gefundene Schritte in der Aufteilung der Pipeline | Training (32) | T1–T23 (36) | Set B (30) | YouTube (137) |
+|---|---|---|---|---|
+| bisher | 31 | 36 | 24 | 66 |
+| **neu** | 31 | 36 | 24 | **80** |
+
+- **Absicherung:** Über 8 Wiederholungen findet YouTube im Mittel 78 statt 67 Schritte (+3 bis +20, 95 %). Den Gewinn tragen die Clips mit Pausen um
+  1 s. Das F1 steigt von 56 auf 61 % (−1 bis +11, nicht gesichert), weil auch mehr falsche Schritte dazukommen (überzählig 6 → 13).
+- **In der ganzen Pipeline** auf YouTube 64 → 75 gefundene Schritte (95 → 107 erkannte), Relation richtig bei 40 → 39, weiterhin kein Clip ganz
+  verstanden. Bei YT27 entfallen 8 von 12 Schritten, weil dort weder Hand noch Objekt erkannt wird.
+- **Nachteil:** Von den 61 eigenen Clips ändert sich nur TT15. Dort zerfällt ein Schritt in zwei (Ausbeute 58 → 25 %); der Clip war schon vorher
+  falsch verstanden. Ohne YouTube-Clips in der Auswahl wäre das Verfahren in Set B schlechter (25 → 23 Schritte, 12 → 8 Clips).
+- **Nicht besser** als die einfache Fassung: Wechselkosten nach dem Tempo des Clips, gelernte Dauern von Schritt und Pause (Semi-Markov) und eine
+  verschiebbare Schwelle. Ein lokaler Kontrast war schlechter.
+
+Bericht: `data/eval/verstehen_dekodierung_20261226.md`.
+
+**Drehbuch: erst was, dann wo** (26.12., Idee des Nutzers, Standard; `--no-drehbuch` schaltet ab): Die Pipeline sucht Hand und Gegenstand nicht mehr
+beim ersten Durchlauf, sondern in vier Durchgängen.
+
+1. **Wann** wird gegriffen und abgelegt? Das Gremium sieht das ganze Video (wie bisher).
+2. **Was** wird gegriffen? Qwen sieht je Schritt drei Bilder (davor, unterwegs, danach) und nennt den bewegten Gegenstand (`video/storyboard.py`,
+   `<name>_drehbuch.json`). Vorher sollte es alle Gegenstände eines Clips auf einmal aufzählen. In 8 von 15 YouTube-Clips war die Antwort unlesbar,
+   und gesucht wurde ersatzweise ein Zauberwürfel. Das war die häufigste Ursache falscher Gegenstände und Bezüge.
+3. **Wo** lag er? Gegenstände bewegen sich nicht von selbst: Der gegriffene liegt nachher neu da und fehlt an seinem alten Platz. Verfolgt wird vom Greifort
+   vorwärts und vom neuen Platz rückwärts (`video/step_carries.py`). Eine Spur, die an keinem neuen Platz endet, zählt nicht.
+4. **Welche Hand?** Erst jetzt, vom Gegenstand her. Zwischen zwei Schritten gilt ab der Mitte der Pause schon die Hand, die gleich greift.
+
+Als Bezug zählt nun auch ein gleichnamiger Gegenstand daneben (Dose neben Dose). Das Drehbuch wirkt nur ohne vorgegebene Namen
+(`--object-prompt auto`, jetzt Voreinstellung).
+
+| ohne Labels | YouTube (15) | Training (22) | T1–T23 (23) | Set B (16) |
+|---|---|---|---|---|
+| gefundene Schritte | 75 → 82 von 137 | – | – | – |
+| Bezug richtig | 9 von 47 → 25 von 53 | – | – | – |
+| Clips ganz verstanden | 0 → 0 | 18 → 19 | 17 → 18 | 4 → 5 |
+| ehrlich Ende-zu-Ende | – | 62 → 66 % | 51 → 55 % | 12 → 13 % |
+| Ausbeute v7 | – | 76 → 76 % | 73 → 72 % | 50 → 45 % |
+
+- **Absicherung:** ehrlich +3,1 Punkte über 61 Clips (−0,5 bis +7,9), Ausbeute −1,8 (−4,7 bis +0,4), beides nicht gesichert. Auf YouTube hängt der Zuwachs
+  an gefundenen Schritten fast ganz an YT27 (3 → 9). Beim Bezug sind 8 Clips besser und einer schlechter. Mit Labels ändert sich nichts.
+- **Grenze:** „Gefunden“ prüft nur die Zeiten. Auf Kontrollbildern stimmt der Gegenstand bei YT27 in etwa 8 von 12 Schritten (vorher 3). Bei vielen gleichen
+  Teilen (YT23 Dosen, YT10 Türme von Hanoi) wird weiterhin oft das falsche Exemplar verfolgt.
+
+Bericht: `data/eval/verstehen_drehbuch_20261226.md`.
+
 **Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
 314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
 Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
@@ -1438,6 +1494,7 @@ vidlearn/task/grounding.py  TaskSpec → Sim-Aufgabe (Zielobjekt, Ziel pro Schri
 vidlearn/understand/tracklets.py, features.py  Verstehens-Netz: Objekt-Spuren ohne Regeln, Merkmale je Bild, schwache Labels
 vidlearn/understand/model.py, train.py, decode.py  Netz (verschiedene Größen), Training in Faltungen, Dekodierung zu Schritten
 vidlearn/understand/apply.py  Gremium in der Pipeline (`--verstehen netz`): fertiges Modell, Schritte und Zeiten je Video
+vidlearn/video/storyboard.py  Drehbuch: welcher Gegenstand in welchem Schritt (Qwen, lokal), bevor gesucht und verfolgt wird
 vidlearn/video/step_carries.py  Welcher Gegenstand gehört zu jedem gelernten Schritt (SAM 2 vorwärts, rückwärts, notfalls Hand)
 vidlearn/understand/agents.py  Gremium: Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
 vidlearn/understand/watch.py, action.py  Zuschauer: Qwen und InternVL (Bilder), V-JEPA 2 (Bewegung)

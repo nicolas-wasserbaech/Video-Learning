@@ -151,6 +151,21 @@ def test_known_clips_get_the_unseen_prediction(tmp_path, monkeypatch):
     assert U.known_clip(tmp_path / "Andere" / "Video_1.mp4", known) is None
 
 
+def test_decoding_values_of_a_clip_never_come_from_itself(tmp_path, monkeypatch):
+    t = np.arange(0, 20, 0.1)
+    clips = {k: {"key": k, "set": "train", "stem": k, "ann": [(2.0, 5.0)], "feat": {"t": t}} for k in "abcd"}
+    monkeypatch.setattr(A, "agent_file", lambda ch, a, close, e, r: tmp_path / f"{a}_{r}.pkl")
+    folds = [[("a", "b"), ("c", "d")], [("a", "c"), ("b", "d")]]  # je Wiederholung andere Testclips
+    for a in U.WHO:
+        for r, f in enumerate(folds):
+            out = [{"test": {k: _curve(t, (2, 5)) for k in te}, "inner": {k: _curve(t, (2, 5)) for k in "abcd" if k not in te}} for te in f]
+            pickle.dump(out, open(tmp_path / f"{a}_{r}.pkl", "wb"))
+    asked = []
+    monkeypatch.setattr(U, "_choose_all", lambda c, P: asked.append(set(P["qwen"])) or {"nr": len(asked) - 1})
+    un = U.unseen(clips, 50, 2, workers=1)
+    assert len(un) == 4 and all(k not in asked[un["train", k]["params"]["nr"]] for k in "abcd")
+
+
 def test_new_video_is_judged_by_the_trained_nets(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from vidlearn.understand.model import make_net

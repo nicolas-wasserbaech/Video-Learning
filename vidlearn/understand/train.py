@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vidlearn.understand.decode import decode_steps
+from vidlearn.understand.decode import decode_steps, segments, viterbi_grid
 from vidlearn.understand.features import labels, load_features
 
 PSEUDO_W = 0.5  # Gewicht der Pseudo-Label-Clips im Verlust
@@ -326,6 +326,27 @@ def choose_params(clips, preds) -> dict:
         if val > best:
             best, bp = val, p
     return bp
+
+
+FINE = {"switch": [0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32.0, 64.0], "min_carry": [0.3, 0.5, 1.0, 1.5], "min_gap": [0.0, 0.3]}
+
+
+def choose_by_steps(clips: list[dict], P: dict[str, np.ndarray]) -> dict:
+    """Dekodier-Werte für kurze Pausen (Pipeline seit 26.12.): feineres Raster, bestes F1 der *gefundenen Schritte* statt der
+    meisten ganz richtigen Clips. `choose_params` überbrückte Pausen von ~1 s: Clips mit vielen schnellen Schritten sind fast
+    nie ganz richtig und zählten deshalb kaum mit. P = p(hält) je Clip, ungesehen und genauso über Netze gemittelt wie in der
+    Anwendung – der Mittelwert ist glatter als ein einzelnes Netz und verträgt nur kleinere Wechselkosten."""
+    combos = list(itertools.product(range(len(FINE["switch"])), FINE["min_carry"], FINE["min_gap"]))
+    hit, det, n = np.zeros(len(combos)), np.zeros(len(combos)), 0
+    for c in clips:
+        states = viterbi_grid(P[c["key"]], FINE["switch"])
+        n += sum(None not in a for a in c["ann"])
+        for j, (i, mc, mg) in enumerate(combos):
+            r = score(c["ann"], segments(c["feat"]["t"], states[i], mc, mg))
+            hit[j] += sum(abs(g) <= 1 and abs(q) <= 1 for g, q in zip(r["eg"], r["er"]))
+            det[j] += r["det"]
+    i, mc, mg = combos[int(np.argmax(2 * hit / np.maximum(n + det, 1)))]
+    return {"switch": FINE["switch"][i], "min_carry": mc, "min_gap": mg}
 
 
 INNER_FOLDS = 4  # Dekodier-Parameter aus ungesehenen Vorhersagen *aller* Trainingsclips (innere Faltungen, 1 Seed)

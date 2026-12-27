@@ -51,11 +51,24 @@ NOUNS: dict[str, tuple[str, str, bool]] = {
     "mouse": ("f", "Computermaus", False), "computer mouse": ("f", "Computermaus", False), "keyboard": ("f", "Tastatur", False),
     "laptop": ("m", "Laptop", False), "mobile phone": ("n", "Handy", False), "phone": ("n", "Handy", False),
     "phone packaging": ("f", "Handyverpackung", False), "mobile phone packaging": ("f", "Handyverpackung", False),
+    "tin can": ("f", "Blechdose", True), "beer": ("n", "Bier", True), "disk": ("f", "Scheibe", False), "blocks": ("p", "Klötze", False),
+    "stack of discs": ("m", "Scheibenstapel", False), "stack of rings": ("m", "Ringstapel", False), "peg": ("m", "Stab", False),
+    "pin": ("m", "Stift", False), "stick": ("m", "Stab", False), "weight": ("n", "Gewicht", True), "cookie": ("m", "Keks", False),
+    "candy": ("n", "Bonbon", False), "hammer": ("m", "Hammer", False), "ruler": ("n", "Lineal", False), "key": ("m", "Schlüssel", False),
+    "keychain": ("m", "Schlüsselanhänger", False), "stapler": ("m", "Tacker", False), "file": ("f", "Feile", False),
+    "paper": ("n", "Papier", False), "card": ("f", "Karte", False), "novel": ("n", "Buch", False), "watch": ("f", "Uhr", False),
+    "glove": ("m", "Handschuh", False), "lemon": ("f", "Zitrone", False), "strawberry": ("f", "Erdbeere", False),
+    "carrot": ("f", "Karotte", False), "cigarette": ("f", "Zigarette", False), "vr headset": ("f", "VR-Brille", False),
+    "bus": ("m", "Bus", False), "boat": ("n", "Boot", False), "bear": ("m", "Bären", False), "chess piece": ("f", "Schachfigur", True),
+    "desk": ("m", "Tisch", False), "table": ("m", "Tisch", False), "washer": ("f", "Unterlegscheibe", False),
     "sunglasses": ("f", "Sonnenbrille", False), "glasses": ("f", "Brille", False), "glasses case": ("n", "Brillenetui", False),
 }  # fmt: skip
 ADJECTIVES = {"black": "schwarz", "white": "weiß", "blue": "blau", "red": "rot", "green": "grün", "yellow": "gelb", "orange": "orangefarben",
               "silver": "silbern", "grey": "grau", "gray": "grau", "brown": "braun", "pink": "rosafarben", "small": "klein",
-              "large": "groß", "big": "groß", "wooden": "hölzern"}  # fmt: skip
+              "large": "groß", "big": "groß", "wooden": "hölzern", "wood": "hölzern", "gold": "golden", "golden": "golden",
+              "beige": "beigefarben", "purple": "violett", "clear": "durchsichtig", "light": "hell", "dark": "dunkl"}  # fmt: skip
+COLORS = {"black", "blue", "red", "green", "yellow", "grey", "gray", "brown"}
+SHADES = {"light": "hell", "dark": "dunkel"}
 _THE = {"m": "den", "f": "die", "n": "das", "p": "die"}  # 4. Fall
 _OTHER = {"m": "einen anderen", "f": "eine andere", "n": "ein anderes", "p": "andere"}
 _IT = {"m": "ihn", "f": "sie", "n": "es", "p": "sie"}
@@ -112,7 +125,14 @@ def phrase(name: str) -> Phrase:
     base, number = m.group(1), f" {m.group(2)}" if m.group(2) else ""
     words, adjectives = base.lower().split(), []
     while words and " ".join(words) not in NOUNS and words[0] in ADJECTIVES:
-        adjectives.append(ADJECTIVES[words.pop(0)])
+        first = words.pop(0)
+        if first in SHADES and words and words[0] in COLORS:  # "light brown" → "hellbraun"
+            adjectives.append(SHADES[first] + ADJECTIVES[words.pop(0)])
+        elif len(words) > 1 and words[0] == "and" and words[1] in ADJECTIVES:  # "black and white" → "schwarz-weiß"
+            adjectives.append(f"{ADJECTIVES[first]}-{ADJECTIVES[words[1]]}")
+            words = words[2:]
+        else:
+            adjectives.append(ADJECTIVES[first])
     hit = NOUNS.get(" ".join(words))
     if hit is None:
         return Phrase("n", f"Objekt „{base}“{number}")

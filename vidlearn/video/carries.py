@@ -29,6 +29,7 @@ from vidlearn.video.hands import INDEX_TIP, MIDDLE_MCP, MIDDLE_TIP, THUMB_TIP, W
 from vidlearn.video.interaction import (_runs, contact_grasp_time, contact_release_time, hand_opening_time, motion_onset,
                                         object_speed, palm_speed)
 
+MAX_LEARNED = 10  # höchstens so viele bewegte Gegenstände mit Drehbuch (so viele Würfel fasst die Szene)
 STRIDE = 2  # jedes wievielte Bild der Handspur SAM sieht
 DWELL_HANDS = 1.0  # Handteller ruht: langsamer als so viele Handgrößen/s (geglättet; Erkennungszittern ≈ 0,6–0,9)
 DWELL_SMOOTH = 0.1  # Glättung der Handteller-Geschwindigkeit für die Kandidatensuche [s]
@@ -196,6 +197,7 @@ class Candidate:
     # gesucht ist nur noch das Objekt. still_ok: auch eine Maske gilt, die sich nicht (mehr) bewegt
     span: tuple[float, float | None] | None = None
     still_ok: bool = False
+    blind: bool = False  # in dieser Zeit ist kaum eine Hand erkannt: die bewegte Maske genügt, eine Hand daran wird nicht verlangt
     may_stay: bool = False  # das andere Ende liegt hinter einem Schnitt: das Objekt kann dort schon fast am Ziel gewesen sein
     rejected: list | None = None  # Boxen schon verworfener Masken an dieser Stelle – andere Maskenvorschläge versuchen
 
@@ -757,7 +759,8 @@ def follow_candidate(video, hands: list[HandTrack], views, seg, cand: Candidate,
         from vidlearn.video.step_carries import carry_in_span
 
         return carry_in_span(video, hands, views, cand, shot, a, b, hs, o, np.array(ts), np.array(boxes), np.array(near),
-                             np.array(near_hand), np.array(palms), crop_before, last_mask, idx)  # fmt: skip
+                             np.array(near_hand), np.array(palms), crop_before, last_mask, idx,
+                             getattr(dets, "cam", None))  # fmt: skip
     return _analyse(video, hands, cand, shot, a, b, hs, o, np.array(ts), np.array(boxes), np.array(near),
                     np.array(seen), np.array(near_hand), np.array(palms), crop_before, last_mask, idx, s,
                     opening)  # fmt: skip
@@ -1306,7 +1309,7 @@ def _center(box) -> np.ndarray:
 
 def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_before=None, emb_after=None,
                  labels: list[tuple[int | None, int | None]] | None = None, max_objects: int = 6,
-                 blind_new: bool = False) -> list[int]:  # fmt: skip
+                 blind_new: bool = False, cam=None, t: np.ndarray | None = None) -> list[int]:  # fmt: skip
     """Welche Tragephasen gehören zum selben Objekt? Gemeinsame Zuordnung aller Tragephasen (Strahlsuche über alle
     Zuordnungen statt Objekt für Objekt): Eine Tragephase setzt ein Objekt fort, wenn sie es dort aufnimmt, wo es
     zuletzt abgelegt wurde (gleiche Kamera: Ort; andere Kamera: nur Aussehen), oder sie beginnt ein neues Objekt.
@@ -1317,6 +1320,7 @@ def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_befo
     blind_new (gelerntes Verstehen): Spricht nichts für dasselbe Objekt (andere Kamera, kein Aussehen, kein Begriff – z. B. Schritte,
     deren Ort nur die Hand zeigt), ist es ein neues; Menschen greifen meist den nächsten Gegenstand. Mit Regeln aus, weil dort doppelte
     Ablagen nach einem Schnitt (repeated_at_cut, replay.py) nur am selben Objekt erkannt werden.
+    cam, t (camera_motion.CameraMotion, Zeitachse): Bewegt sich die Kamera, werden Orte derselben Einstellung ohne ihren Schwenk verglichen.
     Gibt die Objektnummer je Tragephase zurück (0, 1, … in der Reihenfolge des ersten Greifens)."""
     n = len(carries)
     if n == 0:
@@ -1342,7 +1346,10 @@ def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_befo
             return np.inf  # noch in der Hand
         cost = 0.0
         if ci.box_after is not None and cj.box_before is not None and groups[ci.shot] == groups[cj.shot]:
-            d = np.linalg.norm(_center(ci.box_after) - _center(cj.box_before)) / max(ci.size, cj.size, 1.0)
+            laid = ci.box_after
+            if cam is not None and ci.shot == cj.shot:
+                laid = cam.boxes(laid, _frame_at(t, ci.t_release), _frame_at(t, cj.t_grasp))
+            d = np.linalg.norm(_center(laid) - _center(cj.box_before)) / max(ci.size, cj.size, 1.0)
             if d > LINK_POS_MAX:
                 return np.inf
             cost += d
@@ -1397,11 +1404,15 @@ def _interp_boxes(t: np.ndarray, ts: np.ndarray, boxes: np.ndarray) -> np.ndarra
     return out
 
 
+def _frame_at(t: np.ndarray, tm: float) -> int:
+    return int(np.clip(np.searchsorted(t, tm), 0, len(t) - 1))
+
+
 def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ranges: list[tuple[int, int]],
-                   groups: list[int] | None = None) -> list:  # fmt: skip
+                   groups: list[int] | None = None, cam=None) -> list:  # fmt: skip
     """Je Objekt eine object_states.StateResult (Zustand ruht an Ort k / in der Hand, Boxen, Ereignisse, Orte) im
     Format des bisherigen Trackers – so bleiben Schrittfolge (object_steps), Benennung (object_names), Zusammenfassung
-    (combine_objects), Retargeting und TaskSpec unverändert nutzbar."""
+    (combine_objects), Retargeting und TaskSpec unverändert nutzbar. cam: Bewegt sich die Kamera, wandern die Ruhe-Boxen mit dem Bild."""
     from vidlearn.video.object_states import N_HIST, Place, StateResult
     from vidlearn.video.objects import ObjectTrack
 
@@ -1416,14 +1427,24 @@ def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ran
         cs = [carries[j] for j in range(len(carries)) if assign[j] == o]
         places: list[Place] = []
         place_group: list[int] = []
+        place_at: list[tuple[int, int]] = []  # (Einstellung, Bild), in dem die Box gemessen wurde
 
-        def add_place(box, shot) -> int:
+        def add_place(box, shot, tm) -> int:
             box = np.asarray(box, float)
             frames = np.zeros(n, bool)
             places.append(Place(box.copy(), _center(box), float(np.sqrt(box[2] * box[3])), frames,
                                 np.full(N_HIST, 1.0 / N_HIST, np.float32), 1.0))  # fmt: skip
             place_group.append(groups[shot])
+            place_at.append((shot, _frame_at(t, tm if tm is not None else t[ranges[shot][0]])))
             return len(places) - 1
+
+        def rest_box(k: int, i) -> np.ndarray:
+            """Ruhe-Box des Orts k in Bild i (Zahl oder Feld) derselben Einstellung; anderswo wie gemessen."""
+            shot, at = place_at[k]
+            if cam is None or not cam.moving[shot]:
+                return places[k].box
+            i = np.clip(i, ranges[shot][0], ranges[shot][1] - 1)
+            return cam.back(cam.boxes(places[k].box, at), i)
 
         state = np.full(n, -3)  # -3 = noch offen
         boxes = np.full((n, 4), np.nan)
@@ -1432,7 +1453,7 @@ def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ran
         k_rest = None
         first = cs[0]
         if first.box_before is not None:
-            k_rest = add_place(first.box_before, first.shot)
+            k_rest = add_place(first.box_before, first.shot, first.t_grasp)
         for c in cs:
             a, b = ranges[c.shot]
             g0 = c.t_grasp if c.t_grasp is not None else float(t[a])
@@ -1444,8 +1465,8 @@ def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ran
                 state[before] = k_rest
             if c.box_before is not None and c.t_grasp is not None:
                 if k_rest is None or place_group[k_rest] != groups[c.shot] or \
-                        np.linalg.norm(places[k_rest].center - _center(c.box_before)) > 0.5 * c.size:
-                    k_rest = add_place(c.box_before, c.shot)  # dasselbe Objekt aus anderer Kamera / neu gesehen
+                        np.linalg.norm(_center(rest_box(k_rest, _frame_at(t, g0))) - _center(c.box_before)) > 0.5 * c.size:
+                    k_rest = add_place(c.box_before, c.shot, g0)  # dasselbe Objekt aus anderer Kamera / neu gesehen
                     state[before & (shot_of == c.shot)] = k_rest
                 events.append(("greifen", float(g0), int(k_rest)))
             state[carry] = -1
@@ -1453,7 +1474,7 @@ def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ran
             boxes[carry] = tb
             detected[carry] = np.isfinite(tb).all(1)
             if c.t_release is not None and c.box_after is not None:
-                k_rest = add_place(c.box_after, c.shot)
+                k_rest = add_place(c.box_after, c.shot, g1)
                 events.append(("loslassen", float(g1), int(k_rest)))
         if k_rest is not None:
             state[state == -3] = k_rest
@@ -1461,7 +1482,7 @@ def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ran
         # Ruhe-Boxen: Box des Orts, gemessen in dieser Einstellung (Orte gelten innerhalb einer Kameragruppe)
         for k, p in enumerate(places):
             m = state == k
-            boxes[m] = p.box
+            boxes[m] = rest_box(k, np.flatnonzero(m))
             same = np.array([groups[s] == place_group[k] for s in shot_of])
             p.frames = m & same
             detected[m & same] = True
@@ -1484,9 +1505,10 @@ def object_results(carries: list[Carry], assign: list[int], hand: HandTrack, ran
     return out
 
 
-def hand_at_objects(hand: HandTrack, carries: list[Carry], ranges: list[tuple[int, int]], min_run: float = 0.3):
+def hand_at_objects(hand: HandTrack, carries: list[Carry], ranges: list[tuple[int, int]], min_run: float = 0.3, by_step: bool = False):
     """Handspur fürs Retargeting:
-    - je Einstellung die Hand, die dort greift (Mehrheit der Tragephasen);
+    - je Einstellung die Hand, die dort greift (Mehrheit der Tragephasen); by_step: zwischen zwei Tragephasen wechselt sie in der
+      Mitte der Pause – vor jedem Greifen gilt schon die Hand, die gleich greift (sie ist erst im Rückblick bekannt);
     - während jeder Tragephase Bild für Bild die Hand an der Objektmaske. Die Handerkennung springt sonst gern auf
       die ruhende Hand (TT1: die greifende Hand verschwand mit der Tasse oben aus dem Bild, erkannt blieb die Hand an
       der großen Tasse – das Retargeting wäre ihr gefolgt);
@@ -1502,6 +1524,11 @@ def hand_at_objects(hand: HandTrack, carries: list[Carry], ranges: list[tuple[in
         cs = [c for c in carries if c.shot == si]
         alt = has_alt and bool(cs) and sum(c.hand == 1 for c in cs) > sum(c.hand == 0 for c in cs)
         use_alt[a:b] = alt
+        if by_step and has_alt and cs:
+            cs = sorted(cs, key=lambda c: c.interval)
+            mid = [0.5 * (min(p.interval[1], t[b - 1]) + max(q.interval[0], t[a])) for p, q in zip(cs, cs[1:])]
+            for c, lo, hi in zip(cs, [-np.inf, *mid], [*mid, np.inf]):
+                use_alt[a:b][(t[a:b] >= lo) & (t[a:b] < hi)] = c.hand == 1
         choice.append("andere" if alt else "haupt")
     hands = [hand, hand.swapped(0, n)] if has_alt else [hand]
     views = [hand_points(h) for h in hands]
@@ -1700,7 +1727,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
                              verbose: bool = True, cache: Path | None = None, key: dict | None = None,
                              ignore=None, by_object: bool = False, drop_repeats: bool | None = None,
                              relocate: bool = False, opening: bool = True, masks: Path | None = None,
-                             steps: list[tuple[float, float]] | None = None):  # fmt: skip
+                             steps: list[tuple[float, float]] | None = None, named: list | None = None):  # fmt: skip
     """Greifzentrierte Objektverfolgung: Tragephasen finden (SAM 2), Aussehen vergleichen (DINOv2, falls vorhanden),
     gemeinsam Objekten zuordnen, benennen (Begriffsgruppen der Objekterkennung) und im Format des bisherigen Trackers
     ausgeben. Gibt (ObjectTrack | None, Handspur fürs Retargeting, Handwahl je Einstellung, Tragephasen) zurück.
@@ -1713,7 +1740,8 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
     opening: Loslassen auch am Öffnen der Hand (Schalter, Standard an). masks: Masken-Zwischenspeicher
     (segment.CachedSegmenter; Standard `<name>_masken.pkl` neben `cache`).
     steps (gelerntes Verstehen, understand/apply.py): (Greifen, Ablegen) je Schritt – dann entfällt die Suche nach Tragephasen
-    mit Regeln (find_carries, relocations); zu jedem Schritt wird nur das Objekt bestimmt (step_carries.carries_from_steps)."""
+    mit Regeln (find_carries, relocations); zu jedem Schritt wird nur das Objekt bestimmt (step_carries.carries_from_steps).
+    named (Drehbuch, storyboard.py): Begriffsgruppe des gegriffenen Gegenstands je Schritt (None = unbekannt)."""
     from vidlearn.video.segment import CachedSegmenter
 
     if drop_repeats is None:
@@ -1726,7 +1754,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
     seg = CachedSegmenter(masks)  # (SAM wird erst geladen, wenn eine Maske fehlt)
     try:
         return _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ignore, by_object, drop_repeats,
-                                 relocate and steps is None, opening, masks, found, seg, steps)  # fmt: skip
+                                 relocate and steps is None, opening, masks, found, seg, steps, named)  # fmt: skip
     finally:
         if verbose and (seg.hits or seg.misses):
             print(f"  SAM-Masken: {seg.hits} aus dem Zwischenspeicher, {seg.misses} neu gerechnet")
@@ -1740,7 +1768,7 @@ def mask_cache_path(cache: Path) -> Path:
 
 
 def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ignore, by_object, drop_repeats, relocate,
-                      opening, masks, found, seg, steps=None):  # fmt: skip
+                      opening, masks, found, seg, steps=None, named=None):  # fmt: skip
     from vidlearn.video.object_states import combine_objects, object_names
 
     if found is not None:
@@ -1748,7 +1776,7 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
     elif steps is not None:
         from vidlearn.video.step_carries import carries_from_steps
 
-        carries = carries_from_steps(video, hand, ranges, steps, seg, dets, ignore=ignore, verbose=verbose)
+        carries = carries_from_steps(video, hand, ranges, steps, seg, dets, ignore=ignore, verbose=verbose, named=named)
         eb, ea = embed_carries(carries)
         if cache is not None:
             save_carries(cache, key or {}, carries, eb, ea)
@@ -1773,10 +1801,12 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
                 eb, ea = embed_carries(carries)
             if cache2 is not None:
                 save_carries(cache2, key2, carries, eb, ea)
+    cam = getattr(dets, "cam", None)
     if not carries:
         return None, hand, ["haupt"] * len(ranges), carries
     labels = carry_labels(carries, dets)
-    assign = link_carries(carries, groups, eb, ea, labels, blind_new=steps is not None)
+    more = {"max_objects": MAX_LEARNED} if named is not None else {}  # (viele Gegenstände: YouTube)
+    assign = link_carries(carries, groups, eb, ea, labels, blind_new=steps is not None, cam=cam, t=hand.t, **more)
     drop = repeated_at_cut(carries, assign, ranges, hand.t) if drop_repeats else set()
     if drop:  # Wiederholung des Ablegens nach einem Schnitt: doppelter Schritt entfällt, Zuordnung neu
         if verbose:
@@ -1788,9 +1818,9 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
         eb = [eb[i] for i in keep] if eb is not None else None
         ea = [ea[i] for i in keep] if ea is not None else None
         labels = [labels[i] for i in keep]
-        assign = link_carries(carries, groups, eb, ea, labels, blind_new=steps is not None)
-    results = object_results(carries, assign, hand, ranges, groups)
-    hand_track, choice = hand_at_objects(hand, carries, ranges)
+        assign = link_carries(carries, groups, eb, ea, labels, blind_new=steps is not None, cam=cam, t=hand.t, **more)
+    results = object_results(carries, assign, hand, ranges, groups, cam)
+    hand_track, choice = hand_at_objects(hand, carries, ranges, by_step=named is not None)
     if verbose:
         print(f"Objekte (greifzentriert): {len(results)} bewegt, {len(carries)} Tragephasen")
     if len(results) == 1:
