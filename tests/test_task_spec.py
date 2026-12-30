@@ -44,7 +44,7 @@ def test_large_flat_support_is_used_despite_reference_size_limit():
     assert ref["label"] == "computer mouse" and ref["relation"] == "next_to"
     weak = ("cutting board", board[1], 0.18)  # übergroß und schwach erkannt: zählt nicht
     assert choose_reference(obj, [[weak, mouse]] * 3, 250.0, max_dim=400.0)["label"] == "computer mouse"
-    assert choose_reference(obj, [[board, mouse]] * 3, 250.0, raised=False, max_dim=400.0)["relation"] == "next_to"
+    assert choose_reference(obj, [[board, mouse]] * 3, 250.0, on=False, max_dim=400.0)["relation"] == "next_to"
     behind = ("computer keyboard", (450.0, 300.0, 600.0, 200.0), 0.5)  # T6: Tastatur dahinter, Objekt ragt links heraus
     assert choose_reference(obj, [[behind, mouse]] * 3, 250.0, max_dim=400.0)["label"] == "computer mouse"
     huge = ("toy", (200.0, 200.0, 800.0, 700.0), 0.19)  # Video_9: schwach, 3,9 × das Objekt – keine Unterlage

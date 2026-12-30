@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Videos prüfen</title>
+<title>Videos annotieren</title>
 <style>
 :root{
   --bg:#f3f4f1; --panel:#fff; --line:#d9dcd4; --ink:#1d2320; --dim:#626b65; --mine:#0b6e63; --mine-bg:#d5ece8; --machine:#8b7a4b; --machine-bg:#ebe4cf;
@@ -66,6 +66,8 @@ main{overflow:auto;padding:16px 20px 40px;min-width:0}
 .griff{position:absolute;top:-3px;bottom:-3px;width:11px;cursor:ew-resize} .griff.a{left:-6px} .griff.b{right:-6px}
 .griff::after{content:"";position:absolute;left:4px;top:7px;bottom:7px;width:3px;border-radius:2px;background:var(--mine)}
 .block.on .griff::after{background:var(--ink)}
+.block.offen{border-style:dashed}
+.schnitt{position:absolute;top:0;bottom:0;border-left:2px dotted var(--dim);margin-left:-1px}
 #nadel{position:absolute;top:0;bottom:0;width:2px;background:var(--ink);pointer-events:none;margin-left:-1px}
 #nadelraum{position:absolute;left:64px;right:0;top:0;bottom:0;pointer-events:none}
 
@@ -75,6 +77,9 @@ main{overflow:auto;padding:16px 20px 40px;min-width:0}
 .felder label,.raum label.feld{display:grid;gap:3px;font-size:13px;color:var(--dim)} .felder input{color:var(--ink)}
 .wahl{display:flex} .wahl button{flex:1;border-radius:0;margin-left:-1px} .wahl button:first-child{border-radius:6px 0 0 6px;margin:0} .wahl button:last-child{border-radius:0 6px 6px 0}
 .wahl button.on{z-index:1}
+.anfang{display:grid;gap:10px;padding:14px 12px} .anfang button{justify-self:start}
+.marken{display:flex;flex-wrap:wrap;gap:6px} .marken span{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden} .marken button{border:0;border-radius:0;padding:3px 8px;background:none}
+button.link{border:0;background:none;padding:0;color:var(--bad);text-decoration:underline}
 .raum{margin-top:16px;padding:14px 16px;display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(270px,1fr))}
 .raum section{display:grid;gap:8px;align-content:start} .haken{display:flex;gap:8px;align-items:center} .haken input{width:auto}
 #meldung{position:fixed;right:18px;bottom:18px;max-width:42ch;background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px}
@@ -82,8 +87,8 @@ main{overflow:auto;padding:16px 20px 40px;min-width:0}
 </head>
 <body>
 <aside>
-  <header><h1>Videos prüfen</h1><div class="small dim" id="ueberblick"></div></header>
-  <label id="ablage" tabindex="0">Neues Video hierher ziehen<br><span class="small dim">oder klicken zum Auswählen</span><input type="file" id="datei" accept="video/*,.mkv" hidden></label>
+  <header><h1>Videos annotieren</h1><div class="small dim" id="ueberblick"></div></header>
+  <label id="ablage" tabindex="0">Neue Videos hierher ziehen<br><span class="small dim">oder klicken zum Auswählen</span><input type="file" id="datei" accept="video/*,.mkv" multiple hidden></label>
   <nav id="liste" aria-label="Videos"></nav>
   <div id="fuss">
     <div id="lernen"></div>
@@ -93,22 +98,22 @@ main{overflow:auto;padding:16px 20px 40px;min-width:0}
 
 <main>
   <div id="leer">
-    <h2>Zeig dem System, was es falsch verstanden hat</h2>
+    <h2>Zeig dem System, was in deinen Videos passiert</h2>
     <ol>
-      <li>Links ein Video wählen oder ein neues hineinziehen und auswerten lassen.</li>
-      <li>In der Zeitleiste die Schritte zurechtrücken: wann gegriffen und wann abgelegt wurde.</li>
-      <li>Gegenstand und Ziel berichtigen und auf „Geprüft“ klicken.</li>
+      <li>Neue Videos links hineinziehen oder eins aus der Liste wählen.</li>
+      <li>„Mitschreiben“ einschalten und abspielen: <kbd>G</kbd> beim Greifen, <kbd>L</kbd> beim Loslassen.</li>
+      <li>Zu jedem Schritt eintragen, was gegriffen wurde und wohin es kam. Dann auf „Fertig“ klicken.</li>
       <li>Nach ein paar Videos links „Daraus lernen“ starten.</li>
     </ol>
-    <p class="dim small">Am meisten helfen neue YouTube-Videos: Von dieser Art hat das Netz bisher wenig gesehen.</p>
-    <p class="dim small">Das Netz lernt aus den Zeiten der Schritte. Gegenstand, Ziel, Tischkante und Simulationsfehler werden gespeichert und zeigen, wo Verfolgung und Raumlage danebenliegen; gelernt wird daraus noch nicht.</p>
+    <p class="dim small">Du kannst ein Video auch erst auswerten lassen und den Vorschlag berichtigen.</p>
+    <p class="dim small">Am meisten helfen neue YouTube-Videos: Von dieser Art hat das Netz bisher wenig gesehen. Es lernt aus den Zeiten und daraus, ob etwas auf etwas abgelegt wurde.</p>
   </div>
 
   <div id="arbeit" hidden>
     <div class="kopf">
       <h2 id="name"></h2><span id="herkunft" class="dim small"></span>
       <span class="rechts zeile"><span id="gespeichert" class="dim small" aria-live="polite"></span>
-      <button id="auswerten"></button><button id="fertig" class="main"></button></span>
+      <button id="fehlt" class="link small" hidden></button><button id="auswerten"></button><button id="fertig" class="main"></button><button id="weiter" class="main" hidden>Nächstes Video</button></span>
     </div>
     <div class="arbeit">
       <div class="karte">
@@ -118,30 +123,37 @@ main{overflow:auto;padding:16px 20px 40px;min-width:0}
           <button id="zurueck" title="Pfeil links" aria-label="Ein Bild zurück">‹ Bild</button><button id="vor" title="Pfeil rechts" aria-label="Ein Bild vor">Bild ›</button>
           <select id="tempo" aria-label="Tempo" style="width:auto"><option value="0.25">¼ Tempo</option><option value="0.5">½ Tempo</option><option value="1" selected>Normal</option><option value="2">Doppelt</option></select>
           <span id="zeit"></span>
-          <label class="haken small"><input type="checkbox" id="zeigen" checked>Erkannte Kästen</label>
+          <button id="mit" title="Taste M">Mitschreiben</button><button id="jetzt" class="main" hidden></button>
+          <label class="haken small" id="kaestchen"><input type="checkbox" id="zeigen" checked>Erkannte Kästen</label>
           <span class="wahl rechts" id="ansicht"><button data-art="original" class="on">Original</button><button data-art="vergleich">Mit Simulation</button></span>
         </div>
         <div id="leiste">
           <div class="spur" id="maschine"><b>Erkannt</b></div>
           <div class="spur" id="mensch"><b>Richtig</b></div>
-          <div id="nadelraum"><div id="nadel"></div></div>
+          <div id="nadelraum"><div id="schnittmarken"></div><div id="nadel"></div></div>
         </div>
       </div>
       <div class="karte">
         <div class="zeile" style="padding:10px 12px;border-bottom:1px solid var(--line)"><h3>Schritte</h3><button id="neu" class="rechts small">Schritt hinzufügen</button></div>
         <div id="schritte"></div>
-        <p class="small dim" style="padding:0 12px"><kbd>G</kbd> Greifen ist jetzt &nbsp; <kbd>L</kbd> Loslassen ist jetzt &nbsp; <kbd>N</kbd> neuer Schritt &nbsp; <kbd>Entf</kbd> löschen &nbsp; <kbd>Leertaste</kbd> Abspielen</p>
+        <p class="small dim" style="padding:0 12px"><kbd>G</kbd> Greifen ist jetzt &nbsp; <kbd>L</kbd> Loslassen ist jetzt &nbsp; <kbd>S</kbd> Schnitt ist jetzt &nbsp; <kbd>M</kbd> Mitschreiben &nbsp; <kbd>N</kbd> neuer Schritt &nbsp; <kbd>Entf</kbd> löschen &nbsp; <kbd>Leertaste</kbd> Abspielen</p>
       </div>
     </div>
     <div class="karte raum">
       <section>
-        <h3>Wie liegt der Tisch?</h3>
+        <h3>Schnitte</h3>
+        <span id="schnittstand" class="small dim"></span>
+        <div id="schnitte" class="marken small"></div>
+        <button id="schnittjetzt" class="small" style="justify-self:start" title="Taste S">Schnitt ist jetzt</button>
+      </section>
+      <section><h3>Besonderheiten</h3><textarea id="notiz" rows="4" placeholder="z. B. Kamera bewegt sich, beide Hände greifen gleichzeitig"></textarea></section>
+      <section>
+        <h3>Wie liegt der Tisch? <span class="dim" style="font-weight:400">(freiwillig)</span></h3>
         <span class="small dim">Zwei Punkte auf einer geraden Tisch- oder Brettkante antippen.</span>
         <div class="zeile"><button id="kante">Kante antippen</button><span id="kantestand" class="small dim"></span></div>
         <label class="feld">Die Person sitzt im Bild<select id="person"><option value="">nicht angegeben</option><option value="unten">unten</option><option value="oben">oben</option><option value="links">links</option><option value="rechts">rechts</option></select></label>
       </section>
       <section id="simfehler"><h3>Was stimmt in der Simulation nicht?</h3></section>
-      <section><h3>Notiz</h3><textarea id="notiz" rows="4" placeholder="Was ist dir sonst aufgefallen?"></textarea></section>
     </div>
   </div>
 </main>
@@ -152,7 +164,7 @@ main{overflow:auto;padding:16px 20px 40px;min-width:0}
 "use strict";
 const $ = id => document.getElementById(id), video = $("video"), bild = $("bild");
 const SIM = ["Raum ist gedreht", "Links und rechts vertauscht", "Abstände stimmen nicht", "Gegenstände fehlen", "Zu viele Gegenstände", "Greifer stößt etwas um"];
-let C = null, R = null, wahl = -1, modus = null, art = "original", timer = 0, alte = {}, offen = null;
+let C = null, R = null, U = null, wahl = -1, modus = null, art = "original", timer = 0, alte = {}, offen = null, mit = false, lauf = null;
 
 const el = (tag, props = {}, ...kinder) => { const e = Object.assign(document.createElement(tag), props); e.append(...kinder.filter(k => k != null)); return e; };
 const fmt = t => t == null || !isFinite(t) ? "–" : t.toFixed(2).replace(".", ",") + " s";
@@ -167,24 +179,24 @@ const versuche = f => async (...a) => { try { return await f(...a); } catch (e) 
 
 /* ---------------------------------------------------------------- Übersicht */
 const uebersicht = versuche(async () => {
-  const d = await api("/api/clips"), zu = {};
+  const d = U = await api("/api/clips"), zu = {};
   document.querySelectorAll("#liste details").forEach(x => zu[x.dataset.g] = x.open);
-  $("ueberblick").textContent = `${d.geprueft} geprüft, ${d.gesperrt} Testvideos zurückgehalten`;
+  $("ueberblick").textContent = `${d.geprueft} fertig, ${d.gesperrt} Testvideos zurückgehalten`;
   $("liste").replaceChildren(...Object.entries(d.gruppen).map(([g, titel]) => {
     const cs = d.clips.filter(c => c.gruppe === g);
     if (!cs.length) return null;
     const box = el("details", { open: zu[g] ?? (["neu", "reserve", "yt"].includes(g)) }, el("summary", { textContent: `${titel} (${cs.length})` }),
       ...cs.map(c => { const b = el("button", { className: "clip" + (C && C.key === c.key ? " on" : ""), title: c.name, onclick: () => oeffne(c.key) }, el("span", { textContent: c.name }),
-        el("span", { className: "stand" + (c.stand === "geprüft" ? " ok" : ""), textContent: c.stand })); return b; }));
+        el("span", { className: "stand" + (c.stand === "fertig" ? " ok" : ""), textContent: c.stand })); return b; }));
     box.dataset.g = g; return box;
   }).filter(Boolean));
   const L = $("lernen"), k = d.kandidat; L.replaceChildren();
-  if (d.geprueft) { const f = Object.entries(d.fehler).filter(([n, v]) => n !== "Schritte" && v).map(([n, v]) => `${v} × ${n}`); L.append(el("p", { className: "small dim", style: "margin:0 0 8px", textContent: f.length ? `Bisher berichtigt: ${f.join(", ")}.` : "In den geprüften Videos war alles richtig." })); }
+  if (Object.keys(d.fehler).length) { const f = Object.entries(d.fehler).filter(([n, v]) => n !== "Schritte" && v).map(([n, v]) => `${v} × ${n}`); L.append(el("p", { className: "small dim", style: "margin:0 0 8px", textContent: f.length ? `Bisher berichtigt: ${f.join(", ")}.` : "In den ausgewerteten Videos war alles richtig." })); }
   L.append(el("button", { className: d.lernbar && !k ? "main" : "", disabled: !d.lernbar, textContent: d.lernbar ? `Daraus lernen (${d.lernbar} ${d.lernbar === 1 ? "neues Video" : "neue Videos"})` : "Daraus lernen", onclick: versuche(async () => { await api("/api/lernen", {}); auftraege(); }) }));
-  if (!d.lernbar) L.append(el("p", { className: "small dim", style: "margin:6px 0 0", textContent: "Prüfe zuerst ein neues oder noch nicht annotiertes Video." }));
+  if (!d.lernbar) L.append(el("p", { className: "small dim", style: "margin:6px 0 0", textContent: "Annotiere zuerst ein neues oder noch nicht annotiertes Video." }));
   if (k) {
     const z = (n, v) => v && v.schritte ? el("li", { textContent: `${n}: ${v.nachher} statt ${v.vorher} von ${v.schritte} Schritten gefunden, ${v.zuviel_nachher} statt ${v.zuviel_vorher} zu viel erkannt` }) : null;
-    L.append(el("div", { style: "margin-top:12px" }, el("b", { textContent: "Neues Netz ist fertig" }), el("ul", { className: "small", style: "margin:4px 0 8px;padding-left:18px" }, z("Bekannte Videos", k.vergleich.bekannt), z("Deine geprüften Videos", k.vergleich.neu)),
+    L.append(el("div", { style: "margin-top:12px" }, el("b", { textContent: "Neues Netz ist fertig" }), el("ul", { className: "small", style: "margin:4px 0 8px;padding-left:18px" }, z("Bekannte Videos", k.vergleich.bekannt), z("Deine neuen Videos", k.vergleich.neu)),
       el("p", { className: "small dim", style: "margin:0 0 8px", textContent: "Jedes Video wurde dafür von Netzen beurteilt, die es nicht kannten." }),
       el("button", { className: "main", textContent: "Übernehmen", onclick: versuche(async () => { await api("/api/uebernehmen", {}); melde("Übernommen. Neue Auswertungen nutzen ab jetzt das neue Netz."); uebersicht(); }) }),
       " ", el("button", { textContent: "Nicht übernehmen", onclick: versuche(async () => { await api("/api/uebernehmen", { ja: false }); uebersicht(); }) })));
@@ -212,17 +224,18 @@ const oeffne = versuche(async (key, bleib) => {
   const t = bleib ? video.currentTime : 0;
   C = await api("/api/clip?key=" + encodeURIComponent(key));
   const k = C.korrektur, q = C.annotation || (C.erkannt ? C.erkannt.schritte : []);
-  R = k ? { ...k } : { schritte: q.filter(s => s.t_grasp != null && s.t_release != null).map((s, i) => ({ ...s, von: C.annotation ? null : i })), fertig: false, tisch: { kante: [], person: null }, simulation: [], notiz: "" };
-  wahl = R.schritte.length ? 0 : -1; ziele(null); art = "original";
+  R = k ? { ...k } : { schritte: q.filter(s => s.t_grasp != null || s.t_release != null).map((s, i) => ({ unsichtbar: [], dazu: null, ...s, von: C.annotation ? null : i })), schnitte: null, fertig: false, tisch: { kante: [], person: null }, simulation: [], notiz: "" };
+  wahl = R.schritte.length ? 0 : -1; ziele(null); art = "original"; if (!bleib) schreibeMit(false);
   $("leer").hidden = true; $("arbeit").hidden = false; $("name").textContent = C.name;
-  $("herkunft").textContent = C.annotation ? "Zeiten aus deiner Annotation" : C.erkannt ? `ausgewertet am ${C.erkannt.stand}` : "noch nicht ausgewertet";
-  $("auswerten").textContent = C.erkannt ? "Neu auswerten" : "Auswerten"; $("auswerten").className = C.erkannt ? "" : "main";
+  $("herkunft").textContent = k ? "" : C.annotation ? "aus deiner Annotation" : C.erkannt ? `Vorschlag vom ${C.erkannt.stand}` : "";
+  $("auswerten").textContent = C.erkannt ? "Neu auswerten" : "Auswerten lassen"; $("maschine").hidden = !C.erkannt; $("simfehler").hidden = $("ansicht").hidden = !C.vergleich; $("kaestchen").hidden = !C.kaesten;
   $("person").value = R.tisch.person || ""; $("notiz").value = R.notiz; $("gespeichert").textContent = "";
   $("simfehler").replaceChildren($("simfehler").firstElementChild, ...SIM.map(s => el("label", { className: "haken" }, el("input", { type: "checkbox", checked: R.simulation.includes(s), onchange: e => { R.simulation = R.simulation.filter(x => x !== s).concat(e.target.checked ? [s] : []); geaendert(); } }), s)));
   lade(t); zeichne(); uebersicht(); auftraege();
+  if (R.schnitte == null) { const r = R; let v; try { v = (await api("/api/schnitte?key=" + encodeURIComponent(key))).schnitte; } catch { v = null; } if (R === r && R.schnitte == null) { R.schnitte = v; R.keineSuche = v == null; zeichne(); } }
 });
 function lade(t) {
-  document.querySelectorAll("#ansicht button").forEach(b => { b.classList.toggle("on", b.dataset.art === art); if (b.dataset.art === "vergleich") { b.disabled = !C.vergleich; b.title = C.vergleich ? "" : "Dafür das Video einmal auswerten"; } });
+  document.querySelectorAll("#ansicht button").forEach(b => b.classList.toggle("on", b.dataset.art === art));
   video.src = `/video?key=${encodeURIComponent(C.key)}&art=${art}`; video.playbackRate = +$("tempo").value;
   video.onloadedmetadata = () => { video.playbackRate = +$("tempo").value; if (t) video.currentTime = t; zeichne(); };
 }
@@ -231,66 +244,116 @@ const dauer = () => art === "original" && isFinite(video.duration) ? video.durat
 function geaendert(neu = true) { $("gespeichert").textContent = "wird gespeichert …"; clearTimeout(offen); offen = setTimeout(sichere, 500); if (neu) zeichne(); }
 async function sichere() {
   if (offen == null || !C) return; clearTimeout(offen); offen = null; const key = C.key;
-  try { await api("/api/korrektur", { key, ...R }); if (C.key === key) $("gespeichert").textContent = "gespeichert"; uebersicht(); }
-  catch (e) { $("gespeichert").textContent = "nicht gespeichert"; melde(e.message); }
+  try { const d = await api("/api/korrektur", { key, ...R }); if (C.key === key) $("gespeichert").textContent = "gespeichert"; if (d.hinweis) melde(d.hinweis); uebersicht(); return !d.hinweis; }
+  catch (e) { $("gespeichert").textContent = "nicht gespeichert"; melde(e.message); return false; }
+}
+function luecken() { /* wie store.gaps: [Schritt, Text] */
+  if (!R.schritte.length) return [[-1, "noch kein Schritt eingetragen"]];
+  return R.schritte.flatMap((s, i) => [...[["t_grasp", "Greifen"], ["t_release", "Loslassen"]].filter(([k]) => s[k] == null && !s.unsichtbar.includes(k)).map(([, n]) => [i, `${n} fehlt`]),
+    ...(s.gegenstand ? [] : [[i, "Gegenstand fehlt"]]), ...(s.t_release == null ? [] : [s, s.dazu].filter(z => z && z.ziel !== "frei" && !z.bezug).map(z => [i, `${z.ziel} was?`]))]);
 }
 
 function paare() { /* wie store.match_steps: größte zeitliche Überlappung */
   const m = (C.erkannt || { schritte: [] }).schritte, p = [], a = {}, b = {};
-  R.schritte.forEach((x, i) => m.forEach((y, j) => p.push([Math.min(x.t_release, y.t_release) - Math.max(x.t_grasp, y.t_grasp), i, j])));
+  R.schritte.forEach((x, i) => m.forEach((y, j) => { if (y.t_grasp != null && y.t_release != null) p.push([Math.min(x.t_release ?? Infinity, y.t_release) - Math.max(x.t_grasp ?? -Infinity, y.t_grasp), i, j]); }));
   p.sort((x, y) => y[0] - x[0]).forEach(([o, i, j]) => { if (o > 0 && !(i in a) && !(j in b)) { a[i] = j; b[j] = i; } });
   return [a, b];
 }
 function zeichne() {
   if (!C) return;
   const D = dauer(), pos = (a, b) => `left:${100 * a / D}%;width:${100 * Math.max(b - a, 0) / D}%`, [ab, ba] = paare(), m = (C.erkannt || { schritte: [] }).schritte;
-  const falsch = j => { const s = R.schritte[ba[j]]; return !s || Math.abs(s.t_grasp - m[j].t_grasp) > 1 || Math.abs(s.t_release - m[j].t_release) > 1; };
-  $("leiste").hidden = art !== "original";
-  $("maschine").replaceChildren($("maschine").firstElementChild, ...m.map((s, j) => el("div", { className: "block" + (falsch(j) ? " falsch" : ""), style: pos(s.t_grasp, s.t_release ?? D), title: `${s.gegenstand}: ${fmt(s.t_grasp)} bis ${fmt(s.t_release)}`, textContent: j + 1 })));
+  const weit = (x, y) => x != null && Math.abs(x - y) > 1, falsch = j => { const s = R.schritte[ba[j]]; return !s || weit(s.t_grasp, m[j].t_grasp) || weit(s.t_release, m[j].t_release); };
+  const von = s => s.t_grasp ?? (s.unsichtbar.includes("t_grasp") ? 0 : Math.max(0, s.t_release - D / 40)), bis = s => s.t_release ?? (s.unsichtbar.includes("t_release") ? D : Math.min(D, s.t_grasp + D / 40));
+  $("leiste").hidden = art !== "original"; $("jetzt").textContent = lauf ? "Lässt jetzt los (L)" : "Greift jetzt (G)";
+  $("maschine").replaceChildren($("maschine").firstElementChild, ...m.map((s, j) => el("div", { className: "block" + (falsch(j) ? " falsch" : ""), style: pos(s.t_grasp ?? 0, s.t_release ?? D), title: `${s.gegenstand}: ${fmt(s.t_grasp)} bis ${fmt(s.t_release)}`, textContent: j + 1 })));
   $("mensch").replaceChildren($("mensch").firstElementChild, ...R.schritte.map((s, i) => {
-    const b = el("div", { className: "block mein" + (i === wahl ? " on" : ""), style: pos(s.t_grasp, s.t_release), title: `${s.gegenstand || "Gegenstand"}: ${fmt(s.t_grasp)} bis ${fmt(s.t_release)}` }, String(i + 1), el("i", { className: "griff a" }), el("i", { className: "griff b" }));
+    const b = el("div", { className: "block mein" + (i === wahl ? " on" : "") + (s.t_grasp == null || s.t_release == null ? " offen" : ""), style: pos(von(s), bis(s)), title: `${s.gegenstand || "Gegenstand"}: ${fmt(s.t_grasp)} bis ${fmt(s.t_release)}` }, String(i + 1), el("i", { className: "griff a" }), el("i", { className: "griff b" }));
     b.onpointerdown = e => { e.stopPropagation(); ziehe(e, s, e.target.classList.contains("a") ? "t_grasp" : e.target.classList.contains("b") ? "t_release" : null); }; return b;
   }));
-  $("schritte").replaceChildren(...(R.schritte.length ? R.schritte.map((s, i) => schritt(s, i, ab[i])) : [el("p", { className: "dim", style: "padding:4px 12px", textContent: C.erkannt ? "Kein Schritt. An die Stelle des Greifens springen und „Schritt hinzufügen“ wählen." : "Erst auswerten, oder die Schritte gleich selbst eintragen." })]));
-  $("namen").replaceChildren(...[...new Set([...R.schritte, ...m].flatMap(s => [s.gegenstand, s.bezug]).filter(Boolean))].map(n => el("option", { value: n })));
-  $("fertig").textContent = R.fertig ? "Geprüft ✓ (wieder öffnen)" : "Geprüft"; $("fertig").className = R.fertig ? "" : "main";
-  $("kantestand").textContent = ["", "noch ein Punkt", "gesetzt"][R.tisch.kante.length]; male();
+  $("schritte").replaceChildren(...(R.schritte.length ? R.schritte.map((s, i) => schritt(s, i, ab[i])) : [anfang()]));
+  $("namen").replaceChildren(...[...new Set([...R.schritte.flatMap(s => [s.gegenstand, s.bezug, s.dazu && s.dazu.bezug]), ...m.flatMap(s => [s.gegenstand, s.bezug]), ...(U ? U.namen : [])].filter(Boolean))].map(n => el("option", { value: n })));
+  $("kantestand").textContent = ["", "noch ein Punkt", "gesetzt"][R.tisch.kante.length]; zeichneSchnitte(D); stand(); male();
 }
-const titel = s => (s.gegenstand || "Gegenstand?") + (s.ziel === "frei" ? "" : ` → ${s.ziel} ${s.bezug || "?"}`);
+function stand() {
+  const l = luecken(), n = l.length;
+  $("fehlt").hidden = R.fertig || !n; $("fehlt").textContent = l[0] ? (l[0][0] < 0 ? "" : `Schritt ${l[0][0] + 1}: `) + l[0][1] + (n > 1 ? ` und ${n - 1} weitere` : "") : "";
+  $("fertig").textContent = R.fertig ? "Fertig ✓ (wieder öffnen)" : "Fertig"; $("fertig").className = R.fertig ? "" : "main"; $("weiter").hidden = !R.fertig || !naechstes();
+}
+const naechstes = () => { if (!U) return null; const cs = U.clips.filter(c => c.gruppe === C.gruppe), i = cs.findIndex(c => c.key === C.key); return [...cs.slice(i + 1), ...cs.slice(0, Math.max(i, 0))].find(c => c.stand !== "fertig"); };
+function zeichneSchnitte(D) {
+  const S = R.schnitte || [];
+  $("schnittmarken").replaceChildren(...S.map(x => el("i", { className: "schnitt", style: `left:${100 * x / D}%` })));
+  $("schnittstand").textContent = R.schnitte == null ? (R.keineSuche ? "Bitte selbst eintragen." : "wird im Video gesucht …") : S.length ? "Stellen, an denen Kamera oder Szene wechselt. Bitte prüfen." : "Keine gefunden. Falls doch einer da ist: hinspringen und eintragen.";
+  $("schnitte").replaceChildren(...S.map(x => el("span", {}, el("button", { textContent: fmt(x), title: "ansehen", onclick: () => springe(x) }), el("button", { textContent: "×", title: "Hier ist kein Schnitt", ariaLabel: `Schnitt bei ${fmt(x)} entfernen`, onclick: () => { R.schnitte = S.filter(y => y !== x); geaendert(); } }))));
+}
+function schnittJetzt() {
+  if (!C || art !== "original") return; const x = +video.currentTime.toFixed(2); if (x <= 0) return;
+  if ((R.schnitte || []).some(y => Math.abs(y - x) < .1)) return melde("Hier ist schon ein Schnitt eingetragen.");
+  R.schnitte = [...(R.schnitte || []), x].sort((p, q) => p - q); geaendert();
+}
+function anfang() {
+  if (mit) return el("p", { className: "dim", style: "padding:4px 12px", textContent: "Abspielen und beim Greifen G drücken." });
+  return el("div", { className: "anfang" }, el("button", { className: "main", textContent: "Selbst annotieren", onclick: () => { schreibeMit(true); zeichne(); video.play(); } }), el("span", { className: "small dim", textContent: "Das Video läuft, du drückst G beim Greifen und L beim Loslassen. Mit ½ Tempo wird es genauer." }),
+    C.erkannt ? el("span", { className: "small dim", textContent: "Die Auswertung hat keinen Schritt gefunden." }) : el("button", { textContent: "Vorschlag berechnen lassen", onclick: () => $("auswerten").click() }), C.erkannt ? null : el("span", { className: "small dim", textContent: "Dauert einige Minuten und braucht die Grafikkarte. Danach berichtigst du nur noch." }));
+}
+const titel = s => (s.gegenstand || "Gegenstand?") + (s.ziel === "frei" || s.unsichtbar.includes("t_release") ? "" : ` → ${s.ziel} ${s.bezug || "?"}`);
 function schritt(s, i, j) {
-  const m = j === undefined ? null : C.erkannt.schritte[j], hin = (k, n) => !C.erkannt ? null : !m ? null : Math.abs(s[k] - m[k]) > 1 ? el("span", { className: "bad small", textContent: `erkannt: ${fmt(m[k])}` }) : null;
+  const m = j === undefined ? null : C.erkannt.schritte[j], hin = k => m && s[k] != null && Math.abs(s[k] - m[k]) > 1 ? el("span", { className: "bad small", textContent: `erkannt: ${fmt(m[k])}` }) : null;
   const kopf = el("div", { className: "zeile", style: "flex-wrap:nowrap" }, el("span", { className: "nr", textContent: i + 1 }), el("span", { className: "was", textContent: titel(s) }),
-    el("span", { className: "dim small", textContent: C.erkannt && !m ? "nicht erkannt" : fmt(s.t_grasp) }));
+    el("span", { className: "dim small", textContent: C.erkannt && !m ? "nicht erkannt" : fmt(s.t_grasp ?? s.t_release) }));
   const box = el("div", { className: "schritt" + (i === wahl ? " on" : "") }, kopf);
   if (i !== wahl) { box.tabIndex = 0; box.onclick = () => waehle(i); box.onkeydown = e => { if (e.key === "Enter") waehle(i); }; return box; }
-  const feld = (name, k, tipp) => { const inp = el("input", { value: s[k] || "", placeholder: tipp }); inp.setAttribute("list", "namen"); inp.onchange = () => { s[k] = inp.value.trim(); kopf.children[1].textContent = titel(s); geaendert(false); }; /* nicht neu zeichnen: Der Klick, der das Feld verlässt, ginge verloren */ return el("label", {}, name, inp); };
-  const zeit = (name, k, taste) => el("div", { className: "zeile small" }, el("span", { style: "min-width:70px", textContent: name }), el("b", { textContent: fmt(s[k]) }), hin(k), el("span", { className: "rechts zeile" },
-    el("button", { className: "quiet small", textContent: "ansehen", onclick: () => springe(s[k]) }), el("button", { className: "small", textContent: "ist jetzt", title: taste, onclick: () => setze(k) })));
-  const punkt = (k, text) => el("button", { className: "small" + (modus === k ? " on" : ""), textContent: s[k] ? text + " ✓" : text, onclick: () => { springe(k === "greifpunkt" ? s.t_grasp : s.t_release); ziele(modus === k ? null : k); zeichne(); } });
-  box.append(el("div", { className: "felder" }, zeit("Greifen", "t_grasp", "Taste G"), zeit("Loslassen", "t_release", "Taste L"), feld("Was wird gegriffen?", "gegenstand", "z. B. rote Dose"),
-    el("div", { className: "wahl small" }, ...["frei", "neben", "auf"].map(z => el("button", { className: s.ziel === z ? "on" : "", textContent: { frei: "frei auf dem Tisch", neben: "neben etwas", auf: "auf etwas" }[z], onclick: () => { s.ziel = z; geaendert(); } }))),
-    s.ziel === "frei" ? null : feld(s.ziel === "auf" ? "Auf was?" : "Neben was?", "bezug", "z. B. blauer Würfel"),
+  const eingabe = (o, k, tipp) => { const inp = el("input", { value: o[k] || "", placeholder: tipp }); inp.setAttribute("list", "namen"); inp.onchange = () => { o[k] = inp.value.trim(); kopf.children[1].textContent = titel(s); geaendert(false); stand(); }; /* nicht neu zeichnen: Der Klick, der das Feld verlässt, ginge verloren */ return inp; };
+  const feld = (name, k, tipp) => el("label", {}, name, eingabe(s, k, tipp)), davor = i && R.schritte[i - 1].gegenstand;
+  const zeit = (name, k, taste) => { const weg = s.unsichtbar.includes(k), andere = k === "t_grasp" ? s.t_release : s.t_grasp; return el("div", { className: "zeile small" }, el("span", { style: "min-width:62px", textContent: name }), el("b", { className: s[k] == null && !weg ? "bad" : "", textContent: weg ? "nicht zu sehen" : s[k] == null ? "fehlt" : fmt(s[k]) }), hin(k), el("span", { className: "rechts zeile", style: "gap:4px" },
+    s[k] == null ? null : el("button", { className: "quiet small", textContent: "ansehen", onclick: () => springe(s[k]) }), weg || andere == null ? null : el("button", { className: "quiet small", textContent: "nicht zu sehen", title: "Der Augenblick fehlt im Video, zum Beispiel wegen eines Schnitts", onclick: () => { s[k] = null; s.unsichtbar = [k]; if (lauf === s) lauf = null; geaendert(); } }),
+    el("button", { className: "small", textContent: "ist jetzt", title: taste, onclick: () => setze(k) }))); };
+  const punkt = (k, text) => el("button", { className: "small" + (modus === k ? " on" : ""), textContent: s[k] ? text + " ✓" : text, onclick: () => { springe((k === "greifpunkt" ? s.t_grasp : s.t_release) ?? video.currentTime); ziele(modus === k ? null : k); zeichne(); } });
+  const lage = { neben: "Neben was?", auf: "Auf was?" }, wohin = s.unsichtbar.includes("t_release") ? [] : [
+    el("div", { className: "wahl small" }, ...["frei", "neben", "auf"].map(z => el("button", { className: s.ziel === z ? "on" : "", textContent: { frei: "frei auf dem Tisch", neben: "neben etwas", auf: "auf / in etwas" }[z], onclick: () => { s.ziel = z; if (z === "frei") s.dazu = null; geaendert(); } }))),
+    s.ziel === "frei" ? null : feld(lage[s.ziel], "bezug", "z. B. blue cube"),
+    s.ziel === "frei" ? null : s.dazu ? el("div", { className: "zeile", style: "flex-wrap:nowrap" }, (() => { const w = el("select", { style: "width:auto", ariaLabel: "Weitere Lage", onchange: e => { s.dazu.ziel = e.target.value; geaendert(); } }, el("option", { value: "neben", textContent: "und neben" }), el("option", { value: "auf", textContent: "und auf" })); w.value = s.dazu.ziel; return w; })(), eingabe(s.dazu, "bezug", "z. B. plate"), el("button", { className: "quiet small", textContent: "×", ariaLabel: "Weitere Lage entfernen", onclick: () => { s.dazu = null; geaendert(); } }))
+      : el("button", { className: "quiet small", style: "justify-self:start;padding-left:0", textContent: "Liegt außerdem neben oder auf etwas", onclick: () => { s.dazu = { ziel: "neben", bezug: "" }; geaendert(); } })];
+  box.append(el("div", { className: "felder" }, zeit("Greifen", "t_grasp", "Taste G"), zeit("Loslassen", "t_release", "Taste L"), feld("Was wird gegriffen?", "gegenstand", "am besten englisch, z. B. red can"),
+    !s.gegenstand && davor ? el("button", { className: "small", style: "justify-self:start", textContent: `wie davor: ${davor}`, onclick: () => { s.gegenstand = davor; geaendert(); } }) : null, ...wohin,
     el("div", { className: "zeile" }, punkt("greifpunkt", "Gegenstand zeigen"), punkt("ablagepunkt", "Ablageort zeigen")),
     el("button", { className: "quiet small", style: "justify-self:start;padding-left:0", textContent: "Diesen Schritt gibt es nicht (löschen)", onclick: loesche })));
   return box;
 }
-function waehle(i) { wahl = i; ziele(null); springe(R.schritte[i].t_grasp); zeichne(); }
+function waehle(i) { wahl = i; ziele(null); springe(R.schritte[i].t_grasp ?? R.schritte[i].t_release); zeichne(); }
 function springe(t) { if (art !== "original") { art = "original"; lade(t); } else { video.pause(); video.currentTime = t; } }
-function sortiere(s) { R.schritte.sort((a, b) => a.t_grasp - b.t_grasp); wahl = R.schritte.indexOf(s); }
+function sortiere(s) { R.schritte.sort((a, b) => (a.t_grasp ?? a.t_release) - (b.t_grasp ?? b.t_release)); wahl = R.schritte.indexOf(s); }
 function setze(k) {
-  const s = R.schritte[wahl]; if (!s || art !== "original") return; const t = video.currentTime;
-  if (k === "t_grasp" ? t >= s.t_release - .1 : t <= s.t_grasp + .1) return melde("Das Loslassen muss nach dem Greifen liegen.");
-  s[k] = t; sortiere(s); geaendert();
+  const s = R.schritte[wahl]; if (!s || art !== "original") return; const t = video.currentTime, andere = k === "t_grasp" ? s.t_release : s.t_grasp;
+  if (andere != null && (k === "t_grasp" ? t >= andere - .1 : t <= andere + .1)) return melde("Das Loslassen muss nach dem Greifen liegen.");
+  s[k] = t; s.unsichtbar = s.unsichtbar.filter(x => x !== k); sortiere(s); geaendert();
+}
+/* Mitschreiben: das Video läuft, G beginnt einen Schritt, L beendet ihn. Sonst rücken G und L den gewählten Schritt zurecht. */
+function schreibeMit(an) {
+  mit = an; lauf = null; if (an && art !== "original") springe(0);
+  $("mit").classList.toggle("on", an); $("jetzt").hidden = !an;
+}
+function taktet(k) {
+  if (!C) return; if (!mit) return setze(k); const t = video.currentTime;
+  if (k === "t_grasp") {
+    if (lauf) return melde("Erst das Loslassen eintragen (L), dann den nächsten Griff.");
+    lauf = { t_grasp: t, t_release: null, unsichtbar: [], gegenstand: "", ziel: "frei", bezug: "", dazu: null, von: null }; R.schritte.push(lauf); sortiere(lauf);
+  } else {
+    if (!lauf) return melde("Erst das Greifen eintragen (G).");
+    if (t <= lauf.t_grasp + .1) return melde("Das Loslassen muss nach dem Greifen liegen.");
+    lauf.t_release = t; lauf = null;
+  }
+  geaendert();
 }
 function neuerSchritt() {
-  if (!C) return; if (art !== "original") return melde("Bitte zuerst zur Ansicht „Original“ wechseln."); const t = video.currentTime, D = dauer(), naechster = Math.min(D, ...R.schritte.filter(s => s.t_grasp > t).map(s => s.t_grasp - .05)), g = Math.min(t, D - .3);
-  const s = { t_grasp: g, t_release: Math.max(g + .3, Math.min(g + 2, naechster)), gegenstand: "", ziel: "frei", bezug: "", von: null }; R.schritte.push(s); sortiere(s); geaendert();
+  if (!C) return; if (art !== "original") return melde("Bitte zuerst zur Ansicht „Original“ wechseln."); const t = video.currentTime, D = dauer(), naechster = Math.min(D, ...R.schritte.filter(s => s.t_grasp != null && s.t_grasp > t).map(s => s.t_grasp - .05)), g = Math.min(t, D - .3);
+  const s = { t_grasp: g, t_release: Math.max(g + .3, Math.min(g + 2, naechster)), unsichtbar: [], gegenstand: "", ziel: "frei", bezug: "", dazu: null, von: null }; R.schritte.push(s); sortiere(s); geaendert();
 }
-function loesche() { if (wahl < 0) return; R.schritte.splice(wahl, 1); wahl = Math.min(wahl, R.schritte.length - 1); geaendert(); }
+function loesche() { if (wahl < 0) return; if (R.schritte[wahl] === lauf) schreibeMit(mit); R.schritte.splice(wahl, 1); wahl = Math.min(wahl, R.schritte.length - 1); geaendert(); }
 function ziehe(e, s, k) {
   const i = R.schritte.indexOf(s); if (!k) return waehle(i); wahl = i; video.pause(); const r = $("mensch").getBoundingClientRect(), D = dauer();
-  const los = x => { const t = Math.min(D, Math.max(0, (x.clientX - r.left) / r.width * D)); s[k] = k === "t_grasp" ? Math.min(t, s.t_release - .1) : Math.max(t, s.t_grasp + .1); video.currentTime = s[k]; zeichne(); };
-  const aus = () => { removeEventListener("pointermove", los); removeEventListener("pointerup", aus); sortiere(s); geaendert(); };
+  const los = x => { const t = Math.min(D, Math.max(0, (x.clientX - r.left) / r.width * D)); s[k] = k === "t_grasp" ? Math.min(t, (s.t_release ?? Infinity) - .1) : Math.max(t, (s.t_grasp ?? -Infinity) + .1); s.unsichtbar = s.unsichtbar.filter(x => x !== k); video.currentTime = s[k]; zeichne(); };
+  const aus = () => { removeEventListener("pointermove", los); removeEventListener("pointerup", aus); if (s === lauf && s.t_release != null) schreibeMit(mit); sortiere(s); geaendert(); };
   addEventListener("pointermove", los); addEventListener("pointerup", aus);
 }
 $("leiste").onpointerdown = e => {
@@ -325,28 +388,41 @@ $("spielen").onclick = spiele; $("zurueck").onclick = () => bildweise(-1); $("vo
 video.onplay = video.onpause = () => $("spielen").textContent = video.paused ? "Abspielen" : "Anhalten"; video.onseeked = video.onloadeddata = male; addEventListener("resize", male);
 video.onerror = () => { if (C) melde("Der Browser kann dieses Videoformat nicht abspielen."); };
 (function lauf() { if (C) { const t = video.currentTime; $("zeit").textContent = `${fmt(t).slice(0, -2)} / ${fmt(video.duration)}`; $("nadel").style.left = 100 * t / dauer() + "%"; if (!video.paused) male(); } requestAnimationFrame(lauf); })();
-$("ansicht").onclick = e => { const a = e.target.dataset.art; if (a && a !== art) { art = a; ziele(null); lade(0); zeichne(); } };
-$("neu").onclick = neuerSchritt; $("fertig").onclick = () => { if (!R.fertig && R.schritte.some(s => !s.gegenstand)) melde("Hinweis: Bei manchen Schritten fehlt noch der Gegenstand."); R.fertig = !R.fertig; geaendert(); };
+$("ansicht").onclick = e => { const a = e.target.dataset.art; if (a && a !== art) { art = a; ziele(null); if (a !== "original") schreibeMit(false); lade(0); zeichne(); } };
+$("neu").onclick = neuerSchritt; $("schnittjetzt").onclick = schnittJetzt; $("mit").onclick = () => { schreibeMit(!mit); zeichne(); }; $("jetzt").onclick = () => taktet(lauf ? "t_release" : "t_grasp");
+$("fehlt").onclick = () => { const [i] = luecken()[0] || [-1]; if (i >= 0) { waehle(i); document.querySelector(".schritt.on").scrollIntoView({ block: "nearest" }); } };
+$("fertig").onclick = versuche(async () => {
+  if (!R.fertig && luecken().length) { const [i, was] = luecken()[0]; $("fehlt").click(); return melde(`${i < 0 ? "" : `Schritt ${i + 1}: `}${was}. Danach ist das Video fertig.`); }
+  R.fertig = !R.fertig; if (R.fertig) schreibeMit(false); geaendert(); const gut = await sichere();
+  if (gut && R.fertig) melde(C.tabelle ? `Gespeichert, auch in ${C.tabelle}.` : "Gespeichert. Deine eigene Annotationsdatei bleibt unverändert.");
+});
+$("weiter").onclick = () => { const c = naechstes(); if (c) oeffne(c.key); };
 $("auswerten").onclick = versuche(async () => { await sichere(); await api("/api/auswerten", { key: C.key }); auftraege(); });
 $("kante").onclick = () => { if (modus === "kante") return ziele(null); if (art !== "original") springe(0); R.tisch.kante = []; ziele("kante"); zeichne(); };
 $("person").onchange = e => { R.tisch.person = e.target.value || null; geaendert(); }; $("notiz").oninput = e => { R.notiz = e.target.value; geaendert(false); };
 addEventListener("keydown", e => {
   if (!C || e.target.closest("input,textarea,select") || e.ctrlKey || e.metaKey || e.altKey) return;
-  const f = { " ": spiele, ArrowLeft: () => bildweise(e.shiftKey ? -10 : -1), ArrowRight: () => bildweise(e.shiftKey ? 10 : 1), g: () => setze("t_grasp"), l: () => setze("t_release"), n: neuerSchritt, Delete: loesche, Escape: () => { ziele(null); zeichne(); } }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  const f = { " ": spiele, ArrowLeft: () => bildweise(e.shiftKey ? -10 : -1), ArrowRight: () => bildweise(e.shiftKey ? 10 : 1), g: () => taktet("t_grasp"), l: () => taktet("t_release"), s: schnittJetzt, m: () => $("mit").click(), n: neuerSchritt, Delete: loesche, Escape: () => { ziele(null); zeichne(); } }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (f) { e.preventDefault(); f(); }
 });
 addEventListener("beforeunload", e => { if (offen != null) { sichere(); e.preventDefault(); } });
 
-/* ---------------------------------------------------------------- Neues Video */
-const hochladen = versuche(async datei => {
-  if (!datei) return; $("ablage").firstChild.textContent = "Wird geladen …";
+/* ---------------------------------------------------------------- Neue Videos */
+const hochladen = async dateien => {
+  const fs = [...(dateien || [])], neu = [], schief = [];
   try {
-    const r = await fetch("/api/hochladen", { method: "POST", headers: { "X-Bewertung": "1", "X-Dateiname": encodeURIComponent(datei.name) }, body: datei }), d = await r.json();
-    if (!r.ok) throw new Error(d.fehler); await api("/api/auswerten", { key: d.key }); await uebersicht(); await oeffne(d.key);
-  } finally { $("ablage").firstChild.textContent = "Neues Video hierher ziehen"; $("datei").value = ""; }
-});
-$("datei").onchange = e => hochladen(e.target.files[0]); $("ablage").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("datei").click(); } };
-for (const n of ["dragover", "dragleave", "drop"]) addEventListener(n, e => { e.preventDefault(); $("ablage").classList.toggle("ziel", n === "dragover"); if (n === "drop") hochladen(e.dataTransfer.files[0]); });
+    for (const [i, f] of fs.entries()) {
+      $("ablage").firstChild.textContent = fs.length > 1 ? `Wird geladen … ${i + 1} von ${fs.length}` : "Wird geladen …";
+      try {
+        const r = await fetch("/api/hochladen", { method: "POST", headers: { "X-Bewertung": "1", "X-Dateiname": encodeURIComponent(f.name) }, body: f }), d = await r.json();
+        if (!r.ok) throw new Error(d.fehler); neu.push(d.key);
+      } catch (e) { schief.push(`${f.name}: ${e.message}`); }
+    }
+  } finally { $("ablage").firstChild.textContent = "Neue Videos hierher ziehen"; $("datei").value = ""; }
+  await uebersicht(); if (neu.length) await oeffne(neu[0]); if (schief.length) melde(schief.join(" · "));
+};
+$("datei").onchange = e => hochladen(e.target.files); $("ablage").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("datei").click(); } };
+for (const n of ["dragover", "dragleave", "drop"]) addEventListener(n, e => { e.preventDefault(); $("ablage").classList.toggle("ziel", n === "dragover"); if (n === "drop") hochladen(e.dataTransfer.files); });
 uebersicht(); auftraege();
 </script>
 </body>

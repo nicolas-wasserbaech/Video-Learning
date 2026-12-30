@@ -46,8 +46,34 @@ def test_arm_starts_low_at_the_placed_cube_without_moving_it():
     env = skills._env_for(skills.job_desc(job))
     obs = skills.setup_scene(env, job, np.random.default_rng(1))
     top = env.task.cube_xyz(env.data, 1)
-    assert np.allclose(obs["tcp_pos"], top, atol=0.01) and np.isclose(top[2], 0.075, atol=0.003)  # am oberen Würfel des Turms
-    assert float(obs["gripper_width"][0]) > 0.07
+    d = np.asarray(obs["tcp_pos"]) - top  # am oberen Würfel des Turms, wie beim Loslassen etwas über seiner Mitte
+    assert np.linalg.norm(d[:2]) < 0.012 and -0.005 < d[2] < 0.025 and np.isclose(top[2], 0.075, atol=0.003)
+    assert 0.07 < float(obs["gripper_width"][0]) < 0.078  # hat gerade erst losgelassen, öffnet sich noch
+
+
+def test_exercise_beside_a_finished_stack():
+    """Ablegen neben einem Stapel: Er steht, und das Ziel liegt dicht daneben (kam in den Fähigkeitsdaten nie vor)."""
+    job = _job(stacked=True, goal="near", start_at="rand")[0]
+    env = skills._env_for(skills.job_desc(job))
+    skills.setup_scene(env, job, np.random.default_rng(1))
+    low, high, z = env.task.cube_xyz(env.data, 2), env.task.cube_xyz(env.data, 1), env.task.zones[0, :2]
+    assert np.allclose(low[:2], high[:2], atol=0.005) and np.isclose(high[2] - low[2], 0.05, atol=0.003)
+    assert 0.06 < np.linalg.norm(z - low[:2]) < 0.125 and "Stapel" in skills.job_kind(job)
+
+
+def test_way_must_also_work_when_shaken(source, monkeypatch):
+    """Ein Weg, der nur haargenau gefahren gelingt, taugt nicht als Vorbild."""
+    skills._K["sources"] = [source]
+    job, seen, real = _job(start_at="rand", goal="zone", in_the_way=False, stacked=False)[0], [], skills._try
+
+    def tried(env, job, src, variant, sigma=0.0, rng=None):
+        seen.append(sigma)
+        ep, _ = real(env, job, src, variant, 0.0)
+        return {**ep, "success": sigma == 0}, False  # verwackelt gelingt er nie
+
+    monkeypatch.setattr(skills, "_try", tried)
+    r = skills._krun({**job, "variants": 2})
+    assert seen == [0.0, skills.AVOID_JITTER] * 2 and not r["success"] and r["shaky"] == 2 and "obs" not in r
 
 
 def test_cube_stands_in_the_way():
@@ -63,7 +89,7 @@ def test_cube_stands_in_the_way():
 def test_simulation_finds_a_way_where_the_direct_one_knocks_something_over(source):
     """Vom gerade abgelegten Würfel weg: Die direkte Bewegung nimmt ihn mit, ein Umweg gelingt – behalten wird nur der."""
     skills._K["sources"] = [source]
-    jobs = _job(start_at="abgelegt", goal="zone", in_the_way=False)[:4]
+    jobs = _job(start_at="abgelegt", goal="zone", in_the_way=False, stacked=False)[:4]
     direct, tried = [skills._krun({**j, "variants": 1}) for j in jobs], [skills._krun(j) for j in jobs]
     assert sum(r["success"] for r in tried) > sum(r["success"] for r in direct)
     for r in tried:

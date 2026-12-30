@@ -162,6 +162,31 @@ def test_features_v2_see_the_surface_of_a_large_neighbour():
     np.testing.assert_allclose(fs[:20], state_features(single, g, ("red",), 1))
 
 
+def test_features_v3_put_a_missing_neighbour_far_away():
+    from vidlearn.learn.features import CORNERS, state_features
+    from vidlearn.sim.ik import topdown_quat
+    from vidlearn.task.grounding import Grounding
+
+    g = Grounding(task="spec", target="red", goal_kind="goal")
+    rng = np.random.default_rng(0)
+    n = 50
+    poses = np.zeros((n, 2, 7))
+    poses[..., :2], poses[..., 2], poses[..., 3] = rng.uniform([0.35, -0.22], [0.62, 0.22], (n, 2, 2)), CUBE_HALF, 1.0
+    goal = np.column_stack([rng.uniform([0.35, -0.22], [0.62, 0.22], (n, 2)), np.full(n, CUBE_HALF)])
+    obs = {"tcp_pos": poses[:, 0, :3] + [0.0, 0.0, 0.1], "tcp_quat": np.tile(topdown_quat(0.0), (n, 1)), "gripper_width": np.full((n, 1), 0.08),
+           "object_poses": poses, "goal": goal}  # fmt: skip
+    # mit Nachbar: genau Version 1 (Fähigkeitsdaten haben immer einen) – die Policies sind austauschbar
+    np.testing.assert_array_equal(state_features(obs, g, ("red", "blue"), 3), state_features(obs, g, ("red", "blue"), 1))
+    # ohne: weit weg von Objekt und Ziel statt "genau am Greifer"; einzeln und als Stapel gleich
+    single = {**obs, "object_poses": poses[:, :1]}
+    f = state_features(single, g, ("red",), 3)
+    far = f[:, 17:20] + obs["tcp_pos"]
+    for q in (poses[:, 0, :3], goal):
+        assert np.linalg.norm(far[:, :2] - q[:, :2], axis=1).min() > 0.15
+    assert all(np.abs(CORNERS - p[:2]).sum(1).min() < 1e-6 for p in far) and np.allclose(far[:, 2], CUBE_HALF)
+    np.testing.assert_allclose(f[7], state_features({k: v[7] for k, v in single.items()}, g, ("red",), 3))
+
+
 def test_policy_feature_version_is_saved_and_old_files_load_as_v1(tmp_path):
     import torch
 
@@ -178,6 +203,18 @@ def test_policy_feature_version_is_saved_and_old_files_load_as_v1(tmp_path):
     d["cfg"].pop("features")  # Datei von vor den Merkmalsversionen
     torch.save(d, tmp_path / "alt.pt")
     assert Policy.load(tmp_path / "alt.pt").cfg.features == 1
+
+
+def test_policy_file_says_whether_it_needs_the_fixed_lift(tmp_path):
+    from vidlearn.learn.policy import Policy, PolicyConfig, fit_arrays
+    from vidlearn.learn.sequencer import LIFT_CLEAR, make_seq_agent
+
+    n = 40
+    x, y = np.random.default_rng(0).normal(size=(n, 20)).astype(np.float32), np.zeros((n, 2, 5), np.float32)
+    for own, given, used in ((None, None, LIFT_CLEAR), (0.0, None, 0.0), (0.0, 0.05, 0.05), (None, 0.0, 0.0)):
+        pol, _ = fit_arrays(x, y, np.arange(n) // 10, PolicyConfig(horizon=2, steps=2, hidden=16, layers=1, lift=own), "cpu", progress=False)
+        spec = {"kind": "seq_bc", "path": str(pol.save(tmp_path / "p.pt")), **({} if given is None else {"lift": given})}
+        assert make_seq_agent(spec).lift == used and Policy.load(tmp_path / "p.pt").cfg.lift == own
 
 
 def test_chunk_labels_and_actions_roundtrip():
@@ -269,3 +306,30 @@ def test_wilson_and_push_perturbation():
     assert 0.03 <= np.linalg.norm(d) <= 0.05
     np.testing.assert_allclose(after[:2] - before[:2], d, atol=1e-6)
     env.close()
+
+
+def test_critical_moments_count_more_often_in_training():
+    """Offener Greifer dicht an einem anderen Objekt: solche Beispiele kommen im Training öfter vor; sonst ändert sich nichts."""
+    from vidlearn.learn.features import FEATURE_NAMES, critical_moments
+    from vidlearn.learn.policy import PolicyConfig, fit_arrays
+
+    i = {n: k for k, n in enumerate(FEATURE_NAMES)}
+    x = np.zeros((4, len(FEATURE_NAMES)), np.float32)
+    x[:, i["width"]], x[:, i["other_dx"]] = [0.8, 0.8, 0.45, 0.8], [0.05, 0.2, 0.05, -0.07]  # Öffnung ×10; zuletzt: dicht, offen
+    assert critical_moments(x).tolist() == [True, False, False, True]
+    # Selten und heikel (jedes 20.): mit Gewicht trifft ein kurz gelerntes Netz genau diese Beispiele besser
+    rng = np.random.default_rng(0)
+    n = 400
+    x = rng.normal(0, 1, (n, len(FEATURE_NAMES))).astype(np.float32) * 0.01
+    x[:, i["other_dx"]] = np.where(np.arange(n) % 20 == 0, 0.05, 0.3)
+    x[:, i["width"]] = 0.8
+    y = np.zeros((n, 2, 5), np.float32)
+    y[:, :, 0] = np.where(np.arange(n) % 20 == 0, 0.1, 0.0)[:, None]
+    near = critical_moments(x)
+    assert near.sum() == n // 20
+    err = {}
+    for k in (1, 8):
+        cfg = PolicyConfig(horizon=2, exec_steps=2, head="l1", steps=60, hidden=16, layers=1, seed=0, obs_noise=0.3, val_frac=0.0, critical=k)
+        pol, _ = fit_arrays(x, y, np.arange(n) // 10, cfg, "cpu", progress=False)
+        err[k] = float(np.abs(pol.predict(x[near])[:, :, 0] - 0.1).mean())
+    assert err[8] < err[1]

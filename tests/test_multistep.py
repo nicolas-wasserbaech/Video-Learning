@@ -389,19 +389,23 @@ def test_image_to_robot_matches_hand_positions():
             assert np.linalg.norm(np.asarray(xy) - want) < 0.02, (pitch, f, xy, want)
 
 
-def test_choose_reference_uses_support_and_placed_height():
-    """Eine große Box unter dem Objekt (flache Verpackung) ist eine mögliche Unterlage, nicht "das Objekt selbst";
-    die Ablegehöhe aus der Handbahn entscheidet zwischen "auf" und "neben"."""
+def test_choose_reference_follows_the_learned_relation():
+    """Eine große Box unter dem Objekt (flache Verpackung) ist eine mögliche Unterlage, nicht "das Objekt selbst"; hat das Video-Modell
+    geurteilt, gilt sein "auf" bzw. "nicht auf"."""
     from vidlearn.task.spec import choose_reference
 
     obj = [100, 100, 50, 50]
     frames = [[("book", [60, 120, 160, 80], 0.6), ("cup", [170, 95, 50, 55], 0.7)]] * 3
-    up = choose_reference(obj, frames, 500, raised=True)
+    up = choose_reference(obj, frames, 500, on=True)
     assert up["label"] == "book" and up["relation"] == "on"
-    flat = choose_reference(obj, frames, 500, raised=False)
+    flat = choose_reference(obj, frames, 500, on=False)
     assert flat["relation"] == "next_to"
+    big = [[("tray", [0, 60, 400, 200], 0.6), ("cup", [170, 95, 50, 55], 0.7)]] * 3  # für die Regel zu groß, für "auf" gerade recht
+    assert choose_reference(obj, big, 200)["label"] == "cup"
+    assert choose_reference(obj, big, 200, on=True)["label"] == "tray"
     no_support = [[("cup", [170, 95, 50, 55], 0.7)]] * 3
-    assert choose_reference(obj, no_support, 500, raised=True)["label"] == "cup"
+    assert choose_reference(obj, no_support, 500)["label"] == "cup"
+    assert choose_reference(obj, no_support, 500, on=True) is None  # worauf es liegt, wurde nicht erkannt – die Tasse daneben ist es nicht
 
 
 def test_merge_same_camera_drops_cuts_within_one_camera():
@@ -418,7 +422,7 @@ def test_reference_ignores_the_moved_object_itself():
 
     obj = [100, 100, 50, 60]
     own = [[("cup", [92, 92, 66, 70], 0.8)]] * 3  # Box der Tasse selbst, kaum größer, gleiche Unterkante
-    assert choose_reference(obj, own, 500, raised=True) is None
+    assert choose_reference(obj, own, 500, on=True) is None
     named = [[("mug", [170, 95, 50, 60], 0.7)]] * 3  # eine zweite Erkennung mit dem Namen des bewegten Objekts
     assert choose_reference(obj, named, 500, exclude_labels={"mug", "cup"}) is None
     assert choose_reference(obj, named, 500)["label"] == "mug"
@@ -697,3 +701,21 @@ def test_eval_cache_and_worker_pool_give_the_same_result(tmp_path):
     assert again.name == "c" and again.episodes == pooled.episodes and again.ci == pooled.ci
     evaluate_spec("d", spec, desc, 2, 10003, workers=1, max_steps=300, cache_dir=cache)  # anderes n → neuer Eintrag
     assert len(list(cache.glob("*.json"))) == 2
+
+
+def test_skill_data_of_other_videos_are_not_overwritten(tmp_path):
+    """Mit dem alten Datensatz sind frühere Policies gelernt: Ändern sich die Quellvideos, bekommen die neuen Daten einen eigenen Ordner."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("run_multistep", Path(__file__).resolve().parents[1] / "scripts" / "run_multistep.py")
+    run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run)
+    ds = tmp_path / "phase3_skill7_2400"
+    assert run.dataset_dir(ds, ["a", "b"], True, set()) == ds  # noch keiner da
+    ds.mkdir()
+    (ds / "meta.json").write_text(json.dumps({"videos": ["b", "a"], "step_sources": ["c#1"]}), encoding="utf-8")
+    assert run.dataset_dir(ds, ["a", "b"], True, set()) == ds
+    other = run.dataset_dir(ds, ["a", "x"], True, set())
+    assert other != ds and other == run.dataset_dir(ds, ["x", "a"], True, set())

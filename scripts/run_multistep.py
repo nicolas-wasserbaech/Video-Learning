@@ -6,7 +6,8 @@ Ablauf (Bericht in data/experiments/<zeitstempel>/multistep.md):
      zwei Objekte ablegen)
   2. Fähigkeit "bringe Objekt X zu Ziel G": Datensatz nur aus *Einzelschritt*-Episoden in vielfältigen Szenen
      (learn/skills.py, Bewegung aus den Einzelschritt-Videos objektbezogen umgerechnet), Policy (Flow Matching) mit
-     mehreren Trainings-Seeds
+     mehreren Trainings-Seeds. Dazu Ausweich-Übungen (skills.make_avoid_jobs): Wege vorbei an anderen Gegenständen, die die
+     Simulation gefunden hat; Augenblicke dicht an einem anderen Gegenstand zählen beim Lernen mehr (--heikel)
   3. Auswertung auf ungesehenen, zufälligen Szenen je Aufgabe:
        Sequenzer + Fähigkeits-Policy (aus Videos)   Sequenzer + programmierter Experte (Obergrenze)
        Videobahn unverändert abgespielt (Gegenprobe, nur Aufgaben aus Videos)
@@ -50,7 +51,8 @@ from vidlearn.learn.ensemble import feature_range, signal_report
 from vidlearn.learn.evaluate import TEST_SEED0, save_results
 from vidlearn.learn.policy import Policy, PolicyConfig, train_policy
 from vidlearn.learn.sequencer import default_workers, evaluate_spec, ground_steps, mean_steps_done, video_scene_task
-from vidlearn.learn.skills import SKILL_DATA_VERSION, STEP_SOURCES, VARIANTS, build_skill_dataset
+from vidlearn.learn.skills import (AVOID_DATA_VERSION, SKILL_DATA_VERSION, STEP_SOURCES, VARIANTS, build_avoid_dataset,
+                                   build_skill_dataset)  # fmt: skip
 from vidlearn.paths import DATA_DIR, VIDEO_OUT_DIR
 from vidlearn.sim.tasks import spec_task_desc
 from vidlearn.sim.trajectory import Trajectory
@@ -116,12 +118,28 @@ def describe(desc: dict) -> str:
     return ", ".join(parts)
 
 
+def dataset_dir(ds: Path, videos: list[str], steps: bool, skip) -> Path:
+    """Ordner der Fähigkeitsdaten aus genau diesen Videos. Entstand der vorhandene aus anderen, bekommen die neuen einen eigenen: Mit dem alten
+    Datensatz sind frühere Policies gelernt, er bleibt."""
+    if not (ds / "meta.json").exists():
+        return ds
+    old = json.loads((ds / "meta.json").read_text(encoding="utf-8"))
+    if (sorted(old.get("videos", [])), bool(old.get("step_sources")), sorted(old.get("skip_steps", []))) == (sorted(videos), steps, sorted(skip)):
+        return ds
+    return ds.with_name(f"{ds.name}_{zlib.crc32(repr(sorted(videos)).encode()):08x}")
+
+
 def main() -> int:
     sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--episodes", type=int, default=2400,
                     help="Einzelschritt-Aufträge (Würfel) für die Fähigkeit; dazu skills.P_PLATFORM × so viele mit Unterlage")
-    ap.add_argument("--steps", type=int, default=20000, help="Gradientenschritte je Policy")
+    ap.add_argument("--steps", type=int, default=60000, help="Gradientenschritte je Policy")
+    ap.add_argument("--breite", type=int, default=1024, help="Neuronen je Schicht des Netzes")
+    ap.add_argument("--heikel", type=int, default=8, metavar="N",
+                    help="so oft zählen Augenblicke mit offenem Greifer dicht an einem anderen Gegenstand beim Lernen (1 = wie alle)")
+    ap.add_argument("--uebungen", type=int, default=3600,
+                    help="Ausweich-Übungen: Szenen, für die die Simulation einen sauberen Weg sucht; 0 = ohne")
     ap.add_argument("--seeds", type=int, default=3, help="Trainings-Seeds")
     ap.add_argument("--n", type=int, default=100, help="Test-Szenen je Aufgabe und Agent")
     ap.add_argument("--quick", action="store_true", help="Kurzlauf: 600 Episoden, 4000 Schritte, 20 Szenen, 1 Seed")
@@ -148,11 +166,12 @@ def main() -> int:
     ap.add_argument("--no-standard", action="store_true", help="nur Aufgaben aus Videos, keine Standardaufgaben")
     ap.add_argument("--variants", type=int, default=VARIANTS,
                     help="Versuche je Fähigkeits-Szene (1 = nur die Videobewegung, ohne Rückzug-Varianten)")
-    ap.add_argument("--features", type=int, choices=(1, 2), default=PolicyConfig().features,
-                    help="Merkmalsversion neuer Policies (1 = Objekte als Mittelpunkte, 2 = nächste Oberfläche + Ausdehnung)")
+    ap.add_argument("--features", type=int, choices=(1, 2, 3), default=3,
+                    help="Merkmalsversion neuer Policies (1 = Objekte als Mittelpunkte, 2 = nächste Oberfläche + Ausdehnung, "
+                    "3 = wie 1, aber 'kein anderer Gegenstand' heißt 'weit weg' statt 'am Greifer')")
     ap.add_argument("--abheben", type=float, default=None, metavar="M",
-                    help="fest vorgegebenes Abheben beim Schrittwechsel [m]; 0 = keins, die Policy fährt selbst vom abgelegten "
-                    "Gegenstand weg (braucht Daten aus scripts/ausweichen.py)")
+                    help="fest vorgegebenes Abheben beim Schrittwechsel [m]; ohne Angabe so, wie die Policy gelernt hat: mit Übungen keins "
+                    "(sie fährt selbst vom abgelegten Gegenstand weg), sonst 8 cm")
     ap.add_argument("--yield-n", type=int, default=20,
                     help="Ausbeute: Episoden je Video in seiner nachgestellten Szene (leicht verrauscht); 0 = aus")
     ap.add_argument("--kein-warnsignal", action="store_true",
@@ -162,7 +181,7 @@ def main() -> int:
                          "dieses Laufs, sonst <--policies>/../warnsignal.json")
     args = ap.parse_args()
     if args.quick:
-        args.episodes, args.steps, args.n, args.seeds = 600, 4000, 20, 1
+        args.episodes, args.steps, args.n, args.seeds, args.uebungen = 600, 4000, 20, 1, min(args.uebungen, 240)
     if args.zusatzdaten and args.policies:
         ap.error("--zusatzdaten gilt nur beim Training (nicht mit --policies)")
     stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -184,9 +203,9 @@ def main() -> int:
         tasks.setdefault(key, {"name": f"aus {name}", "desc": desc, "videos": []})["videos"].append((name, traj))
 
     print("\n2) Fähigkeit aus Einzelschritt-Videos")
+    part = ("_ohne_schritte" if args.no_step_sources else "") + ("_verstanden" if args.nur_verstanden else "")
     ds = DATA_DIR / "datasets" / (f"phase3_skill{SKILL_DATA_VERSION}_{args.episodes}"
-                                  + (f"_v{args.variants}" if args.variants != VARIANTS else "")
-                                  + ("_ohne_schritte" if args.no_step_sources else "") + ("_verstanden" if args.nur_verstanden else ""))
+                                  + (f"_v{args.variants}" if args.variants != VARIANTS else "") + part)
     if args.policies:  # schon trainiert (z. B. für ungesehene Testclips): nichts neu erzeugen
         policies = sorted(Path(args.policies).glob("*.pt"))
         if not policies:
@@ -210,16 +229,7 @@ def main() -> int:
             print("  Nur verstandene Schritte als Quellen" + "".join(f"\n    ausgelassen – {n}" for n in notes))
         paths = ground_sources(found, "pick_place")[2]
         step_paths = multistep_sources(found) if STEP_SOURCES and not args.no_step_sources else []
-        def fits(d: Path) -> bool:  # aus genau diesen Videos erzeugt?
-            old = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-            return sorted(old.get("videos", [])) == sorted(n for n, _ in paths) and bool(old.get("step_sources")) == bool(step_paths) \
-                and sorted(old.get("skip_steps", [])) == sorted(unsure)  # fmt: skip
-
-        if args.skilldaten:
-            ds = args.skilldaten
-        elif (ds / "meta.json").exists() and not args.fresh and not fits(ds):
-            # andere Videos als damals: eigener Ordner – mit dem alten Datensatz sind frühere Policies gelernt, er bleibt
-            ds = ds.with_name(f"{ds.name}_{zlib.crc32(repr(sorted(n for n, _ in paths)).encode()):08x}")
+        ds = args.skilldaten or (ds if args.fresh else dataset_dir(ds, [n for n, _ in paths], bool(step_paths), unsure))
         if not args.skilldaten and (args.fresh or not (ds / "meta.json").exists()):
             print(f"  Erzeuge {ds.name} aus {len(paths)} Videos"
                   + (f" + Schritten aus {len(step_paths)} Mehrschritt-Videos" if step_paths else "") + " ...")
@@ -227,15 +237,25 @@ def main() -> int:
                                 step_paths=step_paths, skip_steps=unsure)  # fmt: skip
         data = load_dataset(ds)
         print(f"  {ds.name}: {len(data.episodes)} Episoden – {data.meta['stats']}")
-        if args.zusatzdaten:
-            extra = [load_dataset(q) for q in args.zusatzdaten]
-            for q, d in zip(args.zusatzdaten, extra):
+        more = list(args.zusatzdaten or [])
+        if args.uebungen:
+            av = DATA_DIR / "datasets" / f"phase3_skill{SKILL_DATA_VERSION}_ausweichen{AVOID_DATA_VERSION}_{args.uebungen}{part}"
+            av = av if args.fresh else dataset_dir(av, [n for n, _ in paths], bool(step_paths), unsure)
+            if args.fresh or not (av / "meta.json").exists():
+                print(f"  Erzeuge {av.name}: {args.uebungen} Ausweich-Übungen ...", flush=True)
+                build_avoid_dataset(av, paths, step_paths, args.uebungen, args.workers, progress=False, skip_steps=unsure)
+            more.insert(0, av)
+        if more:
+            extra = [load_dataset(q) for q in more]
+            for q, d in zip(more, extra):
                 print(f"  + {q.name}: {len(d.episodes)} Episoden – {d.meta['stats']}")
             data = concat_datasets([data] + extra)
         policies = []
         for s in range(args.seeds):
             print(f"  Trainiere Fähigkeit (Seed {s}) ...", flush=True)
-            pol, _ = train_policy(data, PolicyConfig(steps=args.steps, seed=s, features=args.features), progress=False)
+            cfg = PolicyConfig(steps=args.steps, seed=s, features=args.features, hidden=args.breite, critical=args.heikel,
+                               lift=0.0 if args.uebungen else None)
+            pol, _ = train_policy(data, cfg, progress=False)
             policies.append(pol.save(out_dir / "policies" / f"skill_flow_s{s}.pt"))
 
     print("\n3) Auswertung" + (" – übersprungen (--nur-ausbeute)" if args.nur_ausbeute else ""))
@@ -324,7 +344,7 @@ def main() -> int:
     labels = ["Fähigkeit (Videos)", "Experte je Schritt", "Videobahn abspielen"]
     n_eps = len(data.episodes) if data is not None else "?"
     stats = json.dumps(data.meta["stats"], ensure_ascii=False) if data is not None else "–"
-    origin = (f"vorhandene Policies aus {args.policies}" if args.policies else f"{args.steps} Trainingsschritte")
+    origin = (f"vorhandene Policies aus {args.policies}" if args.policies else f"{args.steps} Trainingsschritte, {args.breite} Neuronen je Schicht, heikle Augenblicke × {args.heikel}")
     origin += f" · Merkmale Version {args.features}"
     if args.abheben is not None:
         origin += f" · Abheben beim Schrittwechsel {100 * args.abheben:.0f} cm"

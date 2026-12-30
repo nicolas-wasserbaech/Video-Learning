@@ -15,7 +15,12 @@ fehlt bewusst: in der Simulation ist es immer ein 5-cm-Würfel (ein konstantes M
 Normierung explodieren). Ohne obs["object_half"] (ältere Datensätze) gelten 5-cm-Würfel.
 Gemessen (05.12., Fähigkeitsdaten v6, 3 Seeds): Standardaufgaben gleich, Ausbeute in den Video-Szenen 69/64/52 % gegen
 73/66/54 % mit Version 1 (Training/T1–T23/Set B) – Unterlagen-Clips nicht besser (TT9 72 vs 60, T21 58 vs 65) → nicht
-Standard. Neue Policies nutzen Version 1.
+Standard.
+
+Version 3 (Fähigkeits-Policy, `run_multistep.py`): wie Version 1, aber "kein anderes Objekt auf dem Tisch" sieht aus wie "ein anderes liegt weit
+weg", in der Ecke des Arbeitsraums, die am weitesten von Objekt und Ziel entfernt ist. In Version 1 steht dort der Vektor 0, also dasselbe wie "ein
+anderes Objekt genau am Greifer": Eine Policy, die mit Ausweich-Übungen gelernt hat, wich in Szenen mit nur einem Gegenstand ständig aus (30.12.,
+elf solche Clips: 39 statt 93 % Erfolg). Die Fähigkeitsdaten haben immer ein zweites Objekt, für sie sind Version 1 und 3 gleich.
 
 Aktion (5D, relativ zum aktuellen TCP): ΔPosition (3) · ΔGierwinkel (1) · Greifer (1). Ein Chunk aus H Aktionen
 ist auf denselben Zeitpunkt bezogen und wird als ee_abs ausgeführt (Ziel = TCP + Δ, Draufsicht-Orientierung).
@@ -27,6 +32,7 @@ import numpy as np
 
 from vidlearn.sim.ik import topdown_quat
 from vidlearn.sim.scene import CUBE_HALF
+from vidlearn.sim.tasks import WORKSPACE_HI, WORKSPACE_LO
 
 FEATURE_NAMES = (
     "tcp_x", "tcp_y", "tcp_z", "tcp_sin", "tcp_cos", "width",
@@ -35,13 +41,22 @@ FEATURE_NAMES = (
     "other_dx", "other_dy", "other_dz",
 )  # fmt: skip  (Version 1; in Version 2 zeigt other_* auf die nächste Oberfläche)
 FEATURE_NAMES_V2 = FEATURE_NAMES + ("other_hxy", "other_hz")
-FEATURES = 1  # Merkmalsversion neuer Policies (2 = Option; ältere Dateien ohne Angabe: 1)
+FEATURES = 1  # Merkmalsversion neuer Policies (2 = Option, 3 = Fähigkeits-Policy; ältere Dateien ohne Angabe: 1)
+CORNERS = np.array([[x, y] for x in (WORKSPACE_LO[0], WORKSPACE_HI[0]) for y in (WORKSPACE_LO[1], WORKSPACE_HI[1])])
 N_FEATURES = len(FEATURE_NAMES)
 
 
 def feature_names(version: int = FEATURES) -> tuple:
-    return FEATURE_NAMES_V2 if version >= 2 else FEATURE_NAMES
+    return FEATURE_NAMES_V2 if version == 2 else FEATURE_NAMES
 ACTION_DIM = 5
+CRITICAL_DIST, CRITICAL_WIDTH = 0.08, 0.055  # "heikel": Greifer weiter offen als … und näher an einem anderen Objekt als … [m]
+
+
+def critical_moments(x: np.ndarray) -> np.ndarray:
+    """Beispiele (N,), in denen der offene Greifer dicht an einem anderen Objekt ist – dort stößt er es an, wenn er etwas ungenau fährt. Nur
+    jedes zwanzigste Beispiel ist so eines; ohne Gewicht (PolicyConfig.critical) lernt die Policy gerade diese Augenblicke schlecht."""
+    i = [FEATURE_NAMES.index(n) for n in ("other_dx", "other_dy", "other_dz")]
+    return (np.linalg.norm(x[:, i], axis=1) < CRITICAL_DIST) & (x[:, FEATURE_NAMES.index("width")] > 10 * CRITICAL_WIDTH)
 
 
 def wrap(a):
@@ -83,7 +98,7 @@ def nearest_on_box(p: np.ndarray, centre: np.ndarray, yaw: np.ndarray, half: np.
 
 def state_features(obs: dict, grounding, cubes, version: int = 1) -> np.ndarray:
     """Merkmale für eine Beobachtung (Arrays ohne Batch-Achse) oder einen Stapel (führende Achse N).
-    version 1: Nachbar = nächster Mittelpunkt (20 Merkmale); 2: nächste Oberfläche + Ausdehnung (22)."""
+    version 1: Nachbar = nächster Mittelpunkt (20 Merkmale); 2: nächste Oberfläche + Ausdehnung (22); 3: wie 1, ein fehlender Nachbar liegt weit weg."""
     single = np.ndim(obs["tcp_pos"]) == 1
     if single:
         obs = {k: np.asarray(v)[None] for k, v in obs.items() if not k.startswith("image_")}
@@ -100,7 +115,7 @@ def state_features(obs: dict, grounding, cubes, version: int = 1) -> np.ndarray:
     # haben immer einen Nachbarn, die halbe Höhe streut dort kaum (≈ 2,4 ± 0,35 cm) – 0 lag 6,7 σ daneben, und jede
     # Einzelwürfel-Szene scheiterte (Ausbeute 0 statt 85–100 %).
     ext = np.full((len(tcp), 2), CUBE_HALF)
-    if others and version >= 2:
+    if others and version == 2:
         half = object_half(obs, poses.shape[1], len(tcp))[:, others]
         near = nearest_on_box(tcp, poses[:, others, :3], quat_yaw(poses[:, others, 3:7]), half)
         k = np.argmin(np.linalg.norm(near - tcp[:, None], axis=2), axis=1)
@@ -111,10 +126,13 @@ def state_features(obs: dict, grounding, cubes, version: int = 1) -> np.ndarray:
         cand = poses[:, others, :3]
         k = np.argmin(np.linalg.norm(cand - tcp[:, None], axis=2), axis=1)
         other = cand[np.arange(len(tcp)), k] - tcp
+    elif version == 3:
+        far = [np.linalg.norm(CORNERS - q[:, None, :2], axis=2) for q in (o, goal)]
+        other = np.column_stack([CORNERS[np.argmax(np.minimum(*far), axis=1)], np.full(len(tcp), CUBE_HALF)]) - tcp
     else:
         other = np.zeros_like(tcp)
     cols = [tcp, np.sin(ty), np.cos(ty), 10.0 * width, o - tcp, wrap_quarter(oy - ty), o[:, 2], goal - tcp, goal - o, other]
-    if version >= 2:
+    if version == 2:
         cols.append(ext)
     f = np.column_stack(cols).astype(np.float32)
     return f[0] if single else f

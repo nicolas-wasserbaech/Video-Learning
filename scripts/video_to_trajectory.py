@@ -105,6 +105,9 @@ def main() -> int:
     g.add_argument("--verstehen", choices=["regeln", "netz"], default="netz",
                     help="wer entscheidet, wann gegriffen und abgelegt wird: netz (Standard) = zwei unabhängige Modelle sehen das Video "
                          "an, gelernte Auswertung (docs/README_ausfuehrlich_de.md); regeln = feste Regeln, auch wenn ein Modell fehlt")
+    g.add_argument("--relation", choices=["regeln", "netz"], default="netz",
+                   help="wer entscheidet, ob auf etwas oder daneben abgelegt wird: netz (Standard) = das Video-Modell mit gelernter Auswertung "
+                        "(nur mit --verstehen netz); regeln = Lage der Kästen im Bild")
     g.add_argument("--kamerabewegung", action=argparse.BooleanOptionalAction, default=True,
                    help="Schwenk und Zoom der Kamera herausrechnen (nur mit --verstehen netz); --no-kamerabewegung = aus")
     g.add_argument("--bestand", action=argparse.BooleanOptionalAction, default=True,
@@ -154,7 +157,7 @@ def main() -> int:
         ortswechsel=args.ortswechsel,
         oeffnen=args.oeffnen,
         verstehen=args.verstehen,
-        drehbuch=args.drehbuch, kamerabewegung=args.kamerabewegung, bestand=args.bestand,
+        drehbuch=args.drehbuch, relation=args.relation, kamerabewegung=args.kamerabewegung, bestand=args.bestand,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

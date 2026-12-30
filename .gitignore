@@ -7,4 +7,20 @@ __pycache__/
 .pytest_cache/
 MUJOCO_LOG.TXT
 /docs/PROJEKTSTAND_KI.md
+
+# Eigene Videos und was die Oberfläche daneben ablegt (data/ und *.mp4 stehen schon oben)
 Bewertungs_Videos/
+/YouTube_Videos/reserve/
+*.[mM][oO][vV]
+*.[mM]4[vV]
+*.[mM][pP]4
+*.[mM][kK][vV]
+*.[wW][eE][bB][mM]
+
+# Buildreste mit lokalen Pfaden und Office-Sperrdateien
+/docs/*.aux
+/docs/*.log
+/docs/*.out
+/docs/*.toc
+/docs/*.synctex*
+~$*

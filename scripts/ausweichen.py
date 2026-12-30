@@ -1,12 +1,12 @@
 """Ausweichen lernen: Übungsdaten, in denen der Greifer an Hindernissen vorbei muss, und die Probe, ob eine Policy es kann.
 
 Der Arm beginnt tief am gerade abgelegten Würfel, dicht über dem Tisch oder am Rand des Arbeitsraums, oft steht ein Würfel im Weg. Die
-Simulation probiert Wege aus (erst die Videobewegung, dann immer größere Umwege) und behält, was gelingt, ohne etwas zu verschieben
-(learn/skills.py, make_avoid_jobs). Eine Regel "erst hochfahren" gibt es nicht – die Policy lernt es aus diesen Folgen.
+Simulation probiert Wege aus (erst die Videobewegung, dann immer größere Umwege) und behält, was gelingt, ohne etwas zu verschieben – auch
+dann noch, wenn die Bahn leicht verwackelt (learn/skills.py, make_avoid_jobs). Eine Regel "erst hochfahren" gibt es nicht – das Netz lernt es
+aus diesen Folgen. run_multistep.py erzeugt diese Übungen beim Lernen von selbst; dieses Skript ist für andere Mengen und für die Probe.
 
 Beispiele:
-  python scripts/ausweichen.py --auftraege 1600                        # → data/datasets/phase3_skill7_ausweichen_1600/
-  python scripts/run_multistep.py --zusatzdaten data/datasets/phase3_skill7_ausweichen_1600 --abheben 0   # damit lernen und messen
+  python scripts/ausweichen.py --auftraege 1600                        # → data/datasets/phase3_skill7_ausweichen2_1600/
   python scripts/ausweichen.py --probe data/experiments/20261206_132852/policies data/experiments/<neu>/policies   # kann sie es?
 """
 from __future__ import annotations
@@ -19,8 +19,8 @@ from pathlib import Path
 import numpy as np
 
 from vidlearn.learn.datagen import find_video_sources, ground_sources, multistep_sources
-from vidlearn.learn.skills import (AVOID_PROBE_SEED0, AVOID_TRIES, SKILL_DATA_VERSION, build_jobs_dataset, job_kind, make_avoid_jobs,
-                                   score_skill_jobs, skill_sources)  # fmt: skip
+from vidlearn.learn.skills import (AVOID_DATA_VERSION, AVOID_PROBE_SEED0, AVOID_TRIES, SKILL_DATA_VERSION, build_avoid_dataset, job_kind, make_avoid_jobs,
+                                   score_skill_jobs)  # fmt: skip
 from vidlearn.paths import DATA_DIR, VIDEO_OUT_DIR
 
 
@@ -42,7 +42,7 @@ def probe(folders: list[Path], n: int, workers: int | None) -> list[str]:
 def main() -> int:
     sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--auftraege", type=int, default=1600, help="Szenen, für die ein sauberer Weg gesucht wird")
+    ap.add_argument("--auftraege", type=int, default=3600, help="Szenen, für die ein sauberer Weg gesucht wird")
     ap.add_argument("--versuche", type=int, default=AVOID_TRIES, help="Wege je Szene, bis einer gelingt")
     ap.add_argument("--probe", type=Path, nargs="+", metavar="ORDNER", help="keine Daten erzeugen, sondern die Policies dieser Ordner prüfen")
     ap.add_argument("--szenen", type=int, default=300, help="Szenen der Probe")
@@ -54,11 +54,8 @@ def main() -> int:
     t0 = time.time()
     found = find_video_sources(VIDEO_OUT_DIR)
     paths = ground_sources(found, "pick_place")[2]
-    sources, steps = skill_sources(paths, multistep_sources(found), progress=False)
-    print(f"{len(sources)} Bewegungsquellen aus {VIDEO_OUT_DIR}")
-    out = DATA_DIR / "datasets" / f"phase3_skill{SKILL_DATA_VERSION}_ausweichen_{args.auftraege}"
-    meta = {"kind": "ausweichen", "videos": [n for n, _ in paths], "step_sources": [s.name for s in steps]}
-    _, res = build_jobs_dataset(out, sources, make_avoid_jobs(args.auftraege, len(sources), tries=args.versuche), args.workers, meta=meta)
+    out = DATA_DIR / "datasets" / f"phase3_skill{SKILL_DATA_VERSION}_ausweichen{AVOID_DATA_VERSION}_{args.auftraege}"
+    _, res = build_avoid_dataset(out, paths, multistep_sources(found), args.auftraege, args.workers, args.versuche)
     print("\n| Anfangslage | Szenen | Videobewegung reicht | Weg gefunden |\n|---|---|---|---|")
     for k in sorted({job_kind(r) for r in res}):
         q = [r for r in res if job_kind(r) == k]

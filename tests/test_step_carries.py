@@ -158,7 +158,7 @@ def test_known_clips_get_the_unseen_prediction(tmp_path, monkeypatch):
     v = tmp_path / "Trainings_Videos" / "Video_1_Figure_mehrstufig.mp4"
     r = U.understand(v, t, [(0, len(t))], tmp_path / "b.pkl", tmp_path / "m")
     assert r["quelle"] == "ungesehen" and [round(s["t_grasp"]) for s in r["steps"]] == [6]
-    assert U.known_clip(tmp_path / "Andere" / "Video_1.mp4", known) is None
+    assert U.known_key(tmp_path / "Andere" / "Video_1.mp4", known) is None
 
 
 def test_decoding_values_of_a_clip_never_come_from_itself(tmp_path, monkeypatch):

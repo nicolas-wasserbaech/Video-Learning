@@ -1713,14 +1713,19 @@ def refute_supports(obj: ObjectTrack, dets) -> list[int]:
             st["on"] = None
             changed.append(k)
     if changed:
-        level: dict[int, int] = {}
-        for st in sorted(steps, key=lambda x: x["t_release"] if x["t_release"] is not None else np.inf):
-            st["grasp_level"] = level.get(st["obj"], 0)
-            if st["t_release"] is not None:
-                on = st["on"]
-                level[st["obj"]] = 0 if on is None else level.get(on, 0) + 1
-                st["release_level"] = level[st["obj"]]
+        stack_levels(steps)
     return changed
+
+
+def stack_levels(steps: list[dict]) -> None:
+    """Höhenstufen der Schritte neu zählen, nachdem sich ein "on" geändert hat."""
+    level: dict[int, int] = {}
+    for st in sorted(steps, key=lambda x: x["t_release"] if x["t_release"] is not None else np.inf):
+        st["grasp_level"] = level.get(st["obj"], 0)
+        if st["t_release"] is not None:
+            on = st["on"]
+            level[st["obj"]] = 0 if on is None else level.get(on, 0) + 1
+            st["release_level"] = level[st["obj"]]
 
 
 def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[int, int]], groups: list[int] | None = None,

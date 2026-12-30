@@ -13,8 +13,9 @@ Schritt zerstören). Merkmale: Ziel = obs["goal"] (Grounding goal_kind "goal").
 
 Ausweichen lernen (`make_avoid_jobs`, 30.12.): Der Arm beginnt tief am gerade abgelegten Würfel, tief zwischen den Würfeln oder am Rand des
 Arbeitsraums, und oft steht ein Würfel im Weg. Reicht die Videobewegung nicht, probiert die Simulation andere Wege – erst kleine, dann
-größere Umwege – und behält den ersten, der gelingt, ohne etwas zu verschieben. Wie man um Hindernisse herumkommt, steht deshalb nirgends
-als Regel, die Policy lernt es aus diesen Folgen.
+größere Umwege – und behält den ersten, der gelingt, ohne etwas zu verschieben, und zwar auch dann noch, wenn die Bahn leicht verwackelt
+(AVOID_JITTER): Ein Weg, der haarscharf vorbeiführt, taugt nicht als Vorbild, weil die Policy ihn nie genau trifft. Wie man um Hindernisse
+herumkommt, steht deshalb nirgends als Regel, die Policy lernt es aus diesen Folgen.
 """
 
 from __future__ import annotations
@@ -128,23 +129,41 @@ def make_skill_jobs(n: int, n_sources: int, seed0: int = 0, p_platform: float | 
 # ------------------------------------------------------------------------------------------------ Ausweichen
 AVOID_SEED0 = 110000  # Szenen-Seeds der Ausweich-Daten, Proben mit Policies ab AVOID_PROBE_SEED0
 AVOID_PROBE_SEED0 = 130000
-AVOID_STARTS = {"abgelegt": 0.5, "tief": 0.25, "rand": 0.25}
+AVOID_STARTS = {"abgelegt": 0.6, "tief": 0.2, "rand": 0.2}
 P_IN_THE_WAY = 0.5  # Anteil der Zielscheiben-Aufträge mit einem Würfel zwischen Gegenstand und Ziel
-AVOID_TRIES = 8  # erster Versuch = Videobewegung, danach zufällige Umwege, die von Versuch zu Versuch größer werden dürfen
+P_AVOID_STACK = 0.5  # Anteil der übrigen Aufträge, in denen schon ein Stapel steht: weiterbauen ("auf") oder daneben ablegen
+AVOID_TRIES = 12  # erster Versuch = Videobewegung, danach zufällige Umwege, die von Versuch zu Versuch größer werden dürfen
+AVOID_CHECKS, AVOID_JITTER = 2, 0.005  # so oft muss der Weg auch verwackelt gelingen; Streuung [m]
+# Beim Schrittwechsel hat der Greifer gerade erst losgelassen: Er öffnet sich noch und sitzt etwas über der Würfelmitte. Die ersten Übungen
+# begannen mit ganz offenem, ruhendem Greifer – jeder vierte Wechsel ging dann in den ersten 0,4 s schief (sequencer, ohne festes Abheben).
+RELEASE_DZ, RELEASE_ACROSS = (0.009, 0.004), 0.003  # Greifer über der Würfelmitte (Mittel, Streuung), Versatz quer zu den Fingern [m]
+AVOID_DATA_VERSION = 2  # 1: Start mit offenem Greifer (phase3_skill7_ausweichen_reserve_<n>); 2: Start mitten im Loslassen
 EDGE_LO, EDGE_HI = np.array([0.28, -0.32]), np.array([0.72, 0.32])  # Rand des Arbeitsraums (retarget.WS_LO/WS_HI)
 
 
-def make_avoid_jobs(n: int, n_sources: int, seed0: int = AVOID_SEED0, tries: int = AVOID_TRIES) -> list[dict]:
+def make_avoid_jobs(n: int, n_sources: int, seed0: int = AVOID_SEED0, tries: int = AVOID_TRIES, checks: int = AVOID_CHECKS) -> list[dict]:
     """Aufträge, in denen die gerade Bewegung oft etwas umstößt (siehe Modul-Docstring)."""
     rng = np.random.default_rng(seed0)
     jobs = []
     for i in range(n):
         j = _base_job(rng, seed0 + i, n_sources)
-        j.update(start=False, start_at=str(rng.choice(list(AVOID_STARTS), p=list(AVOID_STARTS.values()))), variants=int(tries))
+        j.update(start=False, start_at=str(rng.choice(list(AVOID_STARTS), p=list(AVOID_STARTS.values()))), variants=int(tries),
+                 checks=int(checks))
         if j["goal"] == "zone" and rng.random() < P_IN_THE_WAY:
             j.update(short=False, cubes=3, in_the_way=True)
+        elif rng.random() < P_AVOID_STACK:
+            j.update(cubes=3, **({"tower": True} if j["goal"] == "on" else {"stacked": True}))
         jobs.append(j)
     return jobs
+
+
+def build_avoid_dataset(out: str | Path, video_paths, step_paths=(), n: int = 2400, workers: int | None = None, tries: int = AVOID_TRIES,
+                        progress: bool = True, skip_steps=()) -> tuple[Path, list[dict]]:  # fmt: skip
+    """Ausweich-Übungen aus denselben Videobahnen wie der Fähigkeitsdatensatz; (Ordner, Ergebnisse je Szene ohne Aufzeichnung)."""
+    sources, steps = skill_sources(video_paths, step_paths, progress, skip_steps)
+    meta = {"kind": "ausweichen", "videos": [n_ for n_, _ in video_paths], "step_sources": [s.name for s in steps], "jitter": AVOID_JITTER,
+            **({"skip_steps": sorted(skip_steps)} if skip_steps else {})}  # fmt: skip
+    return build_jobs_dataset(out, sources, make_avoid_jobs(n, len(sources), tries=tries), workers, progress, meta)
 
 
 def _detour(rng, size: float) -> dict:
@@ -181,6 +200,8 @@ def _move_to_start(env, where: str, rng) -> dict:
         k = max(range(1, len(cubes)), key=lambda i: (round(cubes[i][3], 2), rng.random()))  # der oberste, sonst irgendeiner
         x, y, yaw, z = cubes[k]
         yaw = float(wrap(4 * yaw) / 4)  # an den Flächen, möglichst wenig gedreht
+        across = float(np.clip(rng.normal(0, RELEASE_ACROSS), -0.01, 0.01))
+        x, y, z = x + across * np.cos(yaw), y + across * np.sin(yaw), z + float(np.clip(rng.normal(*RELEASE_DZ), 0.0, 0.02))
     else:
         yaw = float(rng.uniform(-0.5, 0.5))
         for _ in range(500):
@@ -199,10 +220,27 @@ def _move_to_start(env, where: str, rng) -> dict:
     pre = waypoints_to_trajectory(p0, q0, 0.0, [(np.array([x, y, max(z + 0.12, 0.2)]), q, 0.0, 1.2), (np.array([x, y, z]), q, 0.0, 0.8)], env.dt, {})
     for a in [*pre.actions, *[pre.actions[-1]] * 4]:
         obs, *_ = env.step(a)
+    if where == "abgelegt":
+        obs = _let_go(env, pre.actions[-1])
     now = [np.array(_pose(env, i)) for i in range(len(cubes))]
     if max(float(np.linalg.norm(b[[0, 1, 3]] - a[[0, 1, 3]])) for a, b in zip(cubes, now)) > 0.005:
         raise RuntimeError("Anfangslage nicht erreichbar, ohne etwas zu verschieben")
     return obs
+
+
+def _let_go(env, action: np.ndarray) -> dict:
+    """Den Würfel zwischen den Fingern kurz fassen und loslassen, bis der Sequenzer weiterschalten würde (OPEN_WIDTH)."""
+    from vidlearn.learn.sequencer import OPEN_WIDTH
+
+    hold, free = np.array(action, float), np.array(action, float)
+    hold[7], free[7] = 1.0, 0.0
+    for _ in range(12):
+        obs, *_ = env.step(hold)
+    for _ in range(20):
+        obs, *_ = env.step(free)
+        if float(np.ravel(obs["gripper_width"])[0]) > OPEN_WIDTH:
+            return obs
+    raise RuntimeError("Greifer öffnet sich nicht")
 
 
 _K: dict = {}
@@ -287,7 +325,7 @@ def setup_scene(env, job: dict, rng) -> dict:
 def _setup_cubes(env, job: dict, rng) -> dict:
     """Szene nur mit Würfeln (bis v4)."""
     obs, _ = env.reset(seed=job["seed"])
-    if job["tower"]:  # Würfel 1 auf Würfel 2 (Ziel liegt dann auf Ebene 2)
+    if job["tower"] or job.get("stacked"):  # Würfel 1 auf Würfel 2 (tower: das Ziel liegt dann auf Ebene 2)
         cubes = {c: [*env.task.cube_xyz(env.data, i)[:2], 0.0] for i, c in enumerate(env.task.scene.cubes)}
         x2, y2 = cubes[SPEC_COLORS[2]][:2]
         cubes[SPEC_COLORS[1]] = [x2, y2, float(rng.uniform(-0.3, 0.3)), 3 * CUBE_HALF]
@@ -301,8 +339,8 @@ def _setup_cubes(env, job: dict, rng) -> dict:
             ang, dist = rng.uniform(-np.pi, np.pi), rng.uniform(*lo_hi)
             t = xy[anchor] + dist * np.array([np.cos(ang), np.sin(ang)])
             ok = (t >= WORKSPACE_LO - 0.03).all() and (t <= WORKSPACE_HI + 0.03).all()
-            if ok and all(np.linalg.norm(t - xy[j]) >= 0.08 for j in range(len(xy)) if j != anchor):
-                cubes = {c: [*xy[i], 0.0] for i, c in enumerate(env.task.scene.cubes)}
+            if ok and all(np.linalg.norm(t - xy[j]) >= 0.08 for j in range(len(xy)) if np.linalg.norm(xy[j] - xy[anchor]) > 0.02):
+                cubes = {c: _pose(env, i) if job.get("stacked") else [*xy[i], 0.0] for i, c in enumerate(env.task.scene.cubes)}
                 obs, _ = env.reset(seed=job["seed"], options={"cubes": cubes, "zones": [t.tolist()]})
                 break
         else:
@@ -317,32 +355,43 @@ def _kinit(sources) -> None:
     _K["sources"] = sources
 
 
+def _try(env, job: dict, src, variant, sigma: float = 0.0, rng=None) -> tuple[dict, bool]:
+    """Szene des Auftrags aufbauen und die Videobewegung (ggf. abgewandelt, ggf. verwackelt) ausführen: (Episode, etwas verschoben?)."""
+    setup_scene(env, job, np.random.default_rng(job["seed"] + 991))  # jedes Mal dieselbe Szene
+    p, q = env.task.cube_xyz(env.data, 0), env.data.qpos[env.task.cube_qadr["red"] + 3 : env.task.cube_qadr["red"] + 7].copy()
+    tr = transfer(src, p, q, env.task.step_target(env.data, 0), *env.tcp_pose(), env.dt, variant=variant)
+    others0 = np.array([env.task.cube_xyz(env.data, i) for i in range(1, len(env.task.scene.cubes))])
+    ep = record_episode(env, tr.traj.actions, tr.yaw, sigma, rng)
+    others1 = np.array([env.task.cube_xyz(env.data, i) for i in range(1, len(env.task.scene.cubes))])
+    return ep, bool(len(others0)) and float(np.abs(others1 - others0).max()) > MAX_DISTURB
+
+
 def _krun(job: dict) -> dict:
     src = _K["sources"][job["src"]]
     env = _env_for(job_desc(job))
-    rng_v = np.random.default_rng(job["seed"] + 4242)
-    first_disturbed = None
+    rng_v, rng_c = np.random.default_rng(job["seed"] + 4242), np.random.default_rng(job["seed"] + 77)
+    first_disturbed, shaky = None, 0
     tries = int(job.get("variants", VARIANTS))
     for attempt in range(tries):
         variant = None if attempt == 0 else _detour(rng_v, attempt / (tries - 1)) if job.get("start_at") else {"turn": float(rng_v.uniform(-TURN_MAX, TURN_MAX)),
                                              "lift": float(rng_v.uniform(0.0, LIFT_MAX))}  # fmt: skip
         try:
-            setup_scene(env, job, np.random.default_rng(job["seed"] + 991))  # jedes Mal dieselbe Szene
-            p, q = env.task.cube_xyz(env.data, 0), env.data.qpos[env.task.cube_qadr["red"] + 3 : env.task.cube_qadr["red"] + 7].copy()
-            place = env.task.step_target(env.data, 0)
-            tr = transfer(src, p, q, place, *env.tcp_pose(), env.dt, variant=variant)
-            others0 = np.array([env.task.cube_xyz(env.data, i) for i in range(1, len(env.task.scene.cubes))])
-            ep = record_episode(env, tr.traj.actions, tr.yaw)
-            others1 = np.array([env.task.cube_xyz(env.data, i) for i in range(1, len(env.task.scene.cubes))])
-            disturbed = bool(len(others0)) and float(np.abs(others1 - others0).max()) > MAX_DISTURB
+            ep, disturbed = _try(env, job, src, variant)
+            if first_disturbed is None:
+                first_disturbed = disturbed
+            good = ep["success"] and not disturbed
+            for _ in range(int(job.get("checks", 0)) if good else 0):  # gelingt der Weg auch leicht verwackelt?
+                ep_c, disturbed_c = _try(env, job, src, variant, AVOID_JITTER, rng_c)
+                if disturbed_c or not ep_c["success"]:
+                    good = False
+                    shaky += 1
+                    break
         except Exception as e:  # einzelne fehlerhafte Szene soll die Erzeugung nicht abbrechen
             return {"source": src.name, "seed": job["seed"], "success": False, "error": str(e), **job}
-        if first_disturbed is None:
-            first_disturbed = disturbed
-        if ep["success"] and not disturbed:
+        if good:
             break
-    out = {"source": src.name, "success": ep["success"] and not disturbed, "disturbed": disturbed,
-           "first_disturbed": bool(first_disturbed), "attempt": attempt, "variant": variant,
+    out = {"source": src.name, "success": good, "disturbed": disturbed,
+           "first_disturbed": bool(first_disturbed), "attempt": attempt, "shaky": shaky, "variant": variant,
            "steps": len(ep["target"]), **job}  # fmt: skip
     if out["success"]:
         out.update(obs=ep["obs"], target=ep["target"])
@@ -387,7 +436,7 @@ def job_kind(job: dict) -> str:
     """Art eines Auftrags (für Statistiken): auf Würfel, auf Turm, neben Würfel, Zielscheibe, kurzer Versatz, Unterlagen."""
     if job.get("start_at"):
         start = {"abgelegt": "Start am abgelegten Würfel", "tief": "Start dicht über dem Tisch", "rand": "Start am Rand"}[job["start_at"]]
-        return start + (", Würfel im Weg" if job.get("in_the_way") else "")
+        return start + (", Würfel im Weg" if job.get("in_the_way") else ", Stapel" if job["tower"] or job.get("stacked") else "")
     if job.get("plat_kind"):
         return {"auf": "auf Unterlage", "turm": "auf Würfel auf Unterlage", "zone": "Zielscheibe, Unterlage daneben",
                 "near": "neben Würfel, Unterlage daneben"}[job["plat_kind"]]  # fmt: skip

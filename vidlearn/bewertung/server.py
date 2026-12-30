@@ -1,4 +1,4 @@
-"""Kleiner Webserver der Prüfoberfläche – nur Standardbibliothek, nur auf diesem Rechner (127.0.0.1) erreichbar."""
+"""Kleiner Webserver der Oberfläche – nur Standardbibliothek, nur auf diesem Rechner (127.0.0.1) erreichbar."""
 from __future__ import annotations
 
 import json
@@ -107,7 +107,7 @@ class Jobs:
 
 def clip_row(c: S.Clip) -> dict:
     r = S.load_rating(c)
-    state = "geprüft" if r and r["fertig"] else ("angefangen" if r else ("zu prüfen" if S.result_stem(c) else "nicht ausgewertet"))
+    state = "fertig" if r and r["fertig"] else ("angefangen" if r else ("ausgewertet" if S.result_stem(c) else "neu"))
     return {"key": c.key, "gruppe": c.group, "name": c.name, "stand": state}
 
 
@@ -121,15 +121,17 @@ def overview(clips: dict[str, S.Clip]) -> dict:
 
     m = apply.latest_model()
     return {"clips": [clip_row(c) for c in clips.values()], "gruppen": {k: v[0] for k, v in S.GROUPS.items()}, "gesperrt": len(S.locked_clips()),
-            "fehler": total, "geprueft": len(done), "lernbar": sum(c.group not in S.ANNOTATED for c, _ in done),
-            "modell": m.name if m else None, "kandidat": apply.candidate()}  # fmt: skip
+            "fehler": total, "geprueft": len(done), "lernbar": sum(S.learnable(c) for c, _ in done),
+            "namen": S.known_names(), "modell": m.name if m else None, "kandidat": apply.candidate()}  # fmt: skip
 
 
 def detail(c: S.Clip) -> dict:
     stem = S.result_stem(c)
     cmp = None if stem is None else stem.with_name(f"{stem.name}_compare.mp4")
-    return {"key": c.key, "name": c.name, "gruppe": c.group, "erkannt": S.detected(c), "annotation": S.annotated(c), "korrektur": S.load_rating(c),
-            "kaesten": S.boxes(c), "vergleich": bool(cmp and cmp.exists())}  # fmt: skip
+    table = S.table_file(c.group)
+    return {"key": c.key, "name": c.name, "gruppe": c.group, "tabelle": f"{table.parent.name}/{table.name}" if table else None,
+            "erkannt": S.detected(c), "annotation": S.annotated(c), "korrektur": S.load_rating(c), "kaesten": S.boxes(c),
+            "vergleich": bool(cmp and cmp.exists())}  # fmt: skip
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -215,6 +217,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(overview(S.list_clips()))
         elif url.path == "/api/clip":
             self._json(detail(self._clip(q["key"])))
+        elif url.path == "/api/schnitte":
+            self._json({"schnitte": S.cuts(self._clip(q["key"]))})
         elif url.path == "/api/auftraege":
             self._json(self.jobs.view())
         elif url.path == "/video":
@@ -245,12 +249,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/korrektur":
             self._json(S.save_rating(self._clip(data["key"]), data))
         elif path == "/api/auswerten":
-            c = self._clip(data["key"])
-            out = S.OUT / f"{c.group}_{c.name}.npz"
-            out.parent.mkdir(parents=True, exist_ok=True)
-            self._json(self.jobs.add("auswerten", f"{c.name} auswerten", [sys.executable, "scripts/video_to_trajectory.py", str(c.video), "--compare",
-                                                                          "--out", str(out)], c.key))  # fmt: skip
+            self._json(self._analyse(self._clip(data["key"])))
         elif path == "/api/lernen":
+            for c, _ in S.finished():  # von Hand annotierte Videos hat die Maschine noch nie gesehen: erst ansehen, dann lernen
+                if S.learnable(c) and not S.looked_at(c):
+                    self._analyse(c)
             self._json(self.jobs.add("lernen", "Aus Korrekturen lernen", [sys.executable, "scripts/train_understanding.py", "modell", "--korrekturen"]))
         elif path == "/api/uebernehmen":
             from vidlearn.understand import apply
@@ -261,6 +264,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         else:
             raise KeyError(path)
+
+    def _analyse(self, c: S.Clip) -> dict:
+        out = S.OUT / f"{c.group}_{c.name}.npz"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, "scripts/video_to_trajectory.py", str(c.video), "--compare", "--out", str(out)]
+        return self.jobs.add("auswerten", f"{c.name} auswerten", cmd, c.key)
 
     def _upload(self, length: int) -> None:
         name = Path(unquote(self.headers.get("X-Dateiname") or "")).name
@@ -292,6 +301,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(port: int = 8765, jobs: Jobs | None = None) -> ThreadingHTTPServer:
     """Server anlegen (ohne zu starten); Port 0 = irgendein freier."""
+    for g in S.GROUPS:  # war eine Tabelle beim letzten Mal in Excel geöffnet, wird sie jetzt nachgezogen
+        S.write_table(g)
     handler = type("SeitenHandler", (Handler,), {"jobs": jobs or Jobs()})
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.daemon_threads = True

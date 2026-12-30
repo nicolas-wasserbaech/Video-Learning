@@ -1,6 +1,8 @@
 """Prüfoberfläche: gesperrte Testclips, Korrekturen, Webserver und das Lernen daraus. Alles in eigenen Ordnern, ohne GPU."""
 import json
 import pickle
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -47,7 +49,7 @@ def test_test_half_is_never_listed(home):
 def test_corrections_are_checked_and_sorted():
     d = store.clean({"schritte": [{**STEP, "t_grasp": 8, "t_release": 9, "ziel": "frei"}, STEP], "fertig": 1, "fremd": "x"})
     assert [s["t_grasp"] for s in d["schritte"]] == [2, 8] and d["schritte"][1]["bezug"] == "" and d["fertig"] is True and "fremd" not in d
-    for bad in ({**STEP, "t_release": 1.0}, {**STEP, "t_release": None}, {**STEP, "t_grasp": float("nan")},
+    for bad in ({**STEP, "t_release": 1.0}, {**STEP, "t_grasp": None, "t_release": None}, {**STEP, "t_grasp": float("nan")},
                 {**STEP, "greifpunkt": {"x": 1.5, "y": 0.5, "t": 1}}):  # fmt: skip
         with pytest.raises(ValueError):
             store.clean({"schritte": [bad]})
@@ -62,6 +64,103 @@ def test_mistakes_compare_correction_with_first_detection(home, monkeypatch):
                                  "falsches Ziel": 1}  # fmt: skip
     monkeypatch.setattr(store, "detected", lambda clip: {"schritte": [], "stand": ""})  # später neu ausgewertet
     assert store.save_rating(c, {"schritte": [STEP], "fertig": True})["erkannt"] == seen
+
+
+# ------------------------------------------------------------------------------------------------ Neue Videos annotieren
+def test_a_video_is_finished_only_without_gaps():
+    """Beim Mitschreiben darf noch etwas fehlen, im fertigen Clip nicht. Was im Video nicht zu sehen ist, zählt nicht als Lücke."""
+    open_step = {"t_grasp": 7.0, "t_release": None, "gegenstand": "", "ziel": "auf", "bezug": ""}
+    d = store.clean({"schritte": [open_step, STEP]})
+    assert [s["t_grasp"] for s in d["schritte"]] == [2, 7] and store.gaps(d["schritte"]) == ["Schritt 2: Loslassen fehlt", "Schritt 2: Gegenstand fehlt"]
+    for bad in ([open_step], [], [{**STEP, "bezug": ""}], [{**STEP, "dazu": {"ziel": "neben", "bezug": ""}}]):
+        with pytest.raises(ValueError, match="Noch nicht vollständig"):
+            store.clean({"schritte": bad, "fertig": True})
+    d = store.clean({"schritte": [{**open_step, "gegenstand": "Dose", "unsichtbar": ["t_release", "t_grasp"]}], "fertig": True, "schnitte": [9.0, 3.333, 3.334, 0]})
+    assert d["schritte"][0]["unsichtbar"] == ["t_release"] and d["schnitte"] == [3.33, 9.0]
+
+
+def _table(home):
+    from vidlearn.video.evaluation import load_annotations
+
+    return load_annotations(home / "Bewertungs_Videos" / "Annotations.xml")
+
+
+@pytest.fixture
+def new(home):
+    folder = home / "Bewertungs_Videos"
+    folder.mkdir()
+    for n in ("clip_10", "clip_2"):
+        (folder / f"{n}.mp4").write_bytes(n.encode())
+    return {n: store.list_clips()[f"neu:{n}"] for n in ("clip_2", "clip_10")}
+
+
+def test_finished_videos_are_written_as_an_annotation_table(home, new):
+    """Die Tabelle neben den Videos liest load_annotations wie die von Hand gepflegten – mit Schnitten, zwei Lagen und nicht sichtbaren Zeiten."""
+    both = {**STEP, "dazu": {"ziel": "neben", "bezug": "Tasse, blau"}}
+    cut = {"t_grasp": 61.5, "t_release": None, "unsichtbar": ["t_release"], "gegenstand": "Glas/Becher", "ziel": "frei", "bezug": ""}
+    rating = {"schritte": [both, cut], "schnitte": [6.0], "notiz": "Kamera\nwackelt & kippt", "fertig": False}
+    assert store.save_rating(new["clip_10"], rating)["hinweis"] is None and not (home / "Bewertungs_Videos" / "Annotations.xml").exists()
+    store.save_rating(new["clip_10"], {**rating, "fertig": True})
+    store.save_rating(new["clip_2"], {"schritte": [STEP], "fertig": True})
+    d = _table(home)
+    assert list(d) == ["clip_2", "clip_10"] and d["clip_2"].cuts is None
+    a = d["clip_10"]
+    assert [(s.grasp, s.release, s.label, s.goal or "") for s in a.steps] == [(2.0, 5.0, "Dose", "auf Dose, neben Tasse blau"), (61.5, None, "Glas Becher", "")]
+    assert (a.cuts, a.remark) == (1, "Kamera wackelt & kippt")
+    store.save_rating(new["clip_2"], {"schritte": [STEP], "fertig": False})  # wieder geöffnet
+    assert list(_table(home)) == ["clip_10"] and not list((home / "Bewertungs_Videos").glob("Annotations_vorher_*"))
+
+
+def test_table_keeps_what_was_added_in_excel(home, new, monkeypatch):
+    from vidlearn.video.evaluation import Annotation, AnnStep, annotation_table
+
+    f = home / "Bewertungs_Videos" / "Annotations.xml"
+    store.save_rating(new["clip_2"], {"schritte": [STEP], "fertig": True})
+    steps = [AnnStep(1.0, 2.0, "frei", "Stift")]
+    by_hand = annotation_table([*_table(home).values(), Annotation("von_hand", 1.0, 2.0, "Stift", "frei", steps, 0, None)])
+    f.write_text(by_hand, encoding="utf-8")
+    store.save_rating(new["clip_10"], {"schritte": [STEP], "fertig": True})
+    assert set(_table(home)) == {"clip_2", "clip_10", "von_hand"}
+    (old,) = f.parent.glob("Annotations_vorher_*.xml")
+    assert old.read_text(encoding="utf-8") == by_hand
+    replace = Path.replace
+
+    def locked(a, b):
+        if Path(b) == f:
+            raise PermissionError
+        return replace(a, b)
+
+    monkeypatch.setattr(Path, "replace", locked)
+    r = store.save_rating(new["clip_2"], {"schritte": [{**STEP, "t_release": 6.0}], "fertig": True})
+    assert "Excel" in r["hinweis"] and store.load_rating(new["clip_2"])["schritte"][0]["t_release"] == 6.0  # nichts geht verloren
+
+
+def test_tables_of_the_user_are_only_read(home, monkeypatch):
+    own = home / "YouTube_Videos" / "Annotations_dev.xml"
+    from vidlearn.video.evaluation import Annotation, AnnStep, annotation_table
+
+    steps = [AnnStep(1.0, None, "", "Dose"), AnnStep(3.0, 4.0, "in Korb, neben Tasse", "Dose")]
+    own.write_text(annotation_table([Annotation("Y1", 1.0, None, "Dose", "", steps, 0, None)]), encoding="utf-8")
+    monkeypatch.setattr(store, "ANNOTATED", {"yt": own})
+    before, c = own.read_bytes(), store.list_clips()["yt:Y1"]
+    a, b = store.annotated(c)
+    assert (a["t_release"], a["unsichtbar"]) == (None, ["t_release"]) and (b["ziel"], b["bezug"], b["dazu"]) == ("auf", "Korb", {"ziel": "neben", "bezug": "Tasse"})
+    store.save_rating(c, {"schritte": [STEP], "fertig": True})
+    assert own.read_bytes() == before and not (own.parent / "Annotations.xml").exists() and store.known_names()[0] == "Dose"
+    assert not store.learnable(c)
+
+
+def test_nothing_from_the_page_can_end_up_in_a_commit():
+    """Videos, Eingaben, Auswertungen und Tabellen der Oberfläche sind privat: Git ignoriert jeden Ort, an den sie schreibt."""
+    root = store.ROOT
+    if not (root / ".git").exists() or shutil.which("git") is None:
+        pytest.skip("kein Git")
+    files = [store.HOME / "neu_x.json", store.OUT / "neu_x_compare.mp4", store.HOME / "tabellen" / "neu.txt", server.LOGS / "x.log"]
+    files += [folder / f"x{s}" for _, folder, _ in store.GROUPS.values() for x in store.SUFFIXES for s in (x, x.upper())]
+    files += [t.with_name(n) for t in filter(None, map(store.table_file, store.GROUPS)) for n in (t.name, "Annotations_vorher_1.xml", f".{t.name}.teil")]
+    names = [str(f.relative_to(root)).replace("\\", "/") for f in files]
+    r = subprocess.run(["git", "check-ignore", "--no-index", "--stdin", "-z"], input="\0".join(names).encode(), capture_output=True, cwd=root)
+    assert set(names) - set(r.stdout.decode().split("\0")) == set()
 
 
 # ------------------------------------------------------------------------------------------------ Webserver
@@ -95,6 +194,23 @@ def test_server_answers_only_its_own_page(web, home):
     assert (d["geprueft"], d["lernbar"], d["gesperrt"]) == (1, 1, 1) and "geheim" not in json.dumps(d)
     assert web("/api/clip?key=yt:Y2_geheim")[0] == 404 and web("/video?key=yt:Y2_geheim")[0] == 404
     assert web("/video?key=../../teilung")[0] == 404
+
+
+def test_annotating_a_new_video_needs_no_evaluation(web, home, monkeypatch):
+    """Von Hand annotierte Videos hat die Maschine noch nie gesehen: "Daraus lernen" lässt sie vorher ansehen."""
+    monkeypatch.setattr(store, "_scenes", lambda video, mtime: (4.5,))
+    web("/api/hochladen", b"neu", X_Bewertung="1", X_Dateiname="kueche.mp4")
+    d = json.loads(web("/api/clip?key=neu:kueche")[1])
+    assert d["erkannt"] is d["annotation"] is d["korrektur"] is None and d["tabelle"] == "Bewertungs_Videos/Annotations.xml"
+    assert json.loads(web("/api/schnitte?key=neu:kueche")[1]) == {"schnitte": [4.5]}
+    assert web("/api/korrektur", {"key": "neu:kueche", "schritte": [{**STEP, "gegenstand": ""}], "fertig": True}, X_Bewertung="1")[0] == 400
+    r = json.loads(web("/api/korrektur", {"key": "neu:kueche", "schritte": [STEP], "schnitte": [4.5], "fertig": True}, X_Bewertung="1")[1])
+    assert r["erkannt"] is None and r["hinweis"] is None and list(_table(home)) == ["kueche"]
+    d = json.loads(web("/api/clips")[1])
+    assert [c["stand"] for c in d["clips"] if c["gruppe"] == "neu"] == ["fertig"] and d["fehler"] == {} and d["lernbar"] == 1
+    asked = []
+    monkeypatch.setattr(web.jobs, "add", lambda kind, title, cmd, clip=None: asked.append((kind, clip)) or {})
+    assert web("/api/lernen", {}, X_Bewertung="1")[0] == 200 and asked == [("auswerten", "neu:kueche"), ("lernen", None)]
 
 
 def test_video_can_be_read_in_parts(web):
@@ -160,7 +276,8 @@ def test_checked_video_becomes_training_clip(home, monkeypatch):
     assert y[(t > 2.1) & (t < 4.9)].all() and not y[(t < 1.9) | (t > 5.1)].any() and x["feat"]["C"][:, 3].sum() == 2
     assert all(A.view(x, a)["feat"]["H"].shape[0] == len(t) for a in U.WHO)
     known = {("reserve", "R1"): 1, ("neu", "kueche"): 2}  # und später gilt für ihn die ungesehene Vorhersage
-    assert U.known_clip(c.video, known) == 1 and U.known_clip(home / "Bewertungs_Videos" / "kueche_2.mp4", known) is None
+    assert U.known_key(c.video, known) == ("reserve", "R1") and U.known_key(home / "Bewertungs_Videos" / "kueche_2.mp4", known) is None
+    assert x["goals"] == [{"on"}]  # aus dem berichtigten Ziel lernt die Relation
 
 
 def test_every_correction_gets_its_own_nets():

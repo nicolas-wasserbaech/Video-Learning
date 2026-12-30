@@ -277,6 +277,58 @@ def load_annotations(path: str | Path) -> dict[str, Annotation]:
     return out
 
 
+HEADER = ("Video", "Aufnahme 1.Lauf / 2. Lauf / 3. Lauf", "Ablage 1. Lauf / 2. Lauf / 3. Lauf", "Label", "Ziel 1 / Ziel 2 / Ziel 3",
+          "Schnitt / Perspektivwechsel", "Besonderheiten")  # fmt: skip
+WIDTHS = (160, 289, 252, 160, 420, 140, 300)
+_WORKBOOK = """<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal"><Alignment ss:Vertical="Bottom"/></Style>
+  <Style ss:ID="text"><NumberFormat ss:Format="@"/></Style>
+  <Style ss:ID="kopf"><Font ss:Bold="1"/></Style>
+ </Styles>
+ <Worksheet ss:Name="Tabelle1">
+  <Table>
+%s
+  </Table>
+ </Worksheet>
+</Workbook>
+"""
+
+
+def format_time(t: float | None) -> str:
+    """Gegenstück zu parse_time: 4.04 → '00:04.04', None → ''."""
+    if t is None:
+        return ""
+    c = int(round(float(t) * 100))
+    return f"{c // 6000:02d}:{c // 100 % 60:02d}.{c % 100:02d}"
+
+
+def annotation_table(anns) -> str:
+    """Annotationen als Excel-Tabelle (XML-Kalkulationstabelle 2003), dasselbe Format wie die von Hand gepflegten: load_annotations liest sie
+    unverändert zurück. "/" trennt Schritte und kann deshalb in keinem Namen stehen."""
+    from xml.sax.saxutils import escape
+
+    def one(text) -> str:
+        return " ".join(str(text or "").replace("/", " ").split())
+
+    def cell(value, style: str) -> str:
+        kind = "Number" if isinstance(value, int) else "String"
+        return f'    <Cell ss:StyleID="{style}"><Data ss:Type="{kind}">{escape(str(value))}</Data></Cell>'
+
+    rows = [[*HEADER]]
+    for a in anns:
+        labels = [one(s.label or a.prompt) for s in a.steps]
+        rows.append([a.name, " / ".join(format_time(s.grasp) for s in a.steps), " / ".join(format_time(s.release) for s in a.steps),
+                     labels[0] if len(set(labels)) == 1 else " / ".join(labels), " / ".join(one(s.goal) for s in a.steps),
+                     "" if a.cuts is None else int(a.cuts), " ".join(str(a.remark or "").split())])  # fmt: skip
+    out = [f'   <Column ss:StyleID="text" ss:AutoFitWidth="0" ss:Width="{w}"/>' for w in WIDTHS]
+    for i, r in enumerate(rows):
+        out += ["   <Row>", *(cell(v, "text" if i else "kopf") for v in r), "   </Row>"]
+    return _WORKBOOK % "\n".join(out)
+
+
 @dataclass
 class EvalRow:
     name: str

@@ -132,6 +132,9 @@ def main() -> int:
     ap.add_argument("--verstehen", choices=["regeln", "netz"], default="netz",
                     help="wer entscheidet, wann gegriffen und abgelegt wird: netz (Standard) = zwei unabhängige Modelle sehen das Video "
                          "an, gelernte Auswertung (docs/README_ausfuehrlich_de.md); regeln = feste Regeln, auch wenn ein Modell fehlt")
+    ap.add_argument("--relation", choices=["regeln", "netz"], default="netz",
+                   help="wer entscheidet, ob auf etwas oder daneben abgelegt wird: netz (Standard) = das Video-Modell mit gelernter Auswertung "
+                        "(nur mit --verstehen netz); regeln = Lage der Kästen im Bild")
     ap.add_argument("--kamerabewegung", action=argparse.BooleanOptionalAction, default=True,
                    help="Schwenk und Zoom der Kamera herausrechnen (nur mit --verstehen netz); --no-kamerabewegung = aus")
     ap.add_argument("--bestand", action=argparse.BooleanOptionalAction, default=True,
@@ -176,7 +179,7 @@ def main() -> int:
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
                                static_objects=args.static_objects, zustandswechsel=args.zustandswechsel,
                                ortswechsel=args.ortswechsel, oeffnen=args.oeffnen, verstehen=args.verstehen,
-                               drehbuch=args.drehbuch, kamerabewegung=args.kamerabewegung, bestand=args.bestand)
+                               drehbuch=args.drehbuch, relation=args.relation, kamerabewegung=args.kamerabewegung, bestand=args.bestand)
         jobs.append((name, anns[name], video, args.out, opts, args.verbose))
 
     rows: list[EvalRow] = []

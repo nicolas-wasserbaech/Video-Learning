@@ -15,6 +15,7 @@
   python scripts/train_understanding.py modell    # Netze für die Pipeline (--verstehen netz) → data/models/verstehen_<Stempel>/
   python scripts/train_understanding.py modell --korrekturen   # auch aus den geprüften Videos (scripts/bewerten.py) → data/models/kandidat_<Stempel>/
   python scripts/train_understanding.py modell --nur-dekodierung   # gleiche Netze, nur die Dekodier-Werte neu (Minuten, ohne GPU)
+  python scripts/train_understanding.py modell --nur-relation   # nur "auf oder nicht auf" neu lernen (Sekunden, ohne GPU)
   python scripts/train_understanding.py merkmale --youtube     # unannotierte YouTube-Clips (Entwicklung + Reserve)
 
 Merkmale kommen aus den vorhandenen Zwischenspeichern (Handspur, Erkennungen, Einstellungen) der Standardordner
@@ -168,6 +169,8 @@ def main():
     ap.add_argument("--dauern", default="5,15", help="agenten: Trainingsdauern, aus denen je Agent auf den eigenen Clips gewählt wird")
     ap.add_argument("--nur-dekodierung", action="store_true",
                     help="modell: Netze des neuesten Modells behalten, nur die Dekodier-Werte neu bestimmen")
+    ap.add_argument("--nur-relation", action="store_true",
+                    help="modell: nur die Beispiele für 'auf oder nicht auf' (understand/relation.py) im neuesten Modell erneuern (Sekunden)")
     ap.add_argument("--korrekturen", action="store_true",
                     help="modell: auch aus den in scripts/bewerten.py geprüften Videos lernen; das Ergebnis muss dort erst übernommen werden")
     args = ap.parse_args()
@@ -211,7 +214,10 @@ def main():
     elif args.schritt == "modell":
         from vidlearn.understand import apply
 
-        apply.renew_decoding() if args.nur_dekodierung else apply.train_final(rated=args.korrekturen)
+        if args.nur_relation:
+            apply.renew_relation()
+        else:
+            apply.renew_decoding() if args.nur_dekodierung else apply.train_final(rated=args.korrekturen)
     elif args.schritt in ("lehrer", "beobachter", "sicherheit"):
         from vidlearn.understand import inputs, observers
 

@@ -9,6 +9,7 @@ es war, bestimmt danach die Objektverfolgung (video/step_carries.py).
   netze.pt        Netze beider Agenten, gelernt auf allen annotierten Clips (eigene + YouTube-Entwicklung) – für neue Videos
   ungesehen.pkl   für jeden dieser Clips die Vorhersage von Netzen, die ihn *nicht* kennen (agents.splits, Prüfung "anwendung").
                   `understand` nimmt bei bekannten Clips immer diese: Sonst mäße man auswendig Gelerntes.
+  relation.pkl    Beispiele, aus denen relation.py lernt, ob *auf* etwas abgelegt wurde (`placed_on`; ein bekannter Clip lernt nie aus sich)
 Die Dekodier-Werte sind nach gefundenen Schritten gewählt, damit kurze Pausen Pausen bleiben (train.choose_by_steps, 26.12.).
 Aus den Korrekturen der Prüfoberfläche (scripts/bewerten.py) lernt `train_final(rated=True)`: Die geprüften Videos kommen als Trainingsclips
 hinzu, das Ergebnis liegt erst als data/models/kandidat_<Stempel>/ daneben, samt Vergleich mit dem heutigen Netz (`compare`). Eingesetzt wird
@@ -26,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from vidlearn.paths import DATA_DIR
-from vidlearn.understand import action
+from vidlearn.understand import action, relation
 from vidlearn.understand import agents as A
 from vidlearn.understand.features import CTX_NAMES, OBJ_NAMES, K, time_grid
 
@@ -123,6 +124,7 @@ def _save_model(nets: dict, clips: dict[str, dict], epochs: int, reps: int, chec
     out = MODELS / f"{kind}_{time.strftime('%Y%m%d_%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     pickle.dump(un, open(out / "ungesehen.pkl", "wb"))
+    _save_relation(out, clips, un)
     torch.save({"nets": nets, "params": params, "size": "standard"}, out / "netze.pt")
     info = {"agenten": WHO, "epochen": epochs, "wiederholungen": reps, "clips": [f"{c['set']}/{c['stem']}" for c in clips.values()],
             "params": params, **info}  # fmt: skip
@@ -131,10 +133,16 @@ def _save_model(nets: dict, clips: dict[str, dict], epochs: int, reps: int, chec
     return out
 
 
-def renew_decoding() -> Path:
-    """Neues Modell mit denselben Netzen wie das neueste, nur die Dekodier-Werte neu bestimmt (ohne Training, ohne GPU)."""
-    import torch
+def _save_relation(out: Path, clips: dict[str, dict], un: dict) -> None:
+    found = {k: [[s["t_grasp"], s["t_release"]] for s in decide_steps(e["t"], e["p"], e["params"])] for k, e in un.items()}
+    table = relation.collect(list(clips.values()), found)
+    pickle.dump(table, open(out / relation.FILE, "wb"))
+    n = len(relation.SHIFTS)
+    print(f"Relation: {len(table['y']) // n} Schritte, davon {int((table['y'] == 2).sum()) // n} 'auf'")
 
+
+def _known_model() -> tuple[Path, dict, dict[str, dict], list[dict]]:
+    """Neuestes Modell, seine info.json, die Clips, aus denen es lernte, und die geprüften darunter."""
     from vidlearn.understand.train import _load
     from vidlearn.understand.unseen import load_youtube
 
@@ -145,7 +153,22 @@ def renew_decoding() -> Path:
     rated = [c for c in _rated_clips() if f"{c['set']}/{c['stem']}" in info["clips"]]
     clips = {c["key"]: c for c in _load("ohne") + load_youtube() + rated}
     if sorted(info["clips"]) != sorted(f"{c['set']}/{c['stem']}" for c in clips.values()):
-        raise SystemExit("Die annotierten Clips haben sich geändert – das Modell muss neu gelernt werden (modell ohne --nur-dekodierung)")
+        raise SystemExit("Die annotierten Clips haben sich geändert – das Modell muss neu gelernt werden (modell ohne weitere Angaben)")
+    return old, info, clips, rated
+
+
+def renew_relation() -> Path:
+    """Die Beispiele der gelernten Relation (relation.py) im neuesten Modell anlegen oder erneuern (Sekunden, ohne GPU)."""
+    model, _, clips, _ = _known_model()
+    _save_relation(model, clips, pickle.load(open(model / "ungesehen.pkl", "rb")))
+    return model
+
+
+def renew_decoding() -> Path:
+    """Neues Modell mit denselben Netzen wie das neueste, nur die Dekodier-Werte neu bestimmt (ohne Training, ohne GPU)."""
+    import torch
+
+    old, info, clips, rated = _known_model()
     nets = torch.load(old / "netze.pt", map_location="cpu", weights_only=False)["nets"]  # eigene Datei
     check = _check(rated)
     if not all(A.agent_file(check, a, False, info["epochen"], r).exists() for a in WHO for r in range(info["wiederholungen"])):
@@ -313,19 +336,33 @@ def predict_new(clip: dict, model: Path) -> tuple[dict[str, np.ndarray], dict]:
     return p, d["params"]
 
 
-def known_clip(video: Path, known: dict) -> dict | None:
-    """Eintrag eines Clips, mit dem gelernt wurde (Dateiname darf einen Zusatz haben, z. B. "_mehrstufig")."""
+def known_key(video: Path, known) -> tuple[str, str] | None:
+    """(Set, Clip) eines Clips, mit dem gelernt wurde (Dateiname darf einen Zusatz haben, z. B. "_mehrstufig")."""
     sset, name = SETS.get(video.resolve().parent.name), video.stem
     hits = [k for k in known if k[0] == sset and (name == k[1] or (sset not in RATED and name.startswith(k[1] + "_")))]
-    return known[max(hits, key=lambda k: len(k[1]))] if hits else None  # längster Name (Video_1_Figure statt Video_1)
+    return max(hits, key=lambda k: len(k[1])) if hits else None  # längster Name (Video_1_Figure statt Video_1)
+
+
+def placed_on(video: str | Path, t: np.ndarray, cache: Path, times: list[float], model: Path | None = None) -> list[bool] | None:
+    """Je Ablegezeit: *auf* etwas abgelegt (relation.py)? None = das Modell hat dazu nichts gelernt, dann entscheiden die Regeln über Kästen
+    im Bild. Ein bekannter Clip wird ohne sich selbst und seinesgleichen beurteilt."""
+    video, model = Path(video), model or latest_model()
+    if model is None or not (model / relation.FILE).exists():
+        return None
+    key = known_key(video, pickle.load(open(model / "ungesehen.pkl", "rb")))
+    seen = action.load_looks(*key) if key else None
+    seen = seen or looks(video, float(t[0]), float(t[-1]), cache)["handlung"]  # (neues Video: schon beim Verstehen angesehen)
+    return relation.placed_on(pickle.load(open(model / relation.FILE, "rb")), seen, times, relation.family(*key) if key else None)
 
 
 def understand(video: str | Path, t: np.ndarray, ranges, cache: Path, model: Path | None = None) -> dict:
     """Schritte eines Videos: {"steps" (decide_steps), "quelle": "ungesehen" | "modell", "model"}. t/ranges: Zeitachse der Handspur
     und Einstellungen der Pipeline."""
     video, model = Path(video), model or latest_model()
-    e = known_clip(video, pickle.load(open(model / "ungesehen.pkl", "rb")))
-    if e is not None:
+    known = pickle.load(open(model / "ungesehen.pkl", "rb"))
+    key = known_key(video, known)
+    if key is not None:
+        e = known[key]
         tt, p, params, src = e["t"], e["p"], e["params"], "ungesehen"
     else:
         c = new_clip(t, ranges, looks(video, float(t[0]), float(t[-1]), cache))

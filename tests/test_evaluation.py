@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from vidlearn.video.evaluation import EvalRow, format_markdown, load_annotations, parse_time, summarize
+from vidlearn.video.evaluation import EvalRow, annotation_table, format_markdown, format_time, load_annotations, parse_time, summarize
 from vidlearn.video.interaction import contact_grasp_time, contact_release_time, hand_opening_time, motion_onset
 
 SPREADSHEET = """<?xml version="1.0"?>
@@ -39,6 +39,16 @@ def test_load_spreadsheet_xml_and_csv(tmp_path):
     csv.write_text("Video;Aufnahme;Ablage;Prompt\nTasse;00:01.5;00:03.0;mug,cup\n", encoding="utf-8")
     a = load_annotations(csv)["Tasse"]
     assert (a.grasp, a.release, a.prompt) == (1.5, 3.0, "mug,cup")
+
+
+def test_written_table_reads_back_the_same(tmp_path):
+    """Was die Oberfläche schreibt, ist dasselbe Format wie die von Hand gepflegte Tabelle."""
+    a, b = tmp_path / "a.xml", tmp_path / "b.xml"
+    a.write_text(SPREADSHEET, encoding="utf-8")
+    first = load_annotations(a)
+    b.write_text(annotation_table(first.values()), encoding="utf-8")
+    assert load_annotations(b) == first
+    assert [parse_time(format_time(t)) for t in (0.0, 4.04, 59.999, 61.5, 754.3)] == [0.0, 4.04, 60.0, 61.5, 754.3] and format_time(None) == ""
 
 
 def test_summary_and_report():

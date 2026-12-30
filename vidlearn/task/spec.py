@@ -181,7 +181,14 @@ def _rests_on(box, obj_box) -> bool:
     return inside and np.sqrt(box[2] * box[3]) <= SUPPORT_MAX_REL * np.sqrt(obj_box[2] * obj_box[3])
 
 
-def choose_reference(obj_box, detections: list[list], max_size: float, raised: bool | None = None,
+def _below(box, obj_box) -> bool:
+    """Liegt `box` im Bild wenigstens teilweise unter dem Objekt? Genügt als Unterlage, wenn das Video-Modell "darauf abgelegt" sah."""
+    overlap = min(obj_box[0] + obj_box[2], box[0] + box[2]) - max(obj_box[0], box[0])
+    bottom = obj_box[1] + obj_box[3]
+    return overlap >= 0.3 * min(obj_box[2], box[2]) and box[1] <= bottom + 0.3 * obj_box[3] and box[1] + box[3] >= bottom
+
+
+def choose_reference(obj_box, detections: list[list], max_size: float, on: bool | None = None,
                      exclude_labels=(), max_dim: float | None = None, twins: bool = False) -> dict | None:  # fmt: skip
     """Bezugsobjekt aus Kontext-Erkennungen mehrerer Frames wählen.
 
@@ -191,9 +198,9 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
     SUPPORT_MAX_REL × Objektgröße gilt. Gruppiert über die Frames (IoU); gibt es eine Unterlage, wird sie gewählt und
     die Relation ist "auf", sonst die am häufigsten gesehene Gruppe mit der kleinsten Lücke zum Objekt (höchstens
     REF_MAX_GAP Objektgrößen). Andere Rangfolgen (Lücke, Score, Mittenabstand) änderten offline nichts (04.12.).
-    raised: Ablegehöhe aus der Handbahn – False (auf Tischhöhe): keine Unterlage, "auf" ausgeschlossen (in
-    Schrägsicht sieht *dahinter* oft wie *darauf* aus); True/None: Bildgeometrie (die Pipeline übergibt None – die
-    Ablegehöhe ist Rauschen). exclude_labels: Begriffe des bewegten Objekts selbst (dessen Erkennung unter einem
+    on: Urteil des Video-Modells (understand/relation.py) – False: nicht auf etwas abgelegt, also keine Unterlage und nie "auf" (in
+    Schrägsicht sieht *dahinter* oft wie *darauf* aus); True: gesucht ist, worauf es liegt – auch eine größere Unterlage bzw. ein Kasten
+    teilweise darunter, sonst None; None (kein Urteil): Bildgeometrie. exclude_labels: Begriffe des bewegten Objekts selbst (dessen Erkennung unter einem
     dieser Namen ist kein Bezug). twins: ein gleichnamiger Gegenstand *daneben* ist doch ein Bezug (Dose neben Dose); nur als
     Unterlage bleibt er ausgeschlossen, dort ist es meist eine zu große Box des Objekts selbst."""
     exclude = {str(x).strip().lower() for x in exclude_labels}
@@ -207,7 +214,7 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
                 continue  # das bewegte Objekt selbst
             size = float(np.sqrt(box[2] * box[3]))
             c = np.array([box[0] + box[2] / 2, box[1] + box[3] / 2])
-            support = raised is not False and not own and _rests_on(box, obj_box)
+            support = on is not False and not own and (_supports if on else _rests_on)(box, obj_box)
             too_big = size > max_size or (max_dim is not None and max(box[2], box[3]) > max_dim)
             # eine Unterlage genügt mit schwächerer Erkennung – außer sie ist für einen Bezug zu groß
             min_score = SUPPORT_MIN_SCORE if (support and not too_big) else REF_MIN_SCORE
@@ -230,12 +237,14 @@ def choose_reference(obj_box, detections: list[list], max_size: float, raised: b
                     g.update(box=list(map(float, box)), score=score, gap=gap)
     if not groups:
         return None
-    pool = [g for g in groups if g["support"]]
+    pool = [g for g in groups if g["support"] and _rests_on(g["box"], obj_box)] or [g for g in groups if g["support"]]
+    if on and not pool:
+        pool = [g for g in groups if _below(g["box"], obj_box)]
+        if not pool:
+            return None
     best = min(pool or groups, key=lambda g: (-g["n"], g["gap"]))
     label = max(best["labels"], key=best["labels"].get)
-    relation = "on" if best["support"] else relation_from_boxes(obj_box, best["box"])
-    if raised is False and relation == "on":
-        relation = "next_to"
+    relation = "on" if best["support"] or on else "next_to" if on is False else relation_from_boxes(obj_box, best["box"])
     return {"label": label, "box": best["box"], "score": float(best["score"]), "gap": float(best["gap"]),
             "relation": relation}  # fmt: skip
 
@@ -479,6 +488,10 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
             disp = [round(float(v), 3) for v in acts[min(e, len(acts) - 1), :2] - acts[s, :2]]
         goal = {"type": "free", "ref": None, "offset_xy": None}
         info = info_for(tg) if multi else None
+        on = None  # Urteil des Video-Modells (pipeline.learned_relations)
+        if tr is not None and obj is not None and obj.meta.get("placed_on"):
+            t, seen = min(obj.meta["placed_on"], key=lambda x: abs(x[0] - tr))
+            on = seen if abs(t - tr) <= 1.0 else None
         oi = int(info["obj"]) if info else 0
         if info and info.get("on") is not None and tr is not None:  # gestapelt (aus der Objektverfolgung)
             ref = info["on"]
@@ -509,17 +522,15 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                 from vidlearn.video.retarget import placed_height
 
                 h_up = placed_height(getattr(res.retarget, "frame", None), res.track.t, tg, tr) if tg is not None else None
-                # Die Ablegehöhe aus der Handbahn ist Rauschen (30 annotierte Ablagen: "auf" −9,5…+1,9 cm, "neben"
-                # −7,7…+8,5 cm, "frei" −7,8…+8,6 cm, bei jeder Kameraneigung) – sie zählt nicht mehr, nur das Bild
-                raised = None
+                # (die Ablegehöhe aus der Handbahn, h_up, ist Rauschen – "auf" −9,5…+1,9 cm, "neben" −7,7…+8,5 cm – und nur Zusatzinfo)
                 he = hand_extent(res.track, same_camera(tr))  # in der Kamera des Ablegens
-                ref = choose_reference(box, frames, REF_MAX_HANDS * he, raised, own_terms(oi), max_dim=REF_MAX_DIM * he,
+                ref = choose_reference(box, frames, REF_MAX_HANDS * he, on, own_terms(oi), max_dim=REF_MAX_DIM * he,
                                        twins=bool(twins))  # fmt: skip
                 if ref is not None:
                     # ein anderes verfolgtes Objekt? (dann darauf verweisen statt ein neues Bezugsobjekt anzulegen)
                     same = [j for j, trj in enumerate(tracks) if j != oi and trj is not None
                             and _iou(trj.boxes[min(int(np.searchsorted(trj.t, tr)), len(trj) - 1)], ref["box"]) > 0.3]  # fmt: skip
-                    if same and any(s2.get("obj") == same[0] and s2.get("t_grasp") is not None and s2["t_grasp"] > tr
+                    if same and not on and any(s2.get("obj") == same[0] and s2.get("t_grasp") is not None and s2["t_grasp"] > tr
                                     for s2 in infos):  # fmt: skip
                         ref = None  # Bezugsobjekt wird später selbst bewegt – taugt nicht als Bezug: "frei"
                     elif same:
@@ -542,6 +553,11 @@ def spec_from_result(res, video: str | Path | None = None, detector=None, prompt
                         notes.append(f"Lage des Bezugsobjekts '{objects[ref_idx].name}' nicht bestimmbar.")
             else:
                 notes.append(f"Nach dem Ablegen bei {tr:.1f} s keine freie Sicht – Bezugsobjekt nicht gesucht.")
+        if on and goal["type"] != "on":  # auf etwas abgelegt, das nicht erkannt wurde
+            objects.append(SpecObject(name="object", role="reference"))
+            goal = {"type": "on", "ref": len(objects) - 1, "offset_xy": None}
+        if on is not None:
+            goal["learned"] = True
         steps.append(SpecStep(oi, tg, tr, goal, [int(s), int(e) if e < len(acts) else None], disp))
     if not use_context:
         notes.append("Ohne Kontext-Erkennung (kein Video/Detektor) – Ablage als 'frei' angenommen.")

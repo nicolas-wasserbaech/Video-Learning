@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from vidlearn.learn.features import ACTION_DIM, FEATURES, chunk_to_actions, quat_yaw, state_features
+from vidlearn.learn.features import ACTION_DIM, FEATURES, chunk_to_actions, critical_moments, quat_yaw, state_features
 from vidlearn.task.grounding import Grounding
 
 HEADS = ("l1", "flow")
@@ -51,7 +51,9 @@ class PolicyConfig:
     flow_steps: int = 10  # Euler-Schritte beim Erzeugen eines Chunks (nur flow)
     flow_temp: float = 0.5  # Skalierung des Startrauschens beim Erzeugen (nur flow): 1 = volle Streuung, 0 = deterministisch
     seed: int = 0
-    features: int = FEATURES  # Merkmalsversion (features.py): 1 = Mittelpunkte, 2 = Oberflächen + Ausdehnung
+    features: int = FEATURES  # Merkmalsversion (features.py): 1 = Mittelpunkte, 2 = Oberflächen + Ausdehnung, 3 = wie 1, fehlender Nachbar weit weg
+    critical: int = 1  # so oft zählen heikle Augenblicke (features.critical_moments) im Training; 1 = wie alle anderen
+    lift: float | None = None  # festes Abheben beim Schrittwechsel [m]; None = sequencer.LIFT_CLEAR (ältere Policies), 0 = keins, die Policy kann es selbst
 
 
 def _mlp(d_in: int, d_out: int, hidden: int, layers: int) -> nn.Sequential:
@@ -203,7 +205,10 @@ def fit_arrays(x: np.ndarray, y: np.ndarray, episode: np.ndarray, cfg: PolicyCon
     y_mean, y_std = yf.mean(0), np.maximum(yf.std(0), 1e-3)
     xn = torch.as_tensor((x - x_mean) / x_std, dtype=torch.float32, device=dev)
     yn = torch.as_tensor(((y - y_mean) / y_std).reshape(len(y), -1), dtype=torch.float32, device=dev)
-    tr_idx = torch.as_tensor(np.flatnonzero(~is_val), device=dev)
+    tr = np.flatnonzero(~is_val)
+    if cfg.critical > 1:
+        tr = np.repeat(tr, np.where(critical_moments(x[tr]), int(cfg.critical), 1))
+    tr_idx = torch.as_tensor(tr, device=dev)
     va_idx = torch.as_tensor(np.flatnonzero(is_val), device=dev)
 
     model = build_model(cfg, x.shape[1]).to(dev)

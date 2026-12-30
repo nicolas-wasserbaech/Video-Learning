@@ -65,23 +65,43 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
   `.venv\Scripts\python scripts\evaluate_videos.py --annotations Test_Videos\Test_Annotations.xml --out data\from_video_test`
   → Bericht in `data\eval\from_video_test_report_<zeit>.md`.
 
-### Videos prüfen und daraus lernen (Oberfläche)
+### Videos annotieren und daraus lernen (Oberfläche)
 
 ```powershell
 .venv\Scripts\python scripts\bewerten.py      # öffnet http://127.0.0.1:8765, nur auf diesem Rechner erreichbar; Strg+C beendet
 ```
 
-1. **Video wählen oder hineinziehen** und auswerten lassen. Neue Videos liegen danach in `Bewertungs_Videos\`, alle Ergebnisse in `data\bewertung\`.
-2. **Zeitleiste zurechtrücken:** oben steht, was erkannt wurde, unten, was richtig ist. Kanten ziehen oder mit `G` (Greifen ist jetzt), `L`
-   (Loslassen ist jetzt), `N` (neuer Schritt) und `Entf` arbeiten. Dazu Gegenstand, Ziel, Tischkante und Simulationsfehler, dann „Geprüft“.
-3. **„Daraus lernen“** (Grafikkarte, einige Minuten): Die geprüften Videos kommen als Trainingsclips zu den annotierten hinzu. Danach steht da, wie viele
-   Schritte das neue Netz im Vergleich findet, jeweils auf Videos, die es nicht kannte. Eingesetzt wird es erst mit „Übernehmen“; das alte Modell bleibt
-   liegen (`data/models/`).
+1. **Videos hineinziehen** (auch mehrere auf einmal) oder eins aus der Liste wählen. Neue Videos liegen danach in `Bewertungs_Videos\`.
+2. **Zeiten eintragen**, auf einem von zwei Wegen:
+   - *Selbst annotieren:* „Mitschreiben“ (`M`) einschalten und das Video laufen lassen, bei Bedarf mit ½ Tempo. `G` beim Greifen beginnt einen Schritt,
+     `L` beim Loslassen beendet ihn. Eine Auswertung ist dafür nicht nötig.
+   - *Vorschlag berichtigen:* „Vorschlag berechnen lassen“ (Grafikkarte, einige Minuten). Danach zeigt die Zeitleiste oben, was erkannt wurde, und unten, was
+     richtig ist. Kanten ziehen oder den gewählten Schritt mit `G` und `L` neu setzen; `N` legt einen Schritt an, `Entf` löscht ihn.
+3. **Schritte beschreiben:** was gegriffen wurde (am besten englisch, danach sucht der Objekterkenner) und wohin es kam: frei, neben oder auf etwas, bei Bedarf
+   eine zweite Lage („auf dem Brett und neben der Tasse“). Ist ein Augenblick im Video nicht zu sehen, „nicht zu sehen“ wählen.
+4. **Schnitte prüfen:** Sie werden vorgeschlagen; `S` trägt einen fehlenden ein, das × entfernt einen falschen. Besonderheiten sind freier Text.
+5. **„Fertig“** geht erst, wenn nichts mehr fehlt; die Seite springt sonst zur ersten Lücke.
+6. **„Daraus lernen“** (Grafikkarte): Videos, die die Maschine noch nie gesehen hat, sieht sie sich zuerst an, einige Minuten je Video. Danach lernt das Netz
+   aus allen fertigen Videos zusammen mit den annotierten. Am Ende steht da, wie viele Schritte es im Vergleich findet, jeweils auf Videos, die es nicht
+   kannte. Eingesetzt wird es erst mit „Übernehmen“; das alte Modell bleibt liegen (`data/models/`).
+
+**Wo es gespeichert wird:** Jede Eingabe landet sofort in `data\bewertung\<gruppe>_<name>.json`. Fertige Videos stehen zusätzlich in `Annotations.xml` neben den Videos,
+im selben Excel-Format wie die von Hand gepflegten Tabellen. Zeilen, die du dort in Excel ergänzt, bleiben erhalten; vor dem Überschreiben einer von Hand
+geänderten Datei wird der alte Stand als `Annotations_vorher_<zeit>.xml` gesichert. Messen lassen sich die Videos dann wie jedes andere Set:
+
+```powershell
+.venv\Scripts\python scripts\evaluate_videos.py --annotations Bewertungs_Videos\Annotations.xml --out data\from_video_bewertung
+```
+
+**Privat:** Videos, Eingaben, Auswertungen und diese Tabellen ignoriert Git vollständig (`.gitignore`; `tests/test_bewertung.py` prüft jeden Ort, an den die
+Oberfläche schreibt). Sie verlassen den Rechner auch sonst nicht. Wer sie sichern will, muss sie selbst kopieren.
 
 - **Korrektur statt Note:** Eine Note sagt nur, dass etwas falsch war. Eine Korrektur sagt, was richtig ist, und ergibt ein Label für jedes Bild. Verstärkendes
   Lernen aus Noten bräuchte tausende davon. Sein eigenes Verhalten übt der Roboter dagegen in der Simulation, die jede Folge selbst bewertet.
-- **Gelernt wird bisher aus den Zeiten.** Gegenstand, Ziel, Tischkante und Simulationsfehler werden gesammelt und zeigen, wo Verfolgung und Raumlage danebenliegen.
-- **Am meisten helfen neue YouTube-Videos.** Bei bereits annotierten Clips lernt das Netz aus der Annotation (`*.xml`); die Oberfläche ändert sie nie.
+- **Gelernt wird aus den Zeiten und aus dem Ziel** („auf“ oder nicht). Gegenstand, Tischkante und Simulationsfehler werden gesammelt und zeigen, wo
+  Verfolgung und Raumlage danebenliegen.
+- **Am meisten helfen neue YouTube-Videos.** Bei den schon von Hand annotierten Sets lernt das Netz aus deren Tabelle; diese Dateien liest
+  die Oberfläche nur.
 - **Die YouTube-Testhälfte ist gesperrt** und lässt sich auch umbenannt nicht hochladen. Sonst könnten wir am Ende nicht mehr ehrlich messen.
 - Es läuft immer nur ein Auftrag, und er wartet, bis genug Grafikspeicher frei ist.
 
@@ -104,7 +124,8 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/train_understanding.py modell --nur-dekodierung` | Gleiche Netze, nur die Dekodier-Werte neu bestimmen (Sekunden, ohne GPU) |
 | `python scripts/train_understanding.py modell` | Fertiges Modell für `--verstehen netz` anlegen (alle annotierten Clips; dazu Vorhersagen, die den jeweiligen Clip nicht kennen) |
 | `python scripts/train_understanding.py modell --korrekturen` | Wie „Daraus lernen“ in der Oberfläche: auch aus geprüften Videos lernen, Ergebnis als `data/models/kandidat_<zeit>/` |
-| `python scripts/ausweichen.py --auftraege 1600` | Übungsdaten zum Ausweichen (Start am abgelegten Würfel, am Rand, Würfel im Weg); `--probe <policies>` prüft, ob eine Policy es kann |
+| `python scripts/ausweichen.py --auftraege 3600` | Ausweich-Übungen (Start am abgelegten Würfel oder Stapel, am Rand, Würfel im Weg); `run_multistep.py` erzeugt sie auch selbst (`--uebungen`). `--probe <policies>` prüft, ob eine Policy es kann |
+| `python scripts/train_understanding.py modell --nur-relation` | Nur „auf oder nicht auf“ neu lernen (Sekunden); `--relation regeln` bei der Auswertung nimmt stattdessen die alten Regeln |
 | `python scripts/train_understanding.py fremd --modus ohne --groessen standard --eingaben hand,plus,plus_gezielt --nur-rechnen` | Verstehens-Netz trainieren und ungesehen bewerten (eigene Clips, YouTube-Entwicklung); weitere Schritte `lehrer`, `beobachter`, `sicherheit` siehe `--help` |
 
 **Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
@@ -1077,6 +1098,28 @@ YouTube-Entwicklung ohne Labels: gefunden 82 → 87 von 137, Relationen 47 → 5
 Schritten kommt vor allem aus YT23 (3 → 7). Die eigenen 61 Clips bleiben gleich, bis auf T8 (bewegte Kamera, gelingt weiter). Die Videobahn gelingt auf
 YouTube weiterhin nur in einem Clip. Bericht: `data/eval/verstehen_kaesten_szene_20261228.md`.
 
+**Raumlage, schnelles Umstellen, gelernte Relation** (30.12., Standard):
+
+- **Raumlage:** Die Tischebene ist die, auf die sich fünf Bilder je Einstellung einigen. Ihre Achsen kommen aus geraden Kanten, die auf dem Tisch liegen.
+  Wo die Person sitzt, zeigen beide Hände sowie Arm und Oberkörper. Dadurch steht der Tisch in der Simulation gerade und von vorn
+  (`camera.py`; bei mehreren Einstellungen einer Kamera gilt eine gemeinsame Lage).
+- **Schnelles Umstellen:** Die Vorhersage „Hand hält etwas“ wird in halber Geschwindigkeit ausgewertet (`apply.TEMPO`). Kurze Pausen gehen nicht mehr unter.
+- **„Auf“ oder nicht:** Das entscheidet jetzt ein gelerntes Modell statt der Regel aus zwei Kästen. V-JEPA 2 sieht das Ablegen und liefert, wie sehr es nach
+  „etwas auf etwas legen“ aussieht. Daraus lernt eine kleine Regression aus 235 Beispielen (`understand/relation.py`); jeder Clip wird ohne sich selbst beurteilt.
+
+| ohne Labels | YouTube (15) | Training (22) | T1–T23 (23) | Set B (16) |
+|---|---|---|---|---|
+| gefundene Schritte | 87 → 93 von 137 | – | – | – |
+| Relation richtig | 55 → 66 | 28 → 30 von 30 | 33 → 36 von 36 | 20 → 20 von 23 |
+| Clips ganz verstanden | 0 → 0 | 19 → 20 | 18 → 23 | 5 → 6 |
+
+- **Grenze:** Auf YouTube ist weiterhin kein Clip ganz richtig. Am meisten hilft dort neues Material: Mit 0, 3, 6 und 12 anderen YouTube-Clips im Training werden
+  48, 63, 64 und 82 von 137 Schritten gefunden. Genau dafür ist die Oberfläche da.
+- **Nachteil:** Der *Name* des Bezugs stimmt auf YouTube seltener (22 → 17 von 88). Lehnt das Modell einen Stapel ab, geht verloren, neben was abgelegt wurde.
+- **Verworfen:** Training mit künstlich beschleunigten Clips. YouTube wird dadurch nicht besser (82 → 83 von 137), Set B etwas schlechter (23 → 22 von 30).
+
+Was der Roboter daraus macht, steht in Phase 3 („Ausweichen gelernt“). Bericht: `data/eval/verstehen_raumlage_relation_20261230.md`.
+
 **Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
 314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
 Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
@@ -1334,6 +1377,29 @@ zwei ablegen 72 %. „Stapeln, dann daneben“ bleibt schwach: Der dritte Würfe
 werden, die Fähigkeit stößt ihn dabei meist um (von 709 „neben“-Versuchen der Datenmaschine verschoben 278 einen
 anderen Würfel und wurden verworfen).
 
+**Ausweichen gelernt statt vorgeschrieben** (30.12., Standard, Policies `data/experiments/20261230_222500/policies`): Bisher fuhr der Arm nach jedem Ablegen
+fest 8 cm nach oben, sonst stieß er den Würfel um. Jetzt fährt das neuronale Netz selbst sauber weg.
+
+1. **Übungen** (`skills.build_avoid_dataset`): Der Greifer hat gerade losgelassen und steht am abgelegten Würfel oder Stapel. Die Simulation probiert Wege aus.
+   Behalten wird, was gelingt, nichts anderes verschiebt und auch mit kleinen Abweichungen (5 mm) noch klappt. 3161 von 3600 Übungen haben einen solchen Weg.
+2. **Heikle Augenblicke zählen achtfach** (`--heikel`): offener Greifer näher als 8 cm an einem anderen Gegenstand. Das ist nur jedes zwanzigste Beispiel.
+3. **Größeres Netz** (1024 statt 512 Neuronen je Schicht, 60 000 Schritte; drei Netze gleichzeitig in 7,5 Minuten).
+4. **„Kein anderer Gegenstand“ heißt jetzt „weit weg“** (Merkmale Version 3). Vorher stand dort Abstand 0, also dasselbe wie „klebt am Greifer“. In Szenen mit nur
+   einem Gegenstand wich das Netz deshalb ständig aus.
+
+| Ausbeute ohne Labels, gleiche Szenen | Training (22) | T1–T23 (23) | Set B (16) |
+|---|---|---|---|
+| bisher: v7, mit festem Hochfahren | 83 % | 79 % | 45 % |
+| **neu, ohne festes Hochfahren** | **90 %** | **93 %** | **73 %** |
+| Unterschied (95 %) | +7 (+2 bis +12) | +14 (+8 bis +22) | +28 (+15 bis +42) |
+| ehrlich Ende-zu-Ende, vorher → jetzt | 66 → 81 % | 55 → 93 % | 13 → 24 % |
+
+- **Stichprobe:** 5 Szenen je Clip und Netz, 3 Netze, dieselben Szenen für alt und neu. „Vorher“ in der letzten Zeile ist der Stand vom 28.12. und enthält auch das
+  bessere Verstehen von oben.
+- **Schwere Zufallsaufgaben** (30 Szenen je Netz): 2er-Stapel 70 → 80 %, stapeln und dann daneben 23 → 37 %, 3er-Turm 51 → 44 % (nicht zu trennen).
+- **Offen:** TT6 gelingt weiterhin nie, TT16 nicht mehr (20 → 0 %), TT14 in 40 %.
+- **Ältere Policies** laufen unverändert: In jeder Datei steht, ob sie das Hochfahren braucht (`PolicyConfig.lift`). `--abheben 0.08` erzwingt es.
+
 **Ausbeute: kann die Policy, was das Video zeigt?** (27.11., `run_multistep.py` Abschnitt „Ausbeute je Video“): Die
 Policy läuft in der *nachgestellten* Szene jedes Videos (je 20 leicht verrauschte Fassungen, ±1 cm, ±6°). Das ist die
 End-zu-End-Frage; die abgespielte Videobahn zeigt nur, ob Verstehen und Bahnumsetzung stimmen. Neue Standardaufgabe
@@ -1542,7 +1608,7 @@ vidlearn/understand/inputs.py  Eingabe-Fassungen des ersten Netzes mit Zuschauer
 vidlearn/understand/committee.py, observers.py  Mehrere Beobachter: Einigkeit, Lehrer, sicher / nicht verstanden, Berichte
 vidlearn/understand/unseen.py  Prüfung auf fremdem Material (YouTube-Entwicklung), Netzgrößen
 vidlearn/understand/refine.py, second_look.py, uncertainty.py, selfsup.py  Versuche ohne Gewinn: zweite Stufe, Pseudo-Labels
-vidlearn/bewertung/          Prüfoberfläche: Korrekturen (store.py), Webserver (server.py), Seite (seite.html)
+vidlearn/bewertung/          Oberfläche zum Annotieren: Eingaben und Annotationstabelle (store.py), Webserver (server.py), Seite (seite.html)
 vidlearn/learn/segments.py  Objektbezogene Umrechnung einer Demo auf eine neue Szene + Retiming
 vidlearn/learn/datagen.py   Datenmaschine (viele Szenen, nur Erfolge), Übertragungsrate je Video
 vidlearn/learn/dataset.py   Demo-Datensätze (Speichern/Laden, Teilmengen)
@@ -1567,8 +1633,8 @@ tests/                      pytest
 **Leitprinzip:** Das System soll am Ende *intelligent* handeln – ohne fest einprogrammierte Verhaltensregeln (z. B.
 „erst den Arm anheben“). Was der Roboter wegen seines Körpers anders machen muss als die Hand im Video, soll er aus
 den Folgen in der Simulation lernen (Datenmaschine mit Varianten + Erfolgsfilter, RL mit Belohnung aus der TaskSpec).
-Bestehende Hilfen dieser Art (Sicherheitstrichter in der Bahnumsetzung, festes Abheben `LIFT_CLEAR` im Sequenzer)
-sind als „vorgeschrieben“ markiert und sollen durch Gelerntes ersetzt werden. Vorerst nur Simulation; später auf
+Das feste Abheben im Sequenzer ist seit 30.12. durch Gelerntes ersetzt. Der Sicherheitstrichter in der Bahnumsetzung bleibt vorerst; er betrifft nur
+die abgespielte Videobahn, nicht die Policy. Vorerst nur Simulation; später auf
 verschiedene echte Roboter übertragbar.
 
 **Leitkennzahl: ehrlich Ende-zu-Ende** (seit 10.12.) – Anteil der Clips, aus denen ohne Handarbeit eine *richtige*

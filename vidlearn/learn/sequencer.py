@@ -31,7 +31,7 @@ from vidlearn.sim.tasks import SpecTask, spec_task_desc
 
 ZONE_TOL, ON_TOL, Z_TOL = SpecTask.zone_tol, SpecTask.on_tol, 0.01
 OPEN_WIDTH = 0.07  # Greifer gilt als geöffnet (Objekt losgelassen) ab dieser Öffnung [m]
-LIFT_CLEAR = 0.08  # Policy: beim Schrittwechsel so weit über die Ablageposition senkrecht abheben [m]
+LIFT_CLEAR = 0.08  # nur Policies ohne Ausweich-Übungen: beim Schrittwechsel so weit über die Ablageposition senkrecht abheben [m]
 # Auswertung (nur Messen, kein Roboterverhalten):
 FALLEN_Z = -0.5  # Objekt unter dem Tisch (Boden bei −0,75 m, unerreichbar) → Schritt kann nie mehr gelingen [m]
 EVAL_WORKERS = 12  # höchstens so viele Arbeitsprozesse (und höchstens Kerne − 2); 8/12/14 auf 16 Threads: 0,63/0,47/0,45 ms je Schritt
@@ -127,8 +127,10 @@ class SequenceAgent:
     skill = "bc" (Policy, alle exec_steps neu geplant; beim Schrittwechsel sofort) oder "scripted" (Experte plant je
     Schritt offen und führt den Plan inkl. Loslassen und Rückzug zu Ende; danach nächster Schritt bzw. neuer Versuch)."""
 
-    def __init__(self, skill: str, policy=None, lift: float = LIFT_CLEAR):
-        self.skill, self.policy, self.lift = skill, policy, lift
+    def __init__(self, skill: str, policy=None, lift: float | None = None):
+        self.skill, self.policy = skill, policy
+        own = [v for v in (lift, policy.cfg.lift if policy is not None else None) if v is not None]
+        self.lift = own[0] if own else LIFT_CLEAR  # ausdrücklich vorgegeben, sonst wie die Policy gelernt hat
         self.name = f"seq_{skill}"
         self.queue: list[np.ndarray] = []
         self.k, self.t = 0, 0
@@ -235,7 +237,7 @@ class TrajectoryAgent:
 
 def make_seq_agent(spec: dict):
     """{"kind": "seq_bc", "path": …, ["flow_temp": …], ["ensemble": [Pfade aller Policies des Laufs]],
-    ["ood_range": JSON mit dem Merkmalsbereich], ["lift": Abheben beim Schrittwechsel [m], 0 = keins]} | {"kind": "seq_scripted"} | {"kind": "replay", "path": npz}. Mit
+    ["ood_range": JSON mit dem Merkmalsbereich], ["lift": Abheben beim Schrittwechsel [m], 0 = keins; sonst wie in der Policy-Datei]} | {"kind": "seq_scripted"} | {"kind": "replay", "path": npz}. Mit
     "ensemble" wird nebenbei das Warnsignal gemessen (ensemble.EnsembleMonitor; Episoden bekommen "warn")."""
     kind = spec["kind"]
     if kind == "seq_bc":
@@ -244,7 +246,7 @@ def make_seq_agent(spec: dict):
         pol = Policy.load(spec["path"])
         if spec.get("flow_temp") is not None:
             pol.cfg.flow_temp = float(spec["flow_temp"])
-        agent = SequenceAgent("bc", pol, float(spec.get("lift", LIFT_CLEAR)))
+        agent = SequenceAgent("bc", pol, spec.get("lift"))
         if spec.get("ensemble"):
             from vidlearn.learn.ensemble import load_monitor
 

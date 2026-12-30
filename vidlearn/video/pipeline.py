@@ -96,6 +96,9 @@ class PipelineOptions:
     # Drehbuch (storyboard.py; nur ohne vorgegebene Namen und mit "netz"): erst je gelerntem Schritt den gegriffenen Gegenstand
     # bestimmen, danach Hand und Objekte suchen – statt alle Objekte des Clips auf einmal aufzählen zu lassen
     drehbuch: bool = True
+    # wer entscheidet, ob *auf* etwas abgelegt wurde: "netz" = das Video-Modell mit gelernter Auswertung (understand/relation.py; nur mit
+    # verstehen "netz"), "regeln" = Kästen im Bild (task/spec.py, auch der Rückfall). Welcher Gegenstand der Bezug ist, sagt immer das Bild
+    relation: str = "netz"
     # Kamera & Retargeting (pitch/fov None = automatisch schätzen)
     task: str = "pick_place"
     pitch: float | None = None
@@ -418,6 +421,26 @@ def learned_steps(video: Path, track: HandTrack, out: Path, opts, ranges) -> dic
     return r if r["steps"] else None
 
 
+def learned_relations(video: Path, track: HandTrack, obj: ObjectTrack, out: Path) -> None:
+    """Je Schritt entscheidet das Video-Modell, ob *auf* etwas abgelegt wurde: meta["placed_on"] = [[Ablegezeit, ja/nein], …]. Sah die
+    Objektverfolgung einen Stapel, das Video-Modell aber keinen, gilt das Video-Modell (in Schrägsicht sieht "dahinter" wie "darauf" aus)."""
+    from vidlearn.understand import apply
+    from vidlearn.video.carries import stack_levels
+
+    several = obj.meta.get("steps") or []
+    steps = [s for s in several or obj.meta.get("carries") or [] if s["t_release"] is not None]  # (ein Gegenstand: nur Tragephasen)
+    on = apply.placed_on(video, track.t, out.with_name(f"{out.stem}_blicke.pkl"), [s["t_release"] for s in steps])
+    if on is None:
+        return
+    obj.meta["placed_on"] = [[s["t_release"], o] for s, o in zip(steps, on)]
+    for s, o in zip(steps, on):
+        if several and not o:
+            s["on"] = None
+    stack_levels(several)
+    if steps:
+        print("Ablage laut Video-Modell: " + ", ".join(f"{s['t_release']:.1f} s {'auf etwas' if o else 'frei oder daneben'}" for s, o in zip(steps, on)))
+
+
 def _track_several(video, dets, hand, size, fps, ranges, max_objects: int = MAX_OBJECTS,
                    min_objects: int = 1) -> ObjectTrack | None:  # fmt: skip
     """Mehrere bewegte Objekte verfolgen, Zeitpunkte verfeinern, zu einer Spur mit Schrittfolge zusammenfassen.
@@ -676,7 +699,7 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
         # Schrägsicht nicht nach "darauf" aus (TT7: Orange 2 cm neben der Tellermitte). Passt die gemessene Unterlage
         # nicht (_platform), bleibt es bei "neben".
         d = float(np.linalg.norm(acts[st.traj_idx[1], :2] - np.asarray(st.goal["ref_xy"], float)))
-        if d < ON_MAX_OFFSET and st.goal.get("ref_box") is not None:
+        if d < ON_MAX_OFFSET and st.goal.get("ref_box") is not None and not st.goal.get("learned"):
             st.goal["type"] = "on"
             near_steps.remove(st)
             on_steps.append(st)
@@ -989,6 +1012,8 @@ def run_video(video: Path, out: Path, opts: PipelineOptions, record_camera: str 
     obj = None
     if opts.object != "none" or opts.object_box:
         obj, track = load_or_track_object(video, track, out, opts, ranges, groups, learned, named)
+    if obj is not None and opts.relation == "netz" and uses_net(opts):
+        learned_relations(video, track, obj, out)
     replay_skip: set[int] = set()
     if obj is not None and obj.meta.get("replays"):  # Einstellungen nach Wiederholungen geteilt (load_or_track_object)
         ranges = [tuple(r) for r in obj.meta["shots"]]
