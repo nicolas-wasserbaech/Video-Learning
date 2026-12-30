@@ -137,6 +137,9 @@ def main() -> int:
                         "(nur mit --verstehen netz); regeln = Lage der Kästen im Bild")
     ap.add_argument("--kamerabewegung", action=argparse.BooleanOptionalAction, default=True,
                    help="Schwenk und Zoom der Kamera herausrechnen (nur mit --verstehen netz); --no-kamerabewegung = aus")
+    ap.add_argument("--umzuege", action=argparse.BooleanOptionalAction, default=True,
+                   help="jeden erkannten Gegenstand einzeln verfolgen: mehrere schnell nacheinander umgestellte Gegenstände werden "
+                        "einzelne Schritte (Standard, wirkt nur mit Drehbuch; --no-umzuege schaltet ab)")
     ap.add_argument("--bestand", action=argparse.BooleanOptionalAction, default=True,
                    help="laufend prüfen, welche Plätze belegt sind: verschmolzene Schritte teilen "
                         "(nur mit Drehbuch); --no-bestand = aus")
@@ -179,7 +182,7 @@ def main() -> int:
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
                                static_objects=args.static_objects, zustandswechsel=args.zustandswechsel,
                                ortswechsel=args.ortswechsel, oeffnen=args.oeffnen, verstehen=args.verstehen,
-                               drehbuch=args.drehbuch, relation=args.relation, kamerabewegung=args.kamerabewegung, bestand=args.bestand)
+                               drehbuch=args.drehbuch, relation=args.relation, kamerabewegung=args.kamerabewegung, bestand=args.bestand, umzuege=args.umzuege)
         jobs.append((name, anns[name], video, args.out, opts, args.verbose))
 
     rows: list[EvalRow] = []

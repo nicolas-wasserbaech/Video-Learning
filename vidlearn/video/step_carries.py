@@ -458,6 +458,37 @@ def carry_from_ends(hands, views, shot: int, a: int, b: int, g: float, r: float,
     return Carry(shot, g, r, g, r, first.copy(), new.box.copy(), size, way, 0.0, t[js], boxes, None, None, None, k, near)
 
 
+def carry_from_move(video, hands, views, shot: int, g: float, r: float, m) -> Carry:
+    """Der Gegenstand wurde schon einzeln verfolgt (movers.Move): Ausgangsort, Weg und neuer Platz stehen fest, ohne SAM."""
+    t = hands[0].t
+    f, u = np.unique(m.frames, return_index=True)
+    box = m.boxes[u]
+    size = float(np.sqrt(np.prod(np.median(box[:, 2:], axis=0))))
+    js = np.flatnonzero((t >= min(g, m.t0)) & (t <= max(r, m.t1)))
+    js = js[(js >= f[0]) & (js <= f[-1])][::STRIDE]
+    boxes = np.stack([np.interp(js, f, box[:, i]) for i in range(4)], axis=1)
+    far = np.full((len(views), len(js)), np.inf)  # Abstand jeder Hand vom Kasten [Größen]
+    for k, (p, hv) in enumerate(views):
+        for n in np.flatnonzero(hv[js]):
+            q = p[js[n]]
+            out = np.maximum(boxes[n, :2] - q, 0) + np.maximum(q - boxes[n, :2] - boxes[n, 2:], 0)
+            far[k, n] = float(np.linalg.norm(out, axis=1).min()) / size
+    near = np.where(far.min(0) < 0.5, far.argmin(0), -1)
+    move = (t[js] >= m.t0) & (t[js] <= m.t1)
+    hand = int(np.bincount(near[near >= 0], minlength=len(views)).argmax()) if (near >= 0).any() else int(np.argmax([hv[js].sum() for _, hv in views]))
+    crops = []
+    ends = [int(f[0]), int(f[-1])]
+    for rgb, b in zip(_read_frames(video, [int(hands[0].frame_idx[i]) for i in ends]) if ends[0] < ends[1] else [], (box[0], box[-1])):
+        mask = np.zeros(rgb.shape[:2], bool)
+        x, y = np.maximum(np.round(b[:2]).astype(int), 0)
+        mask[y : int(round(b[1] + b[3])), x : int(round(b[0] + b[2]))] = True
+        crops.append(masked_crop(rgb, mask))
+    crops += [None] * (2 - len(crops))
+    c = _center(m.box_before)
+    return Carry(shot, g, r, m.t0, m.t1, m.box_before.copy(), m.box_after.copy(), size, m.dist, float((near[move] >= 0).mean()) if move.any() else 0.0,
+                 t[js], boxes, *crops, (float(t[f[0]]), float(c[0]), float(c[1])), hand, near, m.who)  # fmt: skip
+
+
 def in_hindsight(marks: list[Candidate], dets, group: int | None, g: float, r: float, limit: int, a: int, b: int) -> list[Candidate]:
     """Markierungen im Rückblick ordnen: Der gegriffene Gegenstand liegt vor dem Greifen g an seinem Platz und fehlt dort nach dem
     Ablegen r. Zuerst Stellen, die so verlassen werden, dann solche ohne Aussage der Objekterkennung, zuletzt Gegenstände, die danach
@@ -491,10 +522,11 @@ def in_hindsight(marks: list[Candidate], dets, group: int | None, g: float, r: f
     return sorted(marks, key=key)[:limit]
 
 
-def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, verbose=True, named=None) -> list[Carry]:
+def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, verbose=True, named=None, moved=None) -> list[Carry]:
     """Tragephasen zu den Schritten [(Greifen, Ablegen) in s], je Einstellung eine. ignore: übersprungene Einstellungen (replay.py).
     named (Drehbuch): Begriffsgruppe des Gegenstands je Schritt. Dann gelten Markierungen auf einem solchen Gegenstand zuerst, und wo
-    kaum eine Hand erkannt wird, genügt die bewegte Maske – dass gegriffen wurde, weiß das Gremium aus den Bildern."""
+    kaum eine Hand erkannt wird, genügt die bewegte Maske – dass gegriffen wurde, weiß das Gremium aus den Bildern.
+    moved: je Schritt der einzeln verfolgte Umzug (movers.Move) oder None."""
     hands = [hand] + ([hand.swapped(0, len(hand))] if hand.alt_valid is not None and hand.alt_valid.any() else [])
     views = [hand_points(h) for h in hands]
     t = hand.t
@@ -516,6 +548,12 @@ def carries_from_steps(video, hand, ranges, steps, seg, dets=None, ignore=None, 
                 hs = hs or any_hs
             if hs is None:
                 continue  # keine Hand in dieser Einstellung: ohne sie ist kein Ort bestimmbar
+            m = moved[n] if moved is not None else None
+            if m is not None and m.shot == si and g is not None and r is not None:
+                done.append(carry_from_move(video, hands, views, si, g, r, m))
+                if verbose:
+                    print(f"  Schritt {n + 1}, Einstellung {si + 1}: greifen {g:5.2f} s, ablegen {r:5.2f} s – einzeln verfolgt")
+                continue
             size_hs = _shot_hand_extent(hands, views, a, b) or hs
             prev = done[-1] if done else None
             if g is None and prev is None:

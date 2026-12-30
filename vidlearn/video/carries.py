@@ -80,6 +80,7 @@ class Carry:
     prompt: tuple | None = None  # (t, x, y) der Markierung
     hand: int = 0  # greifende Hand (0 = Haupthand der übergebenen Handspur, 1 = andere)
     near_hand: np.ndarray | None = field(repr=False, default=None)  # je Verfolgungsbild: Hand an der Maske (-1 = keine)
+    who: tuple | None = None  # einzeln verfolgtes Exemplar (movers.Move.who)
 
     @property
     def interval(self) -> tuple[float, float]:
@@ -1344,6 +1345,11 @@ def link_carries(carries: list[Carry], groups: list[int] | None = None, emb_befo
             return 0.0 if ci.t_release is None and ci.shot < cj.shot else np.inf
         if ci.t_release is None and not (ci.shot < cj.shot):
             return np.inf  # noch in der Hand
+        if ci.who is not None and cj.who is not None and ci.shot == cj.shot:
+            if ci.who == cj.who:
+                return 0.0
+            if min(ci.who[3], cj.who[3]) - max(ci.who[2], cj.who[2]) > 1.0:
+                return np.inf  # beide waren gleichzeitig zu sehen
         cost = 0.0
         if ci.box_after is not None and cj.box_before is not None and groups[ci.shot] == groups[cj.shot]:
             laid = ci.box_after
@@ -1644,6 +1650,19 @@ def carry_labels(carries: list[Carry], dets, window: float = 1.0) -> list[tuple[
     return out
 
 
+def _told_names(carries: list[Carry], assign: list[int], steps, named: list) -> list[int | None]:
+    """Begriffsgruppe je Objekt (Reihenfolge wie object_results) laut Drehbuch: Mehrheit der Schritte, in denen es getragen wird."""
+    order = sorted(set(assign), key=lambda o: min(c.interval[0] for c, a in zip(carries, assign) if a == o))
+    votes: list[dict[int, int]] = [{} for _ in order]
+    for c, o in zip(carries, (order.index(a) for a in assign)):
+        a, b = c.interval
+        over = [min(b, r) - max(a, g) for g, r in steps]
+        k = int(np.argmax(over)) if over else 0
+        if over and over[k] > 0 and named[k] is not None:
+            votes[o][named[k]] = votes[o].get(named[k], 0) + 1
+    return [max(v, key=v.get) if v else None for v in votes]
+
+
 def embed_carries(carries: list[Carry]) -> tuple[list | None, list | None]:
     """DINOv2-Einbettungen der freien Ansichten vor dem Greifen / nach dem Ablegen (None ohne das Extra)."""
     from vidlearn.video.appearance import AppearanceEncoder, encoder_available
@@ -1732,7 +1751,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
                              verbose: bool = True, cache: Path | None = None, key: dict | None = None,
                              ignore=None, by_object: bool = False, drop_repeats: bool | None = None,
                              relocate: bool = False, opening: bool = True, masks: Path | None = None,
-                             steps: list[tuple[float, float]] | None = None, named: list | None = None):  # fmt: skip
+                             steps: list[tuple[float, float]] | None = None, named: list | None = None, moved: list | None = None):  # fmt: skip
     """Greifzentrierte Objektverfolgung: Tragephasen finden (SAM 2), Aussehen vergleichen (DINOv2, falls vorhanden),
     gemeinsam Objekten zuordnen, benennen (Begriffsgruppen der Objekterkennung) und im Format des bisherigen Trackers
     ausgeben. Gibt (ObjectTrack | None, Handspur fürs Retargeting, Handwahl je Einstellung, Tragephasen) zurück.
@@ -1746,7 +1765,8 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
     (segment.CachedSegmenter; Standard `<name>_masken.pkl` neben `cache`).
     steps (gelerntes Verstehen, understand/apply.py): (Greifen, Ablegen) je Schritt – dann entfällt die Suche nach Tragephasen
     mit Regeln (find_carries, relocations); zu jedem Schritt wird nur das Objekt bestimmt (step_carries.carries_from_steps).
-    named (Drehbuch, storyboard.py): Begriffsgruppe des gegriffenen Gegenstands je Schritt (None = unbekannt)."""
+    named (Drehbuch, storyboard.py): Begriffsgruppe des gegriffenen Gegenstands je Schritt (None = unbekannt).
+    moved (movers.py): je Schritt der schon einzeln verfolgte Umzug (None = noch zu suchen)."""
     from vidlearn.video.segment import CachedSegmenter
 
     if drop_repeats is None:
@@ -1759,7 +1779,7 @@ def track_objects_by_carries(video, dets, hand: HandTrack, ranges: list[tuple[in
     seg = CachedSegmenter(masks)  # (SAM wird erst geladen, wenn eine Maske fehlt)
     try:
         return _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ignore, by_object, drop_repeats,
-                                 relocate and steps is None, opening, masks, found, seg, steps, named)  # fmt: skip
+                                 relocate and steps is None, opening, masks, found, seg, steps, named, moved)  # fmt: skip
     finally:
         if verbose and (seg.hits or seg.misses):
             print(f"  SAM-Masken: {seg.hits} aus dem Zwischenspeicher, {seg.misses} neu gerechnet")
@@ -1773,7 +1793,7 @@ def mask_cache_path(cache: Path) -> Path:
 
 
 def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ignore, by_object, drop_repeats, relocate,
-                      opening, masks, found, seg, steps=None, named=None):  # fmt: skip
+                      opening, masks, found, seg, steps=None, named=None, moved=None):  # fmt: skip
     from vidlearn.video.object_states import combine_objects, object_names
 
     if found is not None:
@@ -1781,7 +1801,8 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
     elif steps is not None:
         from vidlearn.video.step_carries import carries_from_steps
 
-        carries = carries_from_steps(video, hand, ranges, steps, seg, dets, ignore=ignore, verbose=verbose, named=named)
+        carries = carries_from_steps(video, hand, ranges, steps, seg, dets, ignore=ignore, verbose=verbose, named=named,
+                                     moved=moved)  # fmt: skip
         eb, ea = embed_carries(carries)
         if cache is not None:
             save_carries(cache, key or {}, carries, eb, ea)
@@ -1832,7 +1853,8 @@ def _track_by_carries(video, dets, hand, ranges, groups, verbose, cache, key, ig
         obj = results[0].track
         steps = None
     else:
-        names_idx = object_names(results, dets) if dets is not None else list(range(len(results)))
+        told = _told_names(carries, assign, steps, named) if named is not None and steps is not None else None
+        names_idx = object_names(results, dets, told) if dets is not None else list(range(len(results)))
         obj = combine_objects(results, names_idx, dets.meta.get("groups") or [dets.meta.get("prompts", [])]
                               if dets is not None else [[f"object {i + 1}"] for i in range(len(results))])  # fmt: skip
         obj.meta["method"] = "Tragephasen"

@@ -9,6 +9,7 @@
     "YT17_quarto.mp4",
     "YT1_rosa_turm.mp4",
     "YT23_jebsen.mp4",
+    "YT24_jebsen.mp4",
     "YT26_muffinform.mp4",
     "YT27_steine_sortieren.mp4",
     "YT28_steckzylinder.mp4",
@@ -27,11 +28,13 @@
     "YT20_jebsen.mp4",
     "YT21_jebsen.mp4",
     "YT22_jebsen.mp4",
-    "YT24_jebsen.mp4",
     "YT25_obst_sortieren.mp4",
     "YT2_rosa_turm.mp4",
     "YT5_rosa_turm.mp4",
     "YT8_gobblet.mp4",
     "YT9_gobblet.mp4"
-  ]
+  ],
+  "freigegeben": {
+    "YT24_jebsen.mp4": "2026-12-30 vom Nutzer für die Entwicklung freigegeben, zählt nicht mehr als ungesehener Testclip"
+  }
 }

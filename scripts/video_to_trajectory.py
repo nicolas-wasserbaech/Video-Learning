@@ -110,6 +110,9 @@ def main() -> int:
                         "(nur mit --verstehen netz); regeln = Lage der Kästen im Bild")
     g.add_argument("--kamerabewegung", action=argparse.BooleanOptionalAction, default=True,
                    help="Schwenk und Zoom der Kamera herausrechnen (nur mit --verstehen netz); --no-kamerabewegung = aus")
+    g.add_argument("--umzuege", action=argparse.BooleanOptionalAction, default=True,
+                   help="jeden erkannten Gegenstand einzeln verfolgen: mehrere schnell nacheinander umgestellte Gegenstände werden "
+                        "einzelne Schritte (Standard, wirkt nur mit Drehbuch; --no-umzuege schaltet ab)")
     g.add_argument("--bestand", action=argparse.BooleanOptionalAction, default=True,
                    help="laufend prüfen, welche Plätze belegt sind: verschmolzene Schritte teilen "
                         "(nur mit Drehbuch); --no-bestand = aus")
@@ -157,7 +160,7 @@ def main() -> int:
         ortswechsel=args.ortswechsel,
         oeffnen=args.oeffnen,
         verstehen=args.verstehen,
-        drehbuch=args.drehbuch, relation=args.relation, kamerabewegung=args.kamerabewegung, bestand=args.bestand,
+        drehbuch=args.drehbuch, relation=args.relation, kamerabewegung=args.kamerabewegung, bestand=args.bestand, umzuege=args.umzuege,
         object_box=args.object_box, object_time=args.object_time, task=args.task,
         pitch=None if str(args.pitch).lower() == "auto" else float(args.pitch),
         fov=None if str(args.fov).lower() == "auto" else float(args.fov),

@@ -76,6 +76,7 @@ class PipelineOptions:
     tracker: str = "greifen"
     # nie bewegte Objekte (Tasse, Maus, Buch …) am Clipanfang erkennen und als ruhende Würfel in die Szene stellen
     kamerabewegung: bool = True  # Schwenk/Zoom der Kamera herausrechnen (camera_motion.py; nur mit verstehen "netz")
+    umzuege: bool = True  # jeden erkannten Gegenstand einzeln verfolgen (movers.py; nur mit Drehbuch): schnelle Serien in Schritte teilen
     bestand: bool = True  # laufende Bestandsaufnahme der Plätze (inventory.py; nur mit Drehbuch): verschmolzene Schritte teilen
     static_objects: bool = False
     # zeitverzögerte Schnitte erkennen (die neue Einstellung wiederholt ein Stück der Handlung) und überspringen
@@ -257,7 +258,7 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                 if opts.oeffnen:  # (nur eingeschaltet im Schlüssel – Zwischenspeicher ohne bleiben gültig)
                     ckey["oeffnen"] = 1
                 cfile = out.with_name(f"{out.stem}_carries.pkl")
-                steps = None
+                steps = moved = None
                 if learned:  # Schritte und Zeiten vom Gremium statt aus Regeln (eigener Zwischenspeicher)
                     from vidlearn.video.step_carries import STEP_CARRY_VERSION, STORY_CARRY_VERSION
 
@@ -271,6 +272,15 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                             print("  Kamera bewegt sich (bis " + ", ".join(f"{s:.0%}" for s, m in zip(cam.shift, cam.moving) if m)
                                   + " der Bildbreite) – wird herausgerechnet")
                             dets.cam = cam
+                    if opts.umzuege and named is not None:  # jeder Gegenstand einzeln: schnell nacheinander umgestellt = mehrere Schritte
+                        from vidlearn.video import movers
+
+                        parts, owner = movers.refine_steps(learned["steps"], movers.moves(dets, ranges, width))
+                        if any("umzug" in s for s in parts):
+                            print("  Mehrere Gegenstände schnell nacheinander umgestellt: " + ", ".join(
+                                f"{s['t_grasp']:.1f}-{s['t_release']:.1f} s" for s in parts if "umzug" in s))
+                            named = [s["umzug"].group if "umzug" in s else named[k] for s, k in zip(parts, owner)]
+                            learned = {**learned, "steps": parts}
                     if opts.bestand and named is not None:  # zwei neue Gegenstände nach einem Schritt = zwei Schritte
                         from vidlearn.video.inventory import split_steps
 
@@ -280,10 +290,13 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                 f"{s['t_grasp']:.1f}-{s['t_release']:.1f} s" for s in parts if s.get("geteilt")))
                             learned, named = {**learned, "steps": parts}, [named[k] for k in owner]
                     steps = [(s["t_grasp"], s["t_release"]) for s in learned["steps"]]
+                    moved = [s.get("umzug") for s in learned["steps"]]
                     ckey = {k: v for k, v in ckey.items() if k not in ("zustandswechsel", "oeffnen")}
                     ckey.update(schritte=[[round(x, 3) for x in s] for s in steps], schritt_version=STEP_CARRY_VERSION)
                     if named is not None:
                         ckey["drehbuch"] = [STORY_CARRY_VERSION, named]
+                    if any(m is not None for m in moved):  # (nur dann im Schlüssel – alle anderen Clips bleiben gleich)
+                        ckey["umzuege"] = [movers.VERSION, [m is not None for m in moved]]
                     if dets.cam is not None:  # (nur dann im Schlüssel – mit stehender Kamera ändert sich nichts)
                         ckey["kamera"] = camera_motion.VERSION
                     cfile = out.with_name(f"{out.stem}_carries_netz.pkl")
@@ -300,7 +313,7 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                         by_object=opts.zustandswechsel,
                                                                         drop_repeats=opts.zustandswechsel and not defer,
                                                                         relocate=opts.ortswechsel, opening=opts.oeffnen,
-                                                                        steps=steps, named=named if learned else None)  # fmt: skip
+                                                                        steps=steps, named=named if learned else None, moved=moved)  # fmt: skip
                 replay_info = None
                 if obj is not None and opts.replays:
                     # zeitverzögerte Schnitte: wiederholt die neue Einstellung ein Stück der Handlung, wird sie dort
@@ -323,7 +336,7 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                               key=ckey2, ignore=skip2,
                                                                               by_object=opts.zustandswechsel,
                                                                               relocate=opts.ortswechsel, opening=opts.oeffnen,
-                                                                              steps=steps, named=named if learned else None)  # fmt: skip
+                                                                              steps=steps, named=named if learned else None, moved=moved)  # fmt: skip
                         if obj_r is not None:
                             obj, hand2, choice2 = obj_r, hand_r, choice_r
                             replay_info = {"replays": [{"shot": r.shot, "t_cut": round(r.t_cut, 3), "delay": round(r.delay, 3),
@@ -335,14 +348,14 @@ def load_or_track_object(video: Path, track: HandTrack, out: Path, opts, ranges=
                                                                                 cache=cfile, key=ckey, by_object=True,
                                                                                 drop_repeats=True,
                                                                                 relocate=opts.ortswechsel, opening=opts.oeffnen,
-                                                                                steps=steps, named=named if learned else None)  # fmt: skip
+                                                                                steps=steps, named=named if learned else None, moved=moved)  # fmt: skip
                 if obj is not None:
                     # Wahl relativ zur Rohspur: andere Hand, wenn genau eine der beiden Wahlen getauscht hat
                     final = (["andere" if (a == "andere") != (b == "andere") else "haupt" for a, b in zip(choice, choice2)]
                              if len(choice) == len(choice2) else list(choice2))  # fmt: skip
                     obj.meta.update(wanted, hand_choice=final)
                     if learned:
-                        obj.meta["gremium"] = learned
+                        obj.meta["gremium"] = {**learned, "steps": [{**s, "umzug": True} if "umzug" in s else s for s in learned["steps"]]}
                     if replay_info:
                         obj.meta.update(replay_info)
                     obj.save(cache)

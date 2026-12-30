@@ -68,22 +68,38 @@ All models run locally; after setup, no video leaves your machine. Command-line 
 ```
 
 **Use your own video.** Film a person moving one or more solid objects on a table, with the hands and objects clearly
-visible and the camera standing still. Put the clip into `Trainings_Videos\` so that it can be used for training later:
+visible. Then run, with the path to your clip:
 
 ```powershell
-.venv\Scripts\python scripts\video_to_trajectory.py Trainings_Videos\my_clip.mp4 --object-prompt auto --preview --compare
+.venv\Scripts\python scripts\video_to_trajectory.py test_clip.mp4 --preview --compare
 ```
 
-With `auto`, a local vision-language model names the objects. You can also name them yourself: commas separate synonyms,
-slashes separate different objects (`--object-prompt "mug,cup / book"`). The results land in `data\from_video\`:
+`--preview` draws the tracked hand and objects into the video, `--compare` shows the video next to the simulated robot.
+This takes a few minutes per clip, and the results land in `data\from_video_test\`:
 
 | File | Content |
 |---|---|
-| `my_clip_task.json` | the task as understood from the video |
-| `my_clip_schritte.txt` | the same steps as sentences (in German) |
-| `my_clip.npz` | the robot trajectory |
-| `my_clip_preview.mp4` | the video with tracked hand and object |
-| `my_clip_compare.mp4` | video and simulated robot side by side, with the understood steps in words next to them |
+| `test_clip_task.json` | the task as understood from the video |
+| `test_clip_schritte.txt` | the same steps as sentences (in German) |
+| `test_clip.npz` | the robot trajectory |
+| `test_clip_preview.mp4` | the video with tracked hand and objects (`--preview`) |
+| `test_clip_compare.mp4` | video and simulated robot side by side, with the understood steps in words next to them (`--compare`) |
+
+A local vision-language model names the objects. You can also name them yourself: commas separate synonyms, slashes
+separate different objects (`--object-prompt "mug,cup / book"`). Clips stored in `Trainings_Videos\` are kept as training
+material; their results go to `data\from_video\` instead.
+
+**Annotate videos in the graphical interface** and let the system learn from them:
+
+```powershell
+.venv\Scripts\python scripts\bewerten.py
+```
+
+The page opens in your browser at http://127.0.0.1:8765 and can only be reached from your own computer; `Ctrl+C` in the
+terminal stops it. Drag new videos into the window, switch on *Mitschreiben* (record) and press `G` when the hand grasps
+and `L` when it lets go, or have a suggestion computed and correct it. Finished videos are saved as an annotation table
+next to the clips, and *Daraus lernen* (learn from this) trains the understanding network on them. The interface is in
+German.
 
 **Train a policy** on all clips processed this way, then watch it in new scenes:
 

@@ -115,6 +115,10 @@ def split_steps(steps: list[dict], dets, ranges, width: int) -> tuple[list[dict]
     all_ = [(sp, dets.t[a:b], arrivals(sp, dets.t[a:b])) for sp in spots(dets, ranges, width) for a, b in [ranges[sp.shot]]]
     out, owner = [], []
     for k, st in enumerate(steps):
+        if "umzug" in st:  # schon einzeln verfolgt (movers.py)
+            out.append(st)
+            owner.append(k)
+            continue
         g, r = st["t_grasp"], st["t_release"]
         si = next((i for i, (a, b) in enumerate(ranges) if dets.t[a] <= g and r <= dets.t[b - 1]), None)
         after = min(steps[k + 1]["t_grasp"] if k + 1 < len(steps) else np.inf, r + CHECK)

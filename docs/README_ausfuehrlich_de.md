@@ -1120,6 +1120,30 @@ YouTube weiterhin nur in einem Clip. Bericht: `data/eval/verstehen_kaesten_szene
 
 Was der Roboter daraus macht, steht in Phase 3 („Ausweichen gelernt“). Bericht: `data/eval/verstehen_raumlage_relation_20261230.md`.
 
+**Mehrere gleiche Gegenstände schnell nacheinander** (31.12., Standard): In YT24 stellt eine Frau fünf Dosen in unter drei Sekunden um. Das Gremium sieht
+dabei *ein* langes Halten, denn die Pausen sind kürzer als eine halbe Sekunde. Die Objekterkennung sieht die Dosen aber in jedem Bild:
+
+- **Jeder Gegenstand wird einzeln verfolgt** (`movers.py`, rund eine Sekunde je Clip, ohne Grafikkarte). Ziehen in einem Schritt mehrere nacheinander um und
+  bleibt jeder liegen, während der nächste bewegt wird, werden daraus einzelne Schritte. `--no-umzuege` schaltet das ab; es wirkt nur ohne vorgegebene Namen.
+- **Was nicht zählt:** Schiebt sich ein Arm davor, wandert nur eine Kante des Kastens. Springt eine Spur auf den Nachbarn, taucht der alte Gegenstand an seinem
+  Platz wieder auf.
+- **Dasselbe Exemplar:** Zwei Dosen, die gleichzeitig zu sehen sind, gelten nicht mehr als eine, auch wenn die zweite dort landet, wo die erste stand.
+- **Namen:** Gleiche Gegenstände dürfen gleich heißen. Vorher bekam jeder Name nur einen Gegenstand, und in vier Schritten hieß eine Dose „blauer Stift“.
+
+| ohne Labels | YouTube (15) | Training | T1–T23 | Set B |
+|---|---|---|---|---|
+| gefundene Schritte | 93 → 93 von 137 | 30 → 30 von 32 | 36 → 36 von 36 | 23 → 23 von 30 |
+| Art des Gegenstands richtig benannt | 91 → 96 von 117 | 23 → 23 von 32 | 23 → 23 von 36 | 25 → 26 von 30 |
+
+- **YT24:** 8 → 14 Schritte. Gezählt an Einzelbildern sind es etwa 22 Umzüge; alle 14 gehören zu einem davon. Die übrigen verdeckt der Arm. Eine Annotation für
+  den Clip fehlt noch, deshalb steht er nicht in der Tabelle.
+- **Grenze:** Auf den annotierten Clips bringt die Aufteilung keinen zusätzlichen Schritt; bei YT23 leistete die Bestandsaufnahme dasselbe. Die Schwellen sind
+  an YT23, YT24 und YT26 entstanden, auf neuem Material sind sie ungeprüft. Auf den eigenen 61 Clips sind Bahnen und Szenen unverändert.
+- **Verworfen:** alle Gegenstände zugleich mit SAM 2 verfolgen (7,5 Minuten je Videominute, und die Masken laufen bei schnellen Umzügen auf derselben Dose zusammen); ein
+  gelernter Filter für Umzüge (zu wenige Beispiele, er wählte immer „nie benutzen“).
+
+Berichte: `data/eval/eval_umz_yt_report_20261231_001316.md`, `{train,test,setb}_report_20261231_{001543,001453,001219}.md`.
+
 **Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
 314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
 Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
@@ -1600,6 +1624,7 @@ vidlearn/understand/model.py, train.py, decode.py  Netz (verschiedene Größen),
 vidlearn/understand/apply.py  Gremium in der Pipeline (`--verstehen netz`): fertiges Modell, Schritte und Zeiten je Video
 vidlearn/video/storyboard.py  Drehbuch: welcher Gegenstand in welchem Schritt (Qwen, lokal), bevor gesucht und verfolgt wird
 vidlearn/video/camera_motion.py, inventory.py  Kamerabewegung herausrechnen; belegte Plätze, verschmolzene Schritte teilen
+vidlearn/video/movers.py  jeden erkannten Gegenstand einzeln verfolgen, schnelle Serien in Schritte teilen
 vidlearn/video/step_carries.py  Welcher Gegenstand gehört zu jedem gelernten Schritt (SAM 2 vorwärts, rückwärts, notfalls Hand)
 vidlearn/understand/agents.py  Gremium: Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
 vidlearn/understand/watch.py, action.py  Zuschauer: Qwen und InternVL (Bilder), V-JEPA 2 (Bewegung)

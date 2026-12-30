@@ -869,10 +869,20 @@ def object_steps(results: list[StateResult]) -> list[dict]:
     return sorted(steps, key=lambda s: s["t_grasp"] if s["t_grasp"] is not None else -1.0)
 
 
-def object_names(results: list[StateResult], dets: FrameDetections) -> list[int]:
+# Die Erkennungen widersprechen dem Drehbuch nur, wenn Name und Gegenstand eindeutig zusammengehören: so viel Anteil hat der Name an seinen
+# Erkennungen, und so viel Anteil hat er an allen Erkennungen dieses Namens
+OWN_NAME, ONLY_ONE = 0.6, 0.7
+
+
+def object_names(results: list[StateResult], dets: FrameDetections, told: list[int | None] | None = None) -> list[int]:
     """Objektgruppe (Index in dets.meta["groups"]) je Objekt: Erkennungen am ruhenden Objekt werden nach den
     Begriffen ihrer Gruppe gezählt; Zuordnung nach dem Anteil je Gruppe (Begriffe, die mehreren Gruppen angehören,
-    zählen nicht)."""
+    zählen nicht).
+    told: laut Drehbuch heißt der Gegenstand so (None = unbekannt, dann zählt die Mehrheit seiner eigenen Erkennungen); mehrere dürfen gleich
+    heißen. Die Objekterkennung widerspricht nur mit einem Namen, den sie (fast) allein diesem Gegenstand gibt (TT4: "blue box" statt zweimal
+    "brown beer") – ähnliche kann sie nicht trennen (YT27: jeder Stein war "orange candy"). Ohne told trägt jede Gruppe höchstens einen Gegenstand
+    (vorgegebene Namen: je Begriff ein Exemplar) – bei fünf gleichen Dosen hieß so eine "can", die übrigen bekamen die restlichen Namen
+    (YT24: "blue pen")."""
     groups = dets.meta.get("groups") or [dets.meta.get("prompts", [])]
     prompts = dets.meta.get("prompts", [])
     owner = {t: [g for g, terms in enumerate(groups) if t in terms] for t in prompts}
@@ -885,6 +895,10 @@ def object_names(results: list[StateResult], dets: FrameDetections) -> list[int]
                 if len(gs) == 1 and _iou_boxes(dets.box[m], tr.boxes[f]) > 0.5:
                     S[i, gs[0]] += dets.score[m]
     share = S / np.maximum(S.sum(0, keepdims=True), 1e-9)
+    if told is not None:
+        best, k = S.argmax(1), np.arange(len(S))
+        sure = (S[k, best] >= np.maximum(OWN_NAME * S.sum(1), 1e-9)) & (share[k, best] >= ONLY_ONE)
+        return [int(b) if g is None or s else g for b, s, g in zip(best, sure, told)]
     out = [-1] * len(results)
     free_g = set(range(len(groups)))
     for _ in range(min(len(results), len(groups))):
