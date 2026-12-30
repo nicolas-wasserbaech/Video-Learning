@@ -215,12 +215,40 @@ def vary_retreat(pos: np.ndarray, k_release: int, dt: float, turn: float = 0.0, 
     return out
 
 
+def vary_carry(pos: np.ndarray, side: float = 0.0, rise: float = 0.0, edge: float = 0.25) -> np.ndarray:
+    """Tragweg abwandeln: im Mittelteil um `side` [m] quer zur Strecke und um `rise` [m] nach oben versetzt; Anfang und Ende bleiben
+    (weicher Übergang über den Anteil `edge` der Strecke). Wie vary_retreat keine Regel, sondern ein Versuch der Datenmaschine."""
+    if len(pos) < 3 or not (side or rise):
+        return pos
+    way = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pos, axis=0), axis=1))])
+    u = way / max(way[-1], 1e-9)
+    w = np.clip(np.minimum(u, 1 - u) / edge, 0, 1)
+    w = w * w * (3 - 2 * w)
+    d = (pos[-1] - pos[0])[:2]
+    n = np.array([-d[1], d[0]]) / max(float(np.linalg.norm(d)), 1e-9)
+    return pos + w[:, None] * np.array([side * n[0], side * n[1], rise])
+
+
+def connect(a: np.ndarray, b: np.ndarray, dt: float, leave=None, arrive=None) -> np.ndarray:
+    """Verbindungsbewegung von a nach b (ohne a selbst), Tempo nach Min-Jerk: gerade, oder als Bogen, der a zunächst in Richtung `leave`
+    verlässt und b aus Richtung `arrive` erreicht (Versätze [m] der beiden Stützpunkte einer Bézierkurve)."""
+    bow = leave is not None or arrive is not None
+    c1 = a + (b - a) / 3 if leave is None else a + np.asarray(leave, float)
+    c2 = b + (a - b) / 3 if arrive is None else b + np.asarray(arrive, float)
+    at = lambda s: ((1 - s) ** 3 * a + 3 * (1 - s) ** 2 * s * c1 + 3 * (1 - s) * s**2 * c2 + s**3 * b) if bow else a + s * (b - a)  # noqa: E731
+    way = at(np.linspace(0, 1, 50)[:, None])
+    dist = float(np.linalg.norm(np.diff(way, axis=0), axis=1).sum())
+    n = max(1, int(round(float(np.clip(dist / APPROACH_SPEED, 1.0, 3.0)) / dt)))
+    return at(_min_jerk(np.arange(1, n + 1) / n)[:, None])
+
+
 def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_quat, dt: float | None = None,
              near: float = NEAR_RADIUS, margin: float = BLEND_MARGIN, retreat_s: float = RETREAT_S,
              compress: bool = True, variant: dict | None = None) -> Transferred:  # fmt: skip
     """Quelle auf eine neue Szene umrechnen (Objekt bei obj_pos/obj_quat, Ablage der Objektmitte bei place_pos).
     compress=False: menschliches Verweilen nicht kürzen (nur zu schnelle Abschnitte strecken).
-    variant: {"turn": rad, "lift": m} – abgewandelter Rückzug (vary_retreat), sonst wie im Video."""
+    variant: abgewandelte Bewegung, sonst wie im Video: "turn" [rad] und "lift" [m] für den Rückzug (vary_retreat), "side" und "rise" [m] für
+    den Tragweg (vary_carry), "leave" und "arrive" (Versätze [m]) für den Weg zum Gegenstand (connect)."""
     dt = dt or src.dt
     obj_pos, place_pos = np.asarray(obj_pos, float), np.asarray(place_pos, float)
     ig, ir = src.i_grasp, src.i_release
@@ -252,6 +280,8 @@ def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_qua
         carry_mode = "blend"
         wc = _blend_weight(src.pos[ig:ic], margin)
         pos[ig - i0 : ic - i0] = src.pos[ig:ic] @ R.T + (1 - wc)[:, None] * d_obj + wc[:, None] * d_goal
+    variant = variant or {}
+    pos[ig - i0 : ic - i0] = vary_carry(pos[ig - i0 : ic - i0], float(variant.get("side", 0.0)), float(variant.get("rise", 0.0)))
     if variant:
         pos = vary_retreat(pos, ic - i0, src.dt, float(variant.get("turn", 0.0)), float(variant.get("lift", 0.0)))
     yaw = src.yaw[i0:i_end] + dpsi
@@ -261,11 +291,11 @@ def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_qua
     # 3) Verbindung von der Startpose (Min-Jerk)
     start_pos = np.asarray(start_pos, float)
     start_yaw = yaw_from_quat(start_quat)
-    dist = float(np.linalg.norm(pos[0] - start_pos))
-    n_c = max(1, int(round(float(np.clip(dist / APPROACH_SPEED, 1.0, 3.0)) / src.dt)))
+    way = connect(start_pos, pos[0], src.dt, variant.get("leave"), variant.get("arrive"))
+    n_c = len(way)
     s = _min_jerk(np.arange(1, n_c + 1) / n_c)
     yaw0 = start_yaw + wrap(yaw[0] - start_yaw)
-    pos = np.vstack([start_pos + s[:, None] * (pos[0] - start_pos), pos])
+    pos = np.vstack([way, pos])
     yaw = np.concatenate([yaw0 + s * (yaw[0] - yaw0), yaw])
     grip = np.concatenate([np.full(n_c, 0.0), grip])
     actions = np.column_stack([pos, np.array([topdown_quat(y) for y in yaw]), grip])
@@ -274,6 +304,6 @@ def transfer(src: SourceDemo, obj_pos, obj_quat, place_pos, start_pos, start_qua
         traj = traj.resample(dt)
         yaw = np.interp(np.arange(len(traj)) * dt, np.arange(len(yaw)) * src.dt, yaw)
     info = {"rotation_deg": float(np.degrees(dpsi)), "time_ratio": f, "connect_steps": n_c, "cropped_from": int(i0),
-            "carry_mode": carry_mode, "variant": dict(variant or {}),
+            "carry_mode": carry_mode, "variant": dict(variant),
             "carry_extra_m": float(np.linalg.norm((d_goal - d_obj)[:2]))}  # fmt: skip
     return Transferred(traj, yaw, info)

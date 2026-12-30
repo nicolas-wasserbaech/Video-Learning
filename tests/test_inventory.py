@@ -111,37 +111,64 @@ def test_labels_name_the_held_and_the_next_object():
             assert np.abs(img[98:102, x + 20].astype(int) - c).sum(1).min() < 60
 
 
-def test_layout_from_the_image_keeps_distances():
-    """Lagen aus dem Bild: Eine Dosenreihe mit 9 cm Abstand bleibt eine; ein von weit außerhalb geholter Gegenstand rückt nur an den Rand."""
+def _filmed(xy, K, R, h, width=0.06):
+    """Bildbox einer Dose (`width` breit) bei xy auf dem Tisch, Kamera in der Höhe h über dem Ursprung: Unterkante = vorderer Fußpunkt."""
+    near = np.array([*xy, -h]) - np.array([*(np.asarray(xy) / np.linalg.norm(xy) * width / 2), 0.0])
+    c = R.T @ near
+    u, v, w = K.fx * c[0] / c[2] + K.cx, K.fy * c[1] / c[2] + K.cy, K.fx * width / c[2]
+    return [u - w / 2, v - 2 * w, w, 2 * w]
+
+
+def _row(pitch, h):
     from vidlearn.video.geometry import Intrinsics, cam_to_table_rotation
-    from vidlearn.video.retarget import WS_HI, WS_LO, image_layout, image_to_robot
 
-    K, R, h = Intrinsics.from_fov(640, 480, 60.0), cam_to_table_rotation(40.0, False), 0.6
-    shot = {"a": 0, "b": 100, "K": (K.fx, K.fy, K.cx, K.cy), "R": R}
-
-    def box(xy):  # Dose, 6 cm breit: Bildbox, deren Unterkante der vordere Fußpunkt ist
-        near = np.array([*xy, -h]) - np.array([*(np.asarray(xy) / np.linalg.norm(xy) * 0.03), 0.0])
-        c = R.T @ near
-        u, v, w = K.fx * c[0] / c[2] + K.cx, K.fy * c[1] / c[2] + K.cy, K.fx * 0.06 / c[2]
-        return [u - w / 2, v - 2 * w, w, 2 * w]
-
+    K, R = Intrinsics.from_fov(640, 480, 60.0), cam_to_table_rotation(pitch, False)
     mid = R @ np.array([0.0, 0.0, 1.0])
     mid = (mid * (-h / mid[2]))[:2]  # Bildmitte auf dem Tisch
     side = np.array([-mid[1], mid[0]]) / np.linalg.norm(mid)
+    return K, R, mid, side, {"a": 0, "b": 100, "K": (K.fx, K.fy, K.cx, K.cy), "R": R, "offset": np.array([0.0, 0.0, h])}
+
+
+def test_layout_from_the_image_keeps_distances():
+    """Lagen aus dem Bild: Eine Dosenreihe mit 9 cm Abstand bleibt eine; ein von weit außerhalb geholter Gegenstand rückt nur an den Rand."""
+    from vidlearn.video.retarget import WS_HI, WS_LO, _shot_point, footprint, image_layout, image_to_robot
+
+    h = 0.6
+    K, R, mid, side, shot = _row(40.0, h)
     row = [mid + side * d for d in (-0.18, -0.09, 0.0, 0.09, 0.18)]
-    places = [(i, box(p)) for i, p in enumerate(row)] + [(50, None)]
-    lay, m = image_layout(places, [shot], h)
+    pts = [footprint(lambda uv: _shot_point(shot, 0, uv), _filmed(p, K, R, h)) for p in row]
+    lay, m = image_layout([*pts, None])
     assert lay[5] is None and m["scale"] == 1.0
     gaps = [np.linalg.norm(b - a) for a, b in zip(lay[:4], lay[1:5])]
     assert np.allclose(gaps, 0.09, atol=0.012)
-    far, m2 = image_layout(places[:5] * 3 + [(0, box(mid + side * 1.0))], [shot], h)
+    far, m2 = image_layout([*pts * 3, mid + side])
     assert m2["scale"] == 1.0 and np.allclose(far[1] - far[0], lay[1] - lay[0], atol=1e-6)
     assert ((far[-1] >= WS_LO) & (far[-1] <= WS_HI)).all()
     # dieselbe Abbildung für Bezüge und liegende Gegenstände
     frame = {"shots": [shot], "layout": m, "first": 0}
-    c = K.fx, K.fy
     q = R.T @ np.array([*row[1], -h])
-    assert np.allclose(image_to_robot(frame, 3, (c[0] * q[0] / q[2] + K.cx, c[1] * q[1] / q[2] + K.cy), 0.0), lay[1], atol=0.012)
+    assert np.allclose(image_to_robot(frame, 3, (K.fx * q[0] / q[2] + K.cx, K.fy * q[1] / q[2] + K.cy), 0.0), lay[1], atol=0.012)
+
+
+def test_hand_and_box_give_the_height_of_each_camera(monkeypatch):
+    """Kamerahöhe (= Maßstab) aus Hand und Kasten beim Greifen und Ablegen; ein Gegenstand, der in Kamera A abgelegt und in B gegriffen wird,
+    verbindet beide Kameras. Eine zu hohe Schätzung der Hand (Ausreißer) kippt den Median nicht."""
+    from vidlearn.video import retarget as rt
+
+    ha, hb = 0.5, 0.2
+    (Ka, Ra, ma, sa, _), (Kb, Rb, mb, sb, _) = _row(55.0, ha), _row(20.0, hb)
+    n = 100
+    pos = {0: (ma, "a"), 1: (ma + 0.1 * sa, "a"), 2: (mb, "b"), 3: (mb + 0.1 * sb, "b")}  # Ereignis → Ort in der eigenen Kamera
+    box = {k: _filmed(p, *((Ka, Ra, ha) if c == "a" else (Kb, Rb, hb))) for k, (p, c) in pos.items()}
+    places = [{"t": 1.0, "obj": 0, "at": ((10, box[0]), (40, box[1]))}, {"t": 6.0, "obj": 0, "at": ((60, box[2]), (90, box[3]))}]
+    hand = np.zeros((n, 3))
+    for (i, (p, c)) in zip((10, 40, 60, 90), pos.values()):
+        hand[i - 3 : i + 4] = (np.array([*p, rt.HAND_H - (ha if c == "a" else hb)]) @ (Ra if c == "a" else Rb))
+    monkeypatch.setattr(rt, "grasp_points", lambda track, K: hand)
+    track = SimpleNamespace(t=np.arange(n) / 10, valid=np.ones(n, bool), image_lm=np.full((n, 21, 3), 0.5))
+    heights, links = rt.camera_heights(track, [(0, 50), (50, 100)], [(Ka, Ra), (Kb, Rb)], [0, 1], places)
+    assert abs(heights[0] - ha) < 0.02 and abs(heights[1] - hb) < 0.01
+    assert [g for g, _ in links[1]] == [0] and np.allclose(links[1][0][1], pos[1][0] - pos[2][0], atol=0.03)
 
 
 def test_no_box_before_the_object_comes_into_sight():

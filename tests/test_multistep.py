@@ -461,6 +461,28 @@ def test_support_platform_from_image_box_is_placed_and_trajectory_puts_on_top():
     env.close()
 
 
+def test_tower_on_a_support_is_raised_at_every_level(monkeypatch):
+    """Ein Turm auf einer Unterlage: Auch der zweite Würfel liegt um deren Höhe höher (YT1: er stieß den ersten herunter)."""
+    from types import SimpleNamespace as NS
+
+    import vidlearn.video.pipeline as pl
+    from vidlearn.sim.trajectory import Trajectory
+
+    acts = np.tile(np.array([0.45, 0.0, 0.2, 0, 1, 0, 0, 0], float), (200, 1))
+    acts[60, :3], acts[160, :3] = [0.45, 0.0, 0.03], [0.45, 0.0, 0.08]
+    scene = {"cubes": {"red": [0.6, -0.2, 0.0], "blue": [0.6, 0.2, 0.0]}, "zones": [[0.45, 0.0]]}
+    desc = spec_task_desc(2, [{"obj": 0, "goal": "zone", "ref": 0}, {"obj": 1, "goal": "on", "ref": 0}])
+    traj = Trajectory("ee_abs", 0.05, acts, {"task": "spec", "task_desc": desc, "scene": scene})
+    step = lambda a, b, goal: NS(t_release=1.0, traj_idx=(a, b), goal_type=goal["type"], goal=goal)  # noqa: E731
+    spec = NS(steps=[step(20, 60, {"type": "on", "ref": 2, "ref_box": [0, 0, 9, 9]}), step(120, 160, {"type": "on", "ref": 0})],
+              objects=[NS(role="moved", name="a"), NS(role="moved", name="b"),
+                       NS(role="reference", name="box", xy=None, half_size=None, yaw=None)])  # fmt: skip
+    monkeypatch.setattr(pl, "_platform", lambda *a, **k: (np.array([0.45, 0.0]), 0.0, 0.06, 0.06, 0.03))
+    pl.add_reference_objects(NS(retarget=NS(trajectory=traj)), spec)
+    assert [(s["goal"], s["ref"]) for s in traj.meta["task_desc"]["steps"]] == [("on", 2), ("on", 0)]
+    assert traj.actions[60, 2] == pytest.approx(0.06) and traj.actions[160, 2] == pytest.approx(0.11)
+
+
 def test_platform_far_from_release_stays_on_if_seen_in_image():
     """Unterlage laut Projektion weit neben dem Ablagepunkt: "auf" aus dem Bild bleibt "auf" (Unterlage wird unter den
     Ablagepunkt geschoben, TT5/TT6/TT8), "auf" nur aus dem gemessenen Abstand (max_shift) wird "neben"."""

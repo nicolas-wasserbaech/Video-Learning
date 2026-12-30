@@ -24,9 +24,9 @@ def hand_template(aperture: float) -> np.ndarray:
     thumb_base = wrist + np.array([0.03, -0.03, -0.01])
     for k, s in enumerate((0.0, 1 / 3, 2 / 3, 1.0)):
         lm[1 + k] = thumb_base + s * (thumb_tip - thumb_base)
-    mcp_y = (0.03, 0.01, -0.01, -0.03)  # Zeige-, Mittel-, Ring-, Kleinfinger
-    for f, y in enumerate(mcp_y):
-        mcp = np.array([-0.045, y, 0.05])
+    mcp_xy = ((0.088, 0.030), (0.092, 0.009), (0.085, -0.0125), (0.075, -0.034))  # Zeige- bis Kleinfinger, ab Handgelenk (geometry.PALM)
+    for f, (x, y) in enumerate(mcp_xy):
+        mcp = wrist + np.array([x, y, -0.02])
         tip = index_tip if f == 0 else np.array([-0.01, y + 0.005 * f, 0.005])
         for k, s in enumerate((0.0, 1 / 3, 2 / 3, 1.0)):
             lm[5 + 4 * f + k] = mcp + s * (tip - mcp)

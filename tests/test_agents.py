@@ -44,6 +44,21 @@ def test_action_look_batches_all_windows(video):
     assert len(r["t"]) == 16 == sum(seen) and r["p"].shape == (16, 174) and max(seen) <= V.BATCH
 
 
+def test_slow_motion_looks_twice_as_often_with_half_the_window(video):
+    """Zeitlupe 2: doppelt so viele Fenster, je halb so lang – die Zeiten bleiben die des Videos; eigener Ordner."""
+    seen = []
+    fake = lambda b: (seen.append(b), np.full((len(b), 174), 1 / 174))[1]  # noqa: E731
+    r = V.look(video, "kurz", 0.0, 4.0, fake, slow=2)
+    assert len(r["t"]) == 32 and np.allclose(np.diff(r["t"]), V.ACTION_LOOKS["kurz"][1] / 2) and r["t"][-1] < 4
+    move = lambda x: np.abs(np.diff(x.astype(float), axis=0)).mean()  # noqa: E731
+    normal = next(V.windows(video, np.array([2.0]), 0.5))[0]
+    slow = next(V.windows(video, np.array([2.0]), 0.25))[0]
+    assert move(np.stack(slow)) < move(np.stack(normal))  # im selben Fenster bewegt sich weniger
+    from vidlearn.understand.watch import slow_dir
+
+    assert slow_dir(V.ACTION_DIR, 1) == V.ACTION_DIR and slow_dir(V.ACTION_DIR, 2) != V.ACTION_DIR
+
+
 def test_verbs_group_classes_by_first_word():
     lab = ["Picking [something] up", "Putting [something] on a surface", "Putting [something] into [something]", "[Something] falling"]
     names, idx = V.verbs(lab)

@@ -24,7 +24,8 @@ import io
 import json
 import sys
 import time
-from contextlib import redirect_stdout
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 
 from vidlearn.paths import DATA_DIR, ROOT, VIDEO_OUT_DIR
@@ -49,6 +50,56 @@ def find_video(folder: Path, name: str) -> Path | None:
         return exact
     more = sorted(p for p in folder.glob(f"{name}_*") if p.suffix.lower() in VIDEO_SUFFIXES)
     return more[0] if len(more) == 1 else None
+
+
+def evaluate_clip(name: str, ann: Annotation, video: Path, out: Path, opts: PipelineOptions, verbose: bool = False) -> tuple[list[EvalRow], float]:
+    """Ein Clip durch die Pipeline, verglichen mit seiner Annotation: (Zeile je Schritt, Dauer [s])."""
+    t0 = time.time()
+    try:
+        with nullcontext() if verbose else redirect_stdout(io.StringIO()):
+            result = run_video(video, out / f"{name}.npz", opts)
+        rep = result.retarget.report
+        note = f"{rep['n_grasps']} Greifphasen" if rep["n_grasps"] != 1 else ""
+        if ann.cuts or (result.ranges and len(result.ranges) > 1):  # Schnitte: erkannt vs. annotiert
+            n_cut = max(len(result.ranges or []) - 1, 0)
+            cut = f"Schnitte {n_cut} (annotiert {ann.cuts if ann.cuts is not None else '?'})"
+            if result.skip:
+                cut += f", {len(result.skip)} Einstellung(en) übersprungen"
+            note = "; ".join(x for x in (note, cut) if x)
+        if result.replays:  # zeitverzögerte Schnitte (Wiederholung übersprungen)
+            rep = ", ".join(f"Wiederholung nach Schnitt {r['t_cut']:.1f} s ({r['delay']:.1f} s)" for r in result.replays)
+            note = "; ".join(x for x in (note, rep) if x)
+        if ann.remark:
+            note = "; ".join(x for x in (note, ann.remark) if x)
+        det = result.spec.steps if result.spec is not None else []
+        n_complete = sum(st.t_release is not None for st in det)  # nur Schritte mit erkanntem Ablegen zählen
+        trk = (result.sim.tracking_err_max or 0) * 1000
+
+        def ref_name(d):  # Name des Bezugs (Unterlage, Nachbar oder bewegtes Objekt), None = keiner
+            i = None if d is None or d.goal_type == "free" else d.goal.get("ref")
+            objs = result.spec.objects if result.spec is not None else []
+            return objs[i].name if i is not None and 0 <= i < len(objs) else None
+
+        if len(ann.steps) <= 1:  # ein Schritt: erstes Greifen / letztes Ablegen (wie bisher)
+            new = [EvalRow(name, ann, result.t_grasp, result.t_release, result.sim.success, trk, note,
+                           det[-1].goal_type if det else None, n_complete,
+                           ref_detected=ref_name(det[-1] if det else None))]  # fmt: skip
+        else:  # Schritt für Schritt
+            new = []
+            labels = [o.lower() for o in ann.objects]  # Reihenfolge = Objektgruppen im Prompt
+            groups = (result.spec.meta.get("object_groups") or []) if result.spec is not None else []
+            for k, st in enumerate(ann.steps):
+                d = det[k] if k < len(det) else None
+                a = Annotation(f"{name} #{k + 1}", st.grasp, st.release, ann.prompt, st.goal, ann.steps)
+                ok = None
+                if len(labels) > 1 and d is not None and d.obj < len(groups) and st.label:
+                    ok = groups[d.obj] == labels.index(st.label.strip().lower())
+                new.append(EvalRow(a.name, a, d.t_grasp if d else None, d.t_release if d else None, result.sim.success,
+                                   trk, note if k == 0 else "", d.goal_type if d else None,
+                                   n_complete if k == 0 else None, ok, ref_name(d)))  # fmt: skip
+    except Exception as e:  # ein fehlerhaftes Video soll die Auswertung nicht abbrechen
+        new = [EvalRow(name, ann, None, None, False, None, f"Fehler: {e}")]
+    return new, time.time() - t0
 
 
 def main() -> int:
@@ -91,6 +142,9 @@ def main() -> int:
                         "gegriffen wird, danach Hand und Objekte suchen; --no-drehbuch = Aufzählung für den ganzen Clip")
     ap.add_argument("--oeffnen", action=argparse.BooleanOptionalAction, default=False,
                     help="Loslassen auch am Öffnen der Hand erkennen, Option (siehe video_to_trajectory.py --oeffnen)")
+    ap.add_argument("--prozesse", type=int, default=1,
+                    help="so viele Clips gleichzeitig; mehr als 1 nur, wenn die teuren Zwischenergebnisse (Hände, Objekte, Masken) schon da sind "
+                         "– sonst reicht der Grafikspeicher nicht")
     ap.add_argument("--verbose", action="store_true", help="Ausgaben der Pipeline anzeigen")
     args = ap.parse_args()
 
@@ -112,72 +166,27 @@ def main() -> int:
     names = [n for n in anns if not args.only or n in args.only]
     print(f"{len(names)} annotierte Videos aus {args.annotations}")
 
-    rows: list[EvalRow] = []
+    jobs = []
     for name in names:
-        ann = anns[name]
         video = find_video(folder, name)
         if video is None:
             print(f"  {name}: Video nicht gefunden – übersprungen")
             continue
-        prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(ann.prompt))
+        prompt = prompts.get(name) or ("auto" if args.no_labels else object_prompt(anns[name].prompt))
         opts = PipelineOptions(object_prompt=prompt, redetect=args.redetect, tracker=args.tracker,
                                static_objects=args.static_objects, zustandswechsel=args.zustandswechsel,
                                ortswechsel=args.ortswechsel, oeffnen=args.oeffnen, verstehen=args.verstehen,
                                drehbuch=args.drehbuch, kamerabewegung=args.kamerabewegung, bestand=args.bestand)
-        t0 = time.time()
-        log = io.StringIO()
-        try:
-            if args.verbose:
-                result = run_video(video, args.out / f"{name}.npz", opts)
-            else:
-                with redirect_stdout(log):
-                    result = run_video(video, args.out / f"{name}.npz", opts)
-            rep = result.retarget.report
-            note = f"{rep['n_grasps']} Greifphasen" if rep["n_grasps"] != 1 else ""
-            if ann.cuts or (result.ranges and len(result.ranges) > 1):  # Schnitte: erkannt vs. annotiert
-                n_cut = max(len(result.ranges or []) - 1, 0)
-                cut = f"Schnitte {n_cut} (annotiert {ann.cuts if ann.cuts is not None else '?'})"
-                if result.skip:
-                    cut += f", {len(result.skip)} Einstellung(en) übersprungen"
-                note = "; ".join(x for x in (note, cut) if x)
-            if result.replays:  # zeitverzögerte Schnitte (Wiederholung übersprungen)
-                rep = ", ".join(f"Wiederholung nach Schnitt {r['t_cut']:.1f} s ({r['delay']:.1f} s)" for r in result.replays)
-                note = "; ".join(x for x in (note, rep) if x)
-            if ann.remark:
-                note = "; ".join(x for x in (note, ann.remark) if x)
-            det = result.spec.steps if result.spec is not None else []
-            n_complete = sum(st.t_release is not None for st in det)  # nur Schritte mit erkanntem Ablegen zählen
-            trk = (result.sim.tracking_err_max or 0) * 1000
+        jobs.append((name, anns[name], video, args.out, opts, args.verbose))
 
-            def ref_name(d):  # Name des Bezugs (Unterlage, Nachbar oder bewegtes Objekt), None = keiner
-                i = None if d is None or d.goal_type == "free" else d.goal.get("ref")
-                objs = result.spec.objects if result.spec is not None else []
-                return objs[i].name if i is not None and 0 <= i < len(objs) else None
-
-            if len(ann.steps) <= 1:  # ein Schritt: erstes Greifen / letztes Ablegen (wie bisher)
-                new = [EvalRow(name, ann, result.t_grasp, result.t_release, result.sim.success, trk, note,
-                               det[-1].goal_type if det else None, n_complete,
-                               ref_detected=ref_name(det[-1] if det else None))]  # fmt: skip
-            else:  # Schritt für Schritt
-                new = []
-                labels = [o.lower() for o in ann.objects]  # Reihenfolge = Objektgruppen im Prompt
-                groups = (result.spec.meta.get("object_groups") or []) if result.spec is not None else []
-                for k, st in enumerate(ann.steps):
-                    d = det[k] if k < len(det) else None
-                    a = Annotation(f"{name} #{k + 1}", st.grasp, st.release, ann.prompt, st.goal, ann.steps)
-                    ok = None
-                    if len(labels) > 1 and d is not None and d.obj < len(groups) and st.label:
-                        ok = groups[d.obj] == labels.index(st.label.strip().lower())
-                    new.append(EvalRow(a.name, a, d.t_grasp if d else None, d.t_release if d else None, result.sim.success,
-                                       trk, note if k == 0 else "", d.goal_type if d else None,
-                                       n_complete if k == 0 else None, ok, ref_name(d)))  # fmt: skip
-        except Exception as e:  # ein fehlerhaftes Video soll die Auswertung nicht abbrechen
-            new = [EvalRow(name, ann, None, None, False, None, f"Fehler: {e}")]
-        rows += new
-        row = new[0]
-        eg, er = row.err_grasp, row.err_release
-        print(f"  {name:16s} Aufnahme Δ {eg:+5.2f} s | Ablage Δ {er:+5.2f} s | Simulation {'Erfolg' if row.success else 'gescheitert'}"
-              f"  ({time.time() - t0:.0f} s)" if eg is not None and er is not None else f"  {name:16s} {row.note}")  # fmt: skip
+    rows: list[EvalRow] = []
+    with ProcessPoolExecutor(args.prozesse) if args.prozesse > 1 else nullcontext() as pool:
+        for new, seconds in pool.map(evaluate_clip, *zip(*jobs)) if pool and jobs else (evaluate_clip(*j) for j in jobs):
+            rows += new
+            row, name = new[0], new[0].name.split(" #")[0]
+            eg, er = row.err_grasp, row.err_release
+            print(f"  {name:16s} Aufnahme Δ {eg:+5.2f} s | Ablage Δ {er:+5.2f} s | Simulation {'Erfolg' if row.success else 'gescheitert'}"
+                  f"  ({seconds:.0f} s)" if eg is not None and er is not None else f"  {name:16s} {row.note}", flush=True)  # fmt: skip
 
     summary = summarize(rows, args.tolerance)
     md = format_markdown(rows, summary)

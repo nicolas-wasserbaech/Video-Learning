@@ -10,6 +10,11 @@ Türme, Unterlagen als Ziel oder als Nachbar (auch mit einem Würfel darauf), St
 stammt aus den Videobahnen (objektbezogen umgerechnet, segments.transfer); behalten werden nur Episoden, die in der
 Simulation gelingen *und* dabei keinen anderen Würfel verschieben (in einer Schrittfolge würde das einen früheren
 Schritt zerstören). Merkmale: Ziel = obs["goal"] (Grounding goal_kind "goal").
+
+Ausweichen lernen (`make_avoid_jobs`, 30.12.): Der Arm beginnt tief am gerade abgelegten Würfel, tief zwischen den Würfeln oder am Rand des
+Arbeitsraums, und oft steht ein Würfel im Weg. Reicht die Videobewegung nicht, probiert die Simulation andere Wege – erst kleine, dann
+größere Umwege – und behält den ersten, der gelingt, ohne etwas zu verschieben. Wie man um Hindernisse herumkommt, steht deshalb nirgends
+als Regel, die Policy lernt es aus diesen Folgen.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ import numpy as np
 
 from vidlearn.learn.datagen import load_sources, load_step_sources, record_episode
 from vidlearn.learn.dataset import save_dataset
-from vidlearn.learn.segments import transfer
+from vidlearn.learn.segments import transfer, wrap
 from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.ik import topdown_quat
 from vidlearn.sim.scene import CUBE_HALF
@@ -120,6 +125,86 @@ def make_skill_jobs(n: int, n_sources: int, seed0: int = 0, p_platform: float | 
     return jobs
 
 
+# ------------------------------------------------------------------------------------------------ Ausweichen
+AVOID_SEED0 = 110000  # Szenen-Seeds der Ausweich-Daten, Proben mit Policies ab AVOID_PROBE_SEED0
+AVOID_PROBE_SEED0 = 130000
+AVOID_STARTS = {"abgelegt": 0.5, "tief": 0.25, "rand": 0.25}
+P_IN_THE_WAY = 0.5  # Anteil der Zielscheiben-Aufträge mit einem Würfel zwischen Gegenstand und Ziel
+AVOID_TRIES = 8  # erster Versuch = Videobewegung, danach zufällige Umwege, die von Versuch zu Versuch größer werden dürfen
+EDGE_LO, EDGE_HI = np.array([0.28, -0.32]), np.array([0.72, 0.32])  # Rand des Arbeitsraums (retarget.WS_LO/WS_HI)
+
+
+def make_avoid_jobs(n: int, n_sources: int, seed0: int = AVOID_SEED0, tries: int = AVOID_TRIES) -> list[dict]:
+    """Aufträge, in denen die gerade Bewegung oft etwas umstößt (siehe Modul-Docstring)."""
+    rng = np.random.default_rng(seed0)
+    jobs = []
+    for i in range(n):
+        j = _base_job(rng, seed0 + i, n_sources)
+        j.update(start=False, start_at=str(rng.choice(list(AVOID_STARTS), p=list(AVOID_STARTS.values()))), variants=int(tries))
+        if j["goal"] == "zone" and rng.random() < P_IN_THE_WAY:
+            j.update(short=False, cubes=3, in_the_way=True)
+        jobs.append(j)
+    return jobs
+
+
+def _detour(rng, size: float) -> dict:
+    """Zufälliger Umweg (segments.transfer variant); size 0…1 = wie groß er höchstens ausfällt."""
+    off = lambda: [*(rng.normal(0, 0.06, 2) * size), float(rng.uniform(0, 0.25) * size)]  # noqa: E731
+    return {"leave": off(), "arrive": off(), "side": float(rng.uniform(-0.12, 0.12) * size), "rise": float(rng.uniform(0, 0.12) * size),
+            "turn": float(rng.uniform(-TURN_MAX, TURN_MAX) * size), "lift": float(rng.uniform(0, LIFT_MAX) * size)}  # fmt: skip
+
+
+def _setup_in_the_way(env, job: dict, rng) -> dict:
+    """Würfel 2 ungefähr auf der Strecke von Würfel 0 zur Zielscheibe."""
+    from vidlearn.sim.tasks import WORKSPACE_HI, WORKSPACE_LO
+
+    env.reset(seed=job["seed"])
+    colors = env.task.scene.cubes
+    pose = {c: _pose(env, i)[:3] for i, c in enumerate(colors)}
+    a, other = np.array(pose[colors[0]][:2]), np.array(pose[colors[1]][:2])
+    for _ in range(500):
+        z = rng.uniform(WORKSPACE_LO, WORKSPACE_HI)
+        d = float(np.linalg.norm(z - a))
+        m = a + rng.uniform(0.35, 0.65) * (z - a) + rng.normal(0, 0.02, 2)
+        if d >= 0.2 and min(np.linalg.norm(m - a), np.linalg.norm(m - z), np.linalg.norm(m - other), np.linalg.norm(z - other)) >= 0.09:
+            pose[colors[2]] = [*m.tolist(), float(rng.uniform(-np.pi / 4, np.pi / 4))]
+            obs, _ = env.reset(seed=job["seed"], options={"cubes": pose, "zones": [z.tolist()]})
+            return obs
+    raise RuntimeError("kein Platz für ein Hindernis")
+
+
+def _move_to_start(env, where: str, rng) -> dict:
+    """Arm mit offenem Greifer in die Anfangslage bringen: um einen anderen Würfel ("abgelegt": wie direkt nach dem Loslassen), dicht über dem
+    Tisch ("tief") oder am Rand des Arbeitsraums ("rand"). Von oben, damit dabei nichts umfällt."""
+    cubes = [np.array(_pose(env, i)) for i in range(len(env.task.scene.cubes))]
+    if where == "abgelegt":
+        k = max(range(1, len(cubes)), key=lambda i: (round(cubes[i][3], 2), rng.random()))  # der oberste, sonst irgendeiner
+        x, y, yaw, z = cubes[k]
+        yaw = float(wrap(4 * yaw) / 4)  # an den Flächen, möglichst wenig gedreht
+    else:
+        yaw = float(rng.uniform(-0.5, 0.5))
+        for _ in range(500):
+            xy = rng.uniform(EDGE_LO, EDGE_HI)
+            z = float(rng.uniform(0.025, 0.1) if where == "tief" else rng.uniform(0.03, 0.3))
+            if where == "rand":
+                j = int(rng.integers(2))
+                xy[j] = (EDGE_LO if rng.random() < 0.5 else EDGE_HI)[j]
+            if all(np.linalg.norm(xy - c[:2]) > 0.085 or z > c[3] + 0.09 for c in cubes):
+                break
+        else:
+            raise RuntimeError("kein freier Platz für den Greifer")
+        x, y = xy
+    p0, q0 = env.tcp_pose()
+    q = topdown_quat(yaw)
+    pre = waypoints_to_trajectory(p0, q0, 0.0, [(np.array([x, y, max(z + 0.12, 0.2)]), q, 0.0, 1.2), (np.array([x, y, z]), q, 0.0, 0.8)], env.dt, {})
+    for a in [*pre.actions, *[pre.actions[-1]] * 4]:
+        obs, *_ = env.step(a)
+    now = [np.array(_pose(env, i)) for i in range(len(cubes))]
+    if max(float(np.linalg.norm(b[[0, 1, 3]] - a[[0, 1, 3]])) for a, b in zip(cubes, now)) > 0.005:
+        raise RuntimeError("Anfangslage nicht erreichbar, ohne etwas zu verschieben")
+    return obs
+
+
 _K: dict = {}
 ENV_CACHE = 24  # Umgebungen je Prozess (Unterlagen haben zufällige Maße – eine Umgebung kostet ≈ 0,1 s)
 
@@ -184,8 +269,12 @@ def setup_scene(env, job: dict, rng) -> dict:
     Gibt die aktuelle Beobachtung zurück."""
     if job.get("platform"):
         obs = _setup_platform(env, job, rng)
+    elif job.get("in_the_way"):
+        obs = _setup_in_the_way(env, job, rng)
     else:
         obs = _setup_cubes(env, job, rng)
+    if job.get("start_at"):
+        return _move_to_start(env, job["start_at"], rng)
     if job["start"]:  # wie nach einem vorherigen Schritt: Arm irgendwo über dem Tisch
         p0, q0 = env.tcp_pose()
         target = np.array([rng.uniform(0.35, 0.62), rng.uniform(-0.22, 0.22), rng.uniform(0.1, 0.25)])
@@ -233,8 +322,9 @@ def _krun(job: dict) -> dict:
     env = _env_for(job_desc(job))
     rng_v = np.random.default_rng(job["seed"] + 4242)
     first_disturbed = None
-    for attempt in range(int(job.get("variants", VARIANTS))):
-        variant = None if attempt == 0 else {"turn": float(rng_v.uniform(-TURN_MAX, TURN_MAX)),
+    tries = int(job.get("variants", VARIANTS))
+    for attempt in range(tries):
+        variant = None if attempt == 0 else _detour(rng_v, attempt / (tries - 1)) if job.get("start_at") else {"turn": float(rng_v.uniform(-TURN_MAX, TURN_MAX)),
                                              "lift": float(rng_v.uniform(0.0, LIFT_MAX))}  # fmt: skip
         try:
             setup_scene(env, job, np.random.default_rng(job["seed"] + 991))  # jedes Mal dieselbe Szene
@@ -295,6 +385,9 @@ def run_skill_jobs(sources, jobs: list[dict], workers: int | None = None, progre
 
 def job_kind(job: dict) -> str:
     """Art eines Auftrags (für Statistiken): auf Würfel, auf Turm, neben Würfel, Zielscheibe, kurzer Versatz, Unterlagen."""
+    if job.get("start_at"):
+        start = {"abgelegt": "Start am abgelegten Würfel", "tief": "Start dicht über dem Tisch", "rand": "Start am Rand"}[job["start_at"]]
+        return start + (", Würfel im Weg" if job.get("in_the_way") else "")
     if job.get("plat_kind"):
         return {"auf": "auf Unterlage", "turm": "auf Würfel auf Unterlage", "zone": "Zielscheibe, Unterlage daneben",
                 "near": "neben Würfel, Unterlage daneben"}[job["plat_kind"]]  # fmt: skip

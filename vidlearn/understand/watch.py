@@ -126,13 +126,13 @@ class QwenWatcher:
         self.vlm.close()
 
 
-def look(video: str | Path, name: str, t0: float, t1: float, watcher: Callable, times: np.ndarray | None = None) -> dict:
+def look(video: str | Path, name: str, t0: float, t1: float, watcher: Callable, times: np.ndarray | None = None, slow: float = 1.0) -> dict:
     """Ein Blick über [t0, t1) im Raster des Blicks (oder zu gegebenen Zeiten): {"t", "p"} mit p (T,) = P(ja) bzw.
-    (T, 2) = P(greifen), P(loslassen)."""
+    (T, 2) = P(greifen), P(loslassen). slow = Zeitlupe (2: halb so schnell, siehe action.look)."""
     question, answers, dt, grid, crop = LOOKS[name]
-    ts = np.arange(t0, t1, grid) if times is None else np.asarray(times, float)
+    ts = np.arange(t0, t1, grid / slow) if times is None else np.asarray(times, float)
     out, batch = [], []
-    for ims in triples(video, ts, dt):
+    for ims in triples(video, ts, dt / slow):
         batch.append(motion_crop(ims) if crop else ims)
         if len(batch) == BATCH:
             out.append(watcher(batch, question.format(dt=dt), answers)); batch = []  # fmt: skip
@@ -143,6 +143,11 @@ def look(video: str | Path, name: str, t0: float, t1: float, watcher: Callable, 
 
 
 # ------------------------------------------------------------------------------------------------ Zwischenspeicher
+def slow_dir(folder: Path, slow: float) -> Path:
+    """Ordner der Blicke in Zeitlupe, z. B. qwen_blick_z2."""
+    return Path(folder) if slow == 1 else Path(folder).with_name(f"{Path(folder).name}_z{slow:g}")
+
+
 def watch_file(sset: str, stem: str, folder: Path = WATCH_DIR) -> Path:
     return Path(folder) / f"{sset}_{stem}.pkl"
 

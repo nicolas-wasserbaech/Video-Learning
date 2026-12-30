@@ -7,6 +7,7 @@ Video-Modell erkennt Handlungen (understand/action.py).
   python scripts/watch_videos.py --zuschauer intern --blicke ganz,nah,fein     # zweites Bild-Sprach-Modell (InternVL3.5)
   python scripts/watch_videos.py --zuschauer handlung                      # Video-Modell V-JEPA 2 (Blicke lang, kurz, fein)
   python scripts/watch_videos.py --zuschauer bewegung --blicke lang,kurz    # zweites Video-Modell InternVideo2
+  python scripts/watch_videos.py --zuschauer handlung --blicke lang,kurz --zeitlupe 2    # halb so schnell, eigener Ordner …_blick_z2
 
 Zwischenspeicher: data/understand/{qwen,intern,handlung,bewegung}_blick/<set>_<clip>.pkl (fertige Blicke werden übersprungen). Läuft nur lokal.
 Die YouTube-Testhälfte wird nie gelesen (Namen aus teilung.json)."""
@@ -47,18 +48,20 @@ def clips(sets: list[str]) -> list[tuple[str, str, Path]]:
 def main() -> None:
     from vidlearn.understand import action
     from vidlearn.understand.agents import ACTION_DIRS, WATCH_DIRS
-    from vidlearn.understand.watch import LOOKS, QwenWatcher, load_watch, look, save_look
+    from vidlearn.understand.watch import LOOKS, QwenWatcher, load_watch, look, save_look, slow_dir
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sets", default="yt,train,test,setb", help="train, test, setb, yt (Entwicklung), reserve")
     ap.add_argument("--zuschauer", default="qwen", choices=["qwen", "intern", "handlung", "bewegung"], help="welches Modell zuschaut")
     ap.add_argument("--blicke", default="", help=", ".join(LOOKS) + "; handlung, bewegung: " + ", ".join(action.ACTION_LOOKS))
     ap.add_argument("--nur", default="", help="nur diese Clips (Namen, mit Komma)")
+    ap.add_argument("--zeitlupe", type=float, default=1.0, help="Video so viel langsamer zeigen (2 = halb so schnell); eigener Ordner")
     args = ap.parse_args()
     who, only = args.zuschauer, set(filter(None, args.nur.split(",")))
     moving = who in ACTION_DIRS
     looks = args.blicke.split(",") if args.blicke else list(action.ACTION_LOOKS) if moving else ["ganz", "nah"]
     folder = ACTION_DIRS[who] if moving else WATCH_DIRS[who]
+    folder = slow_dir(folder, args.zeitlupe)
     watcher = None
 
     def make():
@@ -85,7 +88,7 @@ def main() -> None:
         watcher = watcher or make()
         start, n = time.time(), 0
         for name in todo:
-            r = (action.look if moving else look)(video, name, t[0], t[-1], watcher)
+            r = (action.look if moving else look)(video, name, t[0], t[-1], watcher, slow=args.zeitlupe)
             save_look(s, stem, name, r, folder)
             n += len(r["t"])
         print(f"  {s} {stem}: {', '.join(todo)} – {n} Fragen, {time.time() - start:.0f} s", flush=True)

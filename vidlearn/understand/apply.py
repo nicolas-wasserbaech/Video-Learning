@@ -10,12 +10,16 @@ es war, bestimmt danach die Objektverfolgung (video/step_carries.py).
   ungesehen.pkl   für jeden dieser Clips die Vorhersage von Netzen, die ihn *nicht* kennen (agents.splits, Prüfung "anwendung").
                   `understand` nimmt bei bekannten Clips immer diese: Sonst mäße man auswendig Gelerntes.
 Die Dekodier-Werte sind nach gefundenen Schritten gewählt, damit kurze Pausen Pausen bleiben (train.choose_by_steps, 26.12.).
+Aus den Korrekturen der Prüfoberfläche (scripts/bewerten.py) lernt `train_final(rated=True)`: Die geprüften Videos kommen als Trainingsclips
+hinzu, das Ergebnis liegt erst als data/models/kandidat_<Stempel>/ daneben, samt Vergleich mit dem heutigen Netz (`compare`). Eingesetzt wird
+es nur auf Wunsch (`adopt_candidate`).
 Alles läuft lokal; die Modelle rechnen nacheinander (8 GB Grafikspeicher)."""
 from __future__ import annotations
 
 import json
 import pickle
 import time
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -30,18 +34,27 @@ WHO = ("qwen", "handlung")
 EPOCHS = 50  # mit YouTube-Clips im Training lohnen 50 Durchgänge, mehr nicht (verstehen_langes_training_20261224.md)
 REPS = 3
 MODELS = DATA_DIR / "models"
-SETS = {"Trainings_Videos": "train", "Test_Videos": "test", "Test_Videos_2": "setb", "YouTube_Videos": "yt"}
+SETS = {"Trainings_Videos": "train", "Test_Videos": "test", "Test_Videos_2": "setb", "YouTube_Videos": "yt", "reserve": "reserve",
+        "Bewertungs_Videos": "neu"}  # fmt: skip
+RATED = ("reserve", "neu")  # Clips aus der Prüfoberfläche: dort ist der Clipname genau der Dateiname
 JOINT = "gemeinsam"
+TEMPO = 2.0  # p(hält) wird in Zeitlupe dekodiert: Wechselkosten, Mindestdauer und Mindestpause zählen nur die Hälfte (in Videozeit)
 
 
 # ------------------------------------------------------------------------------------------------ Entscheiden
+def slow_steps(t: np.ndarray, p: np.ndarray, params: dict, tempo: float = TEMPO) -> list[list[float]]:
+    """p(hält) auf der `tempo`-fach gedehnten Zeitachse dekodieren. Die Werte sind vor allem auf ruhige eigene Clips gewählt; auf YouTube wird
+    doppelt so schnell umgestellt, und kurz nacheinander versetzte Gegenstände verschmolzen zu einem Schritt."""
+    fine = np.arange(t[0], t[-1] + 1e-6, float(np.median(np.diff(t))) / tempo)
+    return [[g / tempo, r / tempo] for g, r in A._steps({"feat": {"t": fine * tempo}}, np.interp(fine, t, p), params)]
+
+
 def decide_steps(t: np.ndarray, p: dict[str, np.ndarray], params: dict[str, dict]) -> list[dict]:
     """Schritte aus p(hält) je Agent: {"t_grasp", "t_release", "einig" (so viele Agenten sehen ihn allein), "p" (Überzeugung)}."""
-    c = {"feat": {"t": t}}
     joint = A.vote([p[a] for a in p])
-    single = [A._steps(c, p[a], params[a]) for a in p]
+    single = [slow_steps(t, p[a], params[a]) for a in p]
     out = []
-    for g, r in A._steps(c, joint, params[JOINT]):
+    for g, r in slow_steps(t, joint, params[JOINT]):
         m = (t >= g) & (t <= r)
         out.append({"t_grasp": g, "t_release": r, "einig": A.support((g, r), single), "p": float(joint[m].mean())})
     return out
@@ -68,11 +81,11 @@ def _choose_job(P):
     return _choose_all(_CLIPS, P)
 
 
-def unseen(clips: dict[str, dict], epochs: int, reps: int, workers: int = 8) -> dict:
+def unseen(clips: dict[str, dict], epochs: int, reps: int, workers: int = 8, check: str = "anwendung") -> dict:
     """{(Set, Clip): {"t", "p" je Agent, "params"}}: Mittel der Wiederholungen, jedes Netz kannte den Clip nicht. Auch die
     Dekodier-Werte kennen ihn nicht: Sie kommen aus den inneren Vorhersagen genau der Teilungen, in denen er Testclip war,
     gemittelt über die Wiederholungen."""
-    files = [{a: pickle.load(open(A.agent_file("anwendung", a, False, epochs, r), "rb")) for a in WHO} for r in range(reps)]
+    files = [{a: pickle.load(open(A.agent_file(check, a, False, epochs, r), "rb")) for a in WHO} for r in range(reps)]
     at = [{k: i for i, sp in enumerate(d[WHO[0]]) for k in sp["test"]} for d in files]  # je Wiederholung: Clip → Teilung
     groups: dict[tuple, list[str]] = {}
     for k in at[0]:
@@ -96,15 +109,18 @@ def unseen(clips: dict[str, dict], epochs: int, reps: int, workers: int = 8) -> 
         "params": par} for ks, par in zip(groups.values(), pars) for k in ks}  # fmt: skip
 
 
-def _save_model(nets: dict, clips: dict[str, dict], epochs: int, reps: int, **info) -> Path:
+def _save_model(nets: dict, clips: dict[str, dict], epochs: int, reps: int, check: str = "anwendung", kind: str = "verstehen", old: Path | None = None,
+                **info) -> Path:  # fmt: skip
     """Modellordner schreiben. Dekodier-Werte für neue Videos aus den ungesehenen Vorhersagen aller annotierten Clips (dort
-    sind so viele Netze gemittelt wie im fertigen Modell)."""
+    sind so viele Netze gemittelt wie im fertigen Modell). old = Modell, mit dem verglichen wird."""
     import torch
 
-    un = unseen(clips, epochs, reps)
+    un = unseen(clips, epochs, reps, check=check)
     P = {a: {k: un[c["set"], c["stem"]]["p"][a] for k, c in clips.items()} for a in WHO}
     params = _choose_all(clips, P)
-    out = MODELS / f"verstehen_{time.strftime('%Y%m%d_%H%M%S')}"
+    if old is not None:
+        info["vergleich"] = compare(old, un, clips)
+    out = MODELS / f"{kind}_{time.strftime('%Y%m%d_%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     pickle.dump(un, open(out / "ungesehen.pkl", "wb"))
     torch.save({"nets": nets, "params": params, "size": "standard"}, out / "netze.pt")
@@ -126,37 +142,107 @@ def renew_decoding() -> Path:
     if old is None:
         raise SystemExit("kein Modell vorhanden – erst scripts/train_understanding.py modell")
     info = json.loads((old / "info.json").read_text(encoding="utf-8"))
-    clips = {c["key"]: c for c in _load("ohne") + load_youtube()}
+    rated = [c for c in _rated_clips() if f"{c['set']}/{c['stem']}" in info["clips"]]
+    clips = {c["key"]: c for c in _load("ohne") + load_youtube() + rated}
     if sorted(info["clips"]) != sorted(f"{c['set']}/{c['stem']}" for c in clips.values()):
         raise SystemExit("Die annotierten Clips haben sich geändert – das Modell muss neu gelernt werden (modell ohne --nur-dekodierung)")
     nets = torch.load(old / "netze.pt", map_location="cpu", weights_only=False)["nets"]  # eigene Datei
-    return _save_model(nets, clips, info["epochen"], info["wiederholungen"], netze_aus=old.name)
+    check = _check(rated)
+    if not all(A.agent_file(check, a, False, info["epochen"], r).exists() for a in WHO for r in range(info["wiederholungen"])):
+        raise SystemExit("Die Korrekturen haben sich seitdem geändert – bitte neu lernen (modell --korrekturen)")
+    return _save_model(nets, clips, info["epochen"], info["wiederholungen"], check, netze_aus=old.name)
 
 
-def train_final(epochs: int = EPOCHS, reps: int = REPS, seeds: int = 3) -> Path:
-    """Fertiges Modell für die Pipeline anlegen (GPU, einige Minuten)."""
+def _rated_clips() -> list[dict]:
+    from vidlearn.bewertung.store import training_clips
+
+    return training_clips()
+
+
+def _check(rated: list[dict]) -> str:
+    """Name der Prüfung (Zwischenspeicher der Netze); jede Auswahl geprüfter Clips und jede Korrektur bekommt einen eigenen."""
+    return "anwendung" if not rated else f"anwendung@{zlib.crc32(repr(sorted((c['key'], c['ann']) for c in rated)).encode()):08x}"
+
+
+def _tally(clip: dict, e: dict) -> np.ndarray:
+    """(annotierte, gefundene, überzählige Schritte) eines Clips aus p(hält); gefunden = beide Zeiten ±1 s, wie in den Berichten."""
+    from vidlearn.understand.train import score
+
+    r = score(clip["ann"], [[s["t_grasp"], s["t_release"]] for s in decide_steps(e["t"], e["p"], e["params"])])
+    return np.array([r["n"], sum(abs(g) <= 1 and abs(q) <= 1 for g, q in zip(r["eg"], r["er"])), r["extra"]])
+
+
+def compare(old: Path, un: dict, clips: dict[str, dict]) -> dict:
+    """Altes gegen neues Modell, je Clip nur mit Netzen, die ihn nicht kannten: {"bekannt" (beide haben daraus gelernt), "neu" (erst das neue)}
+    → {"schritte", "vorher", "nachher", "zuviel_vorher", "zuviel_nachher"}."""
+    before = pickle.load(open(old / "ungesehen.pkl", "rb"))
+    out = {}
+    for name, pick in (("bekannt", True), ("neu", False)):
+        a, b = np.zeros(3, int), np.zeros(3, int)
+        for c in clips.values():
+            k = (c["set"], c["stem"])
+            if (k in before) != pick:
+                continue
+            if pick:
+                e = before[k]
+            else:
+                p, params = predict_new(c, old)
+                e = {"t": c["feat"]["t"], "p": p, "params": params}
+            a, b = a + _tally(c, e), b + _tally(c, un[k])
+        out[name] = {"schritte": int(b[0]), "vorher": int(a[1]), "nachher": int(b[1]), "zuviel_vorher": int(a[2]), "zuviel_nachher": int(b[2])}
+    return out
+
+
+def train_final(epochs: int = EPOCHS, reps: int = REPS, seeds: int = 3, rated: bool = False) -> Path:
+    """Fertiges Modell für die Pipeline anlegen (GPU, einige Minuten); rated = auch aus den Korrekturen der Prüfoberfläche lernen."""
     import torch
 
     from vidlearn.understand.train import _load, train_many
     from vidlearn.understand.unseen import load_youtube
 
-    own, yt = _load("ohne"), load_youtube()
-    clips = {c["key"]: c for c in own + yt}
+    own, yt, more = _load("ohne"), load_youtube(), _rated_clips() if rated else []
+    if rated and not more:
+        raise SystemExit("Keine geprüften neuen Videos mit Schritten – erst in der Oberfläche prüfen (scripts/bewerten.py)")
+    clips, check = {c["key"]: c for c in own + yt + more}, _check(more)
+    if more:
+        print(f"Lernen aus {len(own + yt)} annotierten und {len(more)} geprüften Videos")
     for a in WHO:
-        A.learn(own, yt, a, False, ("anwendung",), range(reps), epochs, seeds)
+        A.learn(own, yt + more, a, False, (check,), range(reps), epochs, seeds)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     nets = {}
     for a in WHO:
         full = [A.view(c, a) for c in clips.values()]
         res = train_many([(full, 6000 + s) for s in range(reps * seeds)], epochs, dev)
         nets[a] = [{"state": {n: v.cpu() for n, v in net.state_dict().items()}, "norm": st} for net, _, st in res]
-    return _save_model(nets, clips, epochs, reps)
+    if not more:
+        return _save_model(nets, clips, epochs, reps)
+    return _save_model(nets, clips, epochs, reps, check, "kandidat", latest_model(), korrekturen=[c["key"] for c in more])
 
 
 # ------------------------------------------------------------------------------------------------ Anwenden
-def latest_model() -> Path | None:
-    d = sorted(p for p in MODELS.glob("verstehen_*") if (p / "netze.pt").exists() and (p / "ungesehen.pkl").exists())
+def _newest(kind: str) -> Path | None:
+    d = sorted(p for p in MODELS.glob(f"{kind}_*") if all((p / f).exists() for f in ("netze.pt", "ungesehen.pkl", "info.json")))
     return d[-1] if d else None
+
+
+def latest_model() -> Path | None:
+    return _newest("verstehen")
+
+
+def candidate() -> dict | None:
+    """Aus Korrekturen gelerntes Netz, über das noch nicht entschieden ist: {"name", "vergleich" (compare)}."""
+    k, m = _newest("kandidat"), latest_model()
+    if k is None or (m is not None and m.name.split("_", 1)[1] > k.name.split("_", 1)[1]):  # seitdem gibt es ein neueres Modell
+        return None
+    return {"name": k.name, "vergleich": json.loads((k / "info.json").read_text(encoding="utf-8")).get("vergleich", {})}
+
+
+def adopt_candidate(take: bool = True) -> Path:
+    """Kandidat zum Modell der Pipeline machen (oder ablegen). Umbenannt, nichts gelöscht: Das alte Modell bleibt liegen."""
+    k = candidate()
+    if k is None:
+        raise ValueError("Es gibt kein neues Netz, über das zu entscheiden wäre")
+    return (MODELS / k["name"]).rename(MODELS / k["name"].replace("kandidat", "verstehen" if take else "abgelehnt"))
 
 
 def available() -> str | None:
@@ -230,7 +316,7 @@ def predict_new(clip: dict, model: Path) -> tuple[dict[str, np.ndarray], dict]:
 def known_clip(video: Path, known: dict) -> dict | None:
     """Eintrag eines Clips, mit dem gelernt wurde (Dateiname darf einen Zusatz haben, z. B. "_mehrstufig")."""
     sset, name = SETS.get(video.resolve().parent.name), video.stem
-    hits = [k for k in known if k[0] == sset and (name == k[1] or name.startswith(k[1] + "_"))]
+    hits = [k for k in known if k[0] == sset and (name == k[1] or (sset not in RATED and name.startswith(k[1] + "_")))]
     return known[max(hits, key=lambda k: len(k[1]))] if hits else None  # längster Name (Video_1_Figure statt Video_1)
 
 

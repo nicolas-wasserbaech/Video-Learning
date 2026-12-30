@@ -137,6 +137,16 @@ def test_agents_that_agree_are_counted():
     assert [(round(x["t_grasp"]), round(x["t_release"]), x["einig"]) for x in s] == [(2, 5, 2), (10, 14, 1)]
 
 
+def test_quick_moves_stay_separate_steps():
+    """Dekodieren in Zeitlupe: Zwei Gegenstände, mit 0,3 s Pause nacheinander versetzt, bleiben zwei Schritte; die Zeiten verschieben sich nicht."""
+    t = np.arange(0, 20, 0.1)
+    par = {"switch": 10.0, "min_carry": 0.5, "min_gap": 0.3}
+    p = _curve(t, (2, 6), (6.5, 7.6), (8.1, 9.3), hi=0.95)
+    slow = U.slow_steps(t, p, par)
+    assert len(U.A._steps({"feat": {"t": t}}, p, par)) < 3 == len(slow)
+    assert np.allclose(slow, [[2, 6], [6.5, 7.6], [8.1, 9.3]], atol=0.15)
+
+
 def test_known_clips_get_the_unseen_prediction(tmp_path, monkeypatch):
     """Clips, mit denen gelernt wurde, dürfen nie vom fertigen Modell beurteilt werden (es kennt sie auswendig)."""
     t = np.arange(0, 20, 0.1)

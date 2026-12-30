@@ -39,6 +39,7 @@ import argparse
 import json
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -125,6 +126,8 @@ def main() -> int:
     ap.add_argument("--n", type=int, default=100, help="Test-Szenen je Aufgabe und Agent")
     ap.add_argument("--quick", action="store_true", help="Kurzlauf: 600 Episoden, 4000 Schritte, 20 Szenen, 1 Seed")
     ap.add_argument("--fresh", action="store_true", help="Fähigkeitsdatensatz neu erzeugen")
+    ap.add_argument("--skilldaten", type=Path, metavar="ORDNER",
+                    help="diesen vorhandenen Fähigkeitsdatensatz nehmen, statt ihn aus den heutigen Videobahnen zu erzeugen")
     ap.add_argument("--zusatzdaten", type=Path, nargs="+",
                     help="weitere Fähigkeitsdatensätze, die beim Training dazukommen (z. B. aus steer_skill_data.py)")
     ap.add_argument("--no-step-sources", action="store_true",
@@ -147,6 +150,9 @@ def main() -> int:
                     help="Versuche je Fähigkeits-Szene (1 = nur die Videobewegung, ohne Rückzug-Varianten)")
     ap.add_argument("--features", type=int, choices=(1, 2), default=PolicyConfig().features,
                     help="Merkmalsversion neuer Policies (1 = Objekte als Mittelpunkte, 2 = nächste Oberfläche + Ausdehnung)")
+    ap.add_argument("--abheben", type=float, default=None, metavar="M",
+                    help="fest vorgegebenes Abheben beim Schrittwechsel [m]; 0 = keins, die Policy fährt selbst vom abgelegten "
+                    "Gegenstand weg (braucht Daten aus scripts/ausweichen.py)")
     ap.add_argument("--yield-n", type=int, default=20,
                     help="Ausbeute: Episoden je Video in seiner nachgestellten Szene (leicht verrauscht); 0 = aus")
     ap.add_argument("--kein-warnsignal", action="store_true",
@@ -204,10 +210,17 @@ def main() -> int:
             print("  Nur verstandene Schritte als Quellen" + "".join(f"\n    ausgelassen – {n}" for n in notes))
         paths = ground_sources(found, "pick_place")[2]
         step_paths = multistep_sources(found) if STEP_SOURCES and not args.no_step_sources else []
-        old = json.loads((ds / "meta.json").read_text(encoding="utf-8")) if (ds / "meta.json").exists() else None
-        if old is None or args.fresh or sorted(old.get("videos", [])) != sorted(n for n, _ in paths) or \
-                bool(old.get("step_sources")) != bool(step_paths) or \
-                sorted(old.get("skip_steps", [])) != sorted(unsure):  # fmt: skip
+        def fits(d: Path) -> bool:  # aus genau diesen Videos erzeugt?
+            old = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            return sorted(old.get("videos", [])) == sorted(n for n, _ in paths) and bool(old.get("step_sources")) == bool(step_paths) \
+                and sorted(old.get("skip_steps", [])) == sorted(unsure)  # fmt: skip
+
+        if args.skilldaten:
+            ds = args.skilldaten
+        elif (ds / "meta.json").exists() and not args.fresh and not fits(ds):
+            # andere Videos als damals: eigener Ordner – mit dem alten Datensatz sind frühere Policies gelernt, er bleibt
+            ds = ds.with_name(f"{ds.name}_{zlib.crc32(repr(sorted(n for n, _ in paths)).encode()):08x}")
+        if not args.skilldaten and (args.fresh or not (ds / "meta.json").exists()):
             print(f"  Erzeuge {ds.name} aus {len(paths)} Videos"
                   + (f" + Schritten aus {len(step_paths)} Mehrschritt-Videos" if step_paths else "") + " ...")
             build_skill_dataset(ds, paths, args.episodes, workers=args.workers, progress=False, variants=args.variants,
@@ -240,6 +253,8 @@ def main() -> int:
 
     def skill_spec(p) -> dict:
         extra = {"ensemble": ens, **({"ood_range": str(ood_range)} if ood_range else {})} if ens else {}
+        if args.abheben is not None:
+            extra["lift"] = args.abheben
         return {"kind": "seq_bc", "path": str(p), **extra}
 
     calib_eps = []  # Episoden der Fähigkeit auf Zufallsszenen (Trainingsverteilung) für die Warnschwellen
@@ -311,6 +326,8 @@ def main() -> int:
     stats = json.dumps(data.meta["stats"], ensure_ascii=False) if data is not None else "–"
     origin = (f"vorhandene Policies aus {args.policies}" if args.policies else f"{args.steps} Trainingsschritte")
     origin += f" · Merkmale Version {args.features}"
+    if args.abheben is not None:
+        origin += f" · Abheben beim Schrittwechsel {100 * args.abheben:.0f} cm"
     if data is not None and data.meta.get("parts"):
         origin += f" · Daten: {' + '.join(data.meta['parts'])}"
     step_src = data.meta.get("step_sources", []) if data is not None else []

@@ -21,7 +21,7 @@ from vidlearn.sim.scene import CUBE_HALF
 from vidlearn.sim.tasks import SPEC_COLORS, spec_task_desc
 from vidlearn.sim.scripted import waypoints_to_trajectory
 from vidlearn.sim.trajectory import Trajectory
-from vidlearn.video.geometry import Intrinsics, LiftedHand, cam_to_table_rotation, lift_track
+from vidlearn.video.geometry import Intrinsics, LiftedHand, cam_to_table_rotation, grasp_points, lift_track
 from vidlearn.video.hands import INDEX_TIP, THUMB_TIP, HandTrack
 
 HOME_TCP_POS = np.array([0.307, 0.0, 0.487])  # TCP in der Home-Pose (siehe tests/test_ik.py)
@@ -41,10 +41,13 @@ CLEAR_P0, CLEAR_P1 = 0.05, 0.065
 # beim Tragen ragt der Würfel unter den TCP und seitlich über die Finger hinaus: mehr Abstand zu anderen Objekten
 CLEAR_C0, CLEAR_C1, CARRY_EXTRA_Z = 0.065, 0.085, 0.015
 FINAL_RETREAT = 1.0  # Mehrschritt: nach dem letzten Ablegen nur noch so lange (nach oben) zurückziehen [s]
-LAYOUT_BELOW = 0.5  # Müsste die Handbahn stärker verkleinert werden, ist ihre Tiefe (aus der Handgröße) unbrauchbar: Lagen aus dem Bild
-LAYOUT_CORE = 12.5  # … Maßstab aus den mittleren 75 % der Greif-/Ablegepunkte; weiter entfernte rücken an den Rand [Perzentil]
+HAND_H = 0.03  # Höhe des Griffs über dem Tisch beim Greifen und Ablegen (Kamerahöhe, camera_heights) [m]
+EVENT_PAD = 0.25  # … Hand so lange vor und nach dem Ereignis messen [s]
+LAYOUT_CORE = 12.5  # Lagen aus dem Bild: Maßstab aus den mittleren 75 % der Greif-/Ablegepunkte; weiter entfernte rücken an den Rand [Perzentil]
 LAYOUT_PAD = 1.0  # … Bahn beginnt/endet so lange vor dem ersten Greifen bzw. nach dem letzten Ablegen, auch ohne erkannte Hand [s]
 SCENE_MIN_DIST = 0.09  # Mehrschritt: Mittenabstand der Stellvertreter-Würfel mindestens – offene Finger ±4 cm + Fingerbreite + halbe Kante des Nachbarn [m]
+MAX_SPEED = 0.7  # schneller fährt der Greifer nicht: schnellere Stücke der Handbahn dauern entsprechend länger [m/s]
+DEPTH_MEDIAN = 0.4  # Ausreißer der Handentfernung (Hand kurz verdreht): Median über so viel Zeit [s]
 SETTLE_SPEED = 0.25  # springt die Bahn an einem Greiferwechsel (Schnitt), so viel länger warten: Sprung / Tempo [m/s]
 V_VERTICAL = 0.15  # Mehrschritt: senkrechtes Absenken vor dem Greifen / Hochziehen nach dem Ablegen [m/s]
 LIFT_H = 0.04  # Mehrschritt: getragenes Objekt nach dem Greifen so weit senkrecht anheben (vor dem Ablegen absenken)
@@ -317,13 +320,17 @@ def _line_at(ts: np.ndarray, xs: np.ndarray, t: float) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------- Hauptfunktion
-def _table_point(shot: dict, uv, h: float, height: float = 0.0) -> np.ndarray | None:
-    """Bildpunkt → Punkt auf der waagrechten Ebene `height` über dem Tisch, h = Höhe der Kamera über dem Tisch (xy, Ursprung unter der Kamera)."""
+def _shot_point(shot: dict, i: int, uv, height: float = 0.0) -> np.ndarray | None:
+    """Bildpunkt in Bild i → Punkt der waagrechten Ebene `height` über dem Tisch (xy im Tischframe der Bahn). Der Versatz der Einstellung ist die
+    Lage ihrer Kamera, z = Höhe über dem Tisch (camera_heights)."""
     fx, fy, cx, cy = shot["K"]
     d = np.asarray(shot["R"]) @ np.array([(uv[0] - cx) / fx, (uv[1] - cy) / fy, 1.0])
     if d[2] > -0.05:  # (fast) waagrechter Sehstrahl: trifft den Tisch nicht oder beliebig weit weg
         return None
-    return (d * ((height - h) / d[2]))[:2]
+    eye = np.asarray(shot["offset"], float)
+    if shot.get("ramp") is not None:  # über die Einstellung verteilter Versatz zum Anschluss an die nächste
+        eye = eye + np.asarray(shot["ramp"], float) * np.clip((i - shot["a"]) / max(shot["b"] - 1 - shot["a"], 1), 0, 1)
+    return eye[:2] + (d * ((height - eye[2]) / d[2]))[:2]
 
 
 def footprint(point, box) -> np.ndarray | None:
@@ -339,25 +346,60 @@ def footprint(point, box) -> np.ndarray | None:
     return None if n < 1e-9 else bc + away / n * 0.5 * float(np.linalg.norm(br - bl))
 
 
-def image_layout(places: list, shots: list[dict], h: float, motion=None):
-    """Greif- und Ablegepunkte aus dem Bild statt aus der Handtiefe. places: (Frame, Box im Bild oder None) je Ereignis. → (Lage je Ereignis im
-    Roboterframe oder None, Abbildung {h, center, scale, target} für image_to_robot). Abstände bleiben erhalten, solange die mittleren Punkte
-    in den Arbeitsraum passen; einzelne weit entfernte (von außerhalb geholt) rücken an den Rand."""
-    pts = []
-    for i, box in places:
-        shot = next((sh for sh in shots if sh["a"] <= i < sh["b"]), shots[0] if i < shots[0]["a"] else shots[-1])
+def camera_heights(track: HandTrack, shots: list, geo: list, groups: list[int], places: list[dict], motion=None) -> tuple[dict, dict]:
+    """Höhe jeder Kamera über dem Tisch (Kameragruppe → m) und Versatz zwischen Kameras. Bei jedem Greifen und Ablegen sind Hand und Gegenstand am
+    selben Ort: Die Hand liefert die Entfernung (palm_depth), die Unterkante der Bildbox den Sehstrahl zum Tisch. Alle Ereignisse einer Kamera
+    messen dieselbe Höhe, es gilt der Median – der Maßstab der Szene ist damit unabhängig vom Rauschen einzelner Bilder.
+    geo: je Einstellung (Intrinsics, Drehung Kamera → Tisch) oder None. Versatz: Ein Gegenstand, der in Kamera A abgelegt und in Kamera B
+    wieder gegriffen wird, lag still: {B: [(A, xy in A − xy in B)]}."""
+    lm = track.image_lm[:, :, :2]
+    whole = track.valid & ~((lm < BORDER_MARGIN) | (lm > 1.0 - BORDER_MARGIN)).any(axis=(1, 2))
+    points = [None if g is None else grasp_points(track, g[0]) @ g[1].T for g in geo]
+    found: dict[int, list] = {}
+    foot = {}
+    for k, p in enumerate(places):
+        for j, (i, box) in enumerate(p["at"]):
+            si = next((x for x, (a, b) in enumerate(shots) if a <= i < b), None)
+            if si is None or geo[si] is None:
+                continue
+            (K, R), (a, b) = geo[si], shots[si]
+            unit = {"K": (K.fx, K.fy, K.cx, K.cy), "R": R, "offset": np.array([0.0, 0.0, 1.0])}
+            u = None if box is None else footprint(
+                lambda uv: _shot_point(unit, i, uv if motion is None else motion.points(np.asarray(uv, float), i)), box)  # fmt: skip
+            foot[k, j] = (groups[si], u)
+            near = np.flatnonzero(track.valid[a:b] & (np.abs(track.t[a:b] - track.t[i]) <= EVENT_PAD)) + a
+            if not len(near):
+                continue
+            near = near[whole[near]] if whole[near].any() else near  # (T14: Hand fast immer am Bildrand abgeschnitten)
+            hand = np.median(points[si][near], axis=0) - [0.0, 0.0, HAND_H]
+            ray = np.array([0.0, 0.0, -1.0] if u is None else [*u, -1.0])
+            found.setdefault(groups[si], [[], []])[u is None].append(float(ray @ hand / (ray @ ray)))
+    heights = {g: float(np.median(with_box or without)) for g, (with_box, without) in found.items()}
+    heights = {g: h for g, h in heights.items() if h > 0.02}
+    links: dict[int, list] = {}
+    last: dict[int, tuple] = {}  # Gegenstand → (Kamera, Lage) beim letzten Ablegen
+    for k, p in sorted(enumerate(places), key=lambda x: x[1]["t"]):
+        for j in (0, 1):
+            g, u = foot.get((k, j), (None, None))
+            here = (g, u * heights[g]) if u is not None and g in heights else None
+            if j == 0 and here is not None and last.get(p["obj"]) is not None and last[p["obj"]][0] != g:
+                g0, q0 = last[p["obj"]]
+                links.setdefault(g, []).append((g0, q0 - here[1]))
+                links.setdefault(g0, []).append((g, here[1] - q0))
+            if j == 1:
+                last[p["obj"]] = here
+    return heights, links
 
-        def point(uv, i=i, shot=shot):
-            return _table_point(shot, uv if motion is None else motion.points(np.asarray(uv, float), i), h)
 
-        pts.append(None if box is None else footprint(point, box))
+def image_layout(pts: list) -> tuple[list, dict]:
+    """Greif- und Ablegepunkte (xy auf dem Tisch oder None) → Arbeitsraum des Roboters: (Lage je Ereignis im Roboterframe oder None, Abbildung
+    {center, scale, target} für image_to_robot). Abstände bleiben erhalten, solange die mittleren Punkte in den Arbeitsraum passen; einzelne weit
+    entfernte (von außerhalb geholt) rücken an den Rand."""
     ok = np.array([q for q in pts if q is not None])
-    if len(ok) < 2:
-        return None
-    lo, hi = np.percentile(ok, [LAYOUT_CORE, 100 - LAYOUT_CORE], axis=0)
+    lo, hi = np.percentile(ok, [LAYOUT_CORE, 100 - LAYOUT_CORE], axis=0) if len(ok) > 2 else (ok.min(0), ok.max(0))
     size = (WS_HI - WS_LO) - 2 * CUBE_HALF
     scale = float(min(1.0, (size / np.maximum(hi - lo, 1e-6)).min()))
-    m = {"h": float(h), "center": 0.5 * (lo + hi), "scale": scale, "target": 0.5 * (WS_LO + WS_HI)}
+    m = {"center": 0.5 * (lo + hi), "scale": scale, "target": 0.5 * (WS_LO + WS_HI)}
     return [None if q is None else np.clip((q - m["center"]) * scale + m["target"], WS_LO, WS_HI) for q in pts], m
 
 
@@ -374,8 +416,7 @@ def retarget(
     steps_info: list[dict] | None = None,
     replay_skips: set[int] | None = None,
     motion=None,
-    places: list | None = None,
-    layout: bool = False,
+    places: list[dict] | None = None,
 ) -> RetargetResult:
     """closed_override: Greifzustand pro Frame des Tracks (z. B. aus interaction.grip_from_object);
     ohne Angabe wird er aus dem Daumen-Zeigefinger-Abstand bestimmt.
@@ -387,10 +428,9 @@ def retarget(
     steps_info: Mehrschritt-Videos (object_states.object_steps) – je Tragephase {obj, t_grasp, on, grasp_level,
     release_level}: Höhen beim Greifen/Ablegen je Stapelebene, Sicherheitstrichter um alle ruhenden Objekte, Szene
     mit einem Würfel je Objekt und Schrittfolge (meta["task_desc"], tasks.SpecTask).
-    places: je Schritt aus steps_info ((Frame, Box) vor dem Greifen, (Frame, Box) nach dem Ablegen) – nur bei durchgehend derselben Kamera.
-    Reicht die Handbahn viel weiter als der Arbeitsraum (LAYOUT_BELOW), stammen die Lagen daraus (layout, image_layout)."""
-    again = dict(track=track, cfg=cfg, closed_override=closed_override, grip_source=grip_source, camera=camera, shots=shots, cameras=cameras,
-                 groups=groups, skip=skip, steps_info=steps_info, replay_skips=replay_skips, motion=motion, places=places, layout=True)  # fmt: skip
+    places: je Tragephase {t, obj, at: ((Frame, Box) vor dem Greifen, (Frame, Box) nach dem Ablegen)} (pipeline.step_places). Damit stammen die
+    Lagen der Gegenstände aus dem Bild: Boxen auf der Tischebene, Maßstab aus der Kamerahöhe (camera_heights, image_layout); die Handbahn läuft
+    durch diese Punkte. Ohne places zählt die Handposition."""
     seen_lm = track.image_lm  # (Bildrand: wie im Bild)
     if motion is not None and motion.any():  # camera_motion.CameraMotion: Hände ohne Schwenk und Zoom der Kamera
         size = np.array([track.width, track.height], float)
@@ -413,6 +453,20 @@ def retarget(
     elif cameras is None:
         cameras = [None] * len(shots)
     first, last = np.flatnonzero(track.valid)[[0, -1]]
+    skip = skip or set()
+
+    def camera_of(cam):
+        """Intrinsik und Drehung Kamera → Tisch: automatisch geschätzt (camera.CameraEstimate) oder aus pitch/fov."""
+        if cam is None:
+            return Intrinsics.from_fov(track.width, track.height, cfg.fov_deg), cam_to_table_rotation(cfg.pitch_deg, cfg.mirror)
+        return cam.K, cam.rotation @ (np.diag([-1.0, 1.0, 1.0]) if cfg.mirror else np.eye(3))
+
+    heights, links = {}, {}
+    if places and closed_override is not None and np.any(closed_override):
+        geo = [None if i in skip else camera_of(c) for i, c in enumerate(cameras)]
+        heights, links = camera_heights(track, shots, geo, groups or list(range(len(shots))), places,
+                                        motion if motion is not None and motion.any() else None)  # fmt: skip
+    layout = bool(heights)
     if layout:  # Schritte vor der ersten bzw. nach der letzten erkannten Hand gehören dazu: ihre Lagen sind aus dem Bild bekannt
         held = np.flatnonzero(closed_override)
         first = min(first, max(int(np.searchsorted(track.t, track.t[held[0]] - LAYOUT_PAD)), 0))
@@ -436,8 +490,8 @@ def retarget(
     prev_tail = None  # (Zeiten, Rohpositionen) am Ende der vorigen Einstellung – für die Verbindung am Schnitt
     prev_si = None  # zuletzt verarbeitete Einstellung (nur direkt anschließende werden extrapoliert verbunden)
     prev_join = None  # (Bereich, Zeiten, Index in shot_frames) der vorigen Einstellung, falls frei angeschlossen
+    grounded = False  # Höhe über dem Tisch schon bekannt (heights)
     group_offset: dict[int, np.ndarray] = {}  # Versatz je Kameragruppe (gleiche Kamera = gleiches Koordinatensystem)
-    skip = skip or set()
     for si, ((a, b), cam) in enumerate(zip(shots, cameras)):
         a2, b2 = max(a, first), min(b, last + 1)
         if b2 <= a2:
@@ -446,14 +500,10 @@ def retarget(
         ts, v = t[loc], valid[loc]
         if v.sum() < 2 or si in skip:  # ohne (verwertbare) Hand bzw. ohne brauchbare Kamera – wird überbrückt
             continue
-        # Kamera: automatisch geschätzt (camera.CameraEstimate: Bildwinkel + Tischebene) oder aus pitch/fov
-        K = cam.K if cam is not None else Intrinsics.from_fov(track.width, track.height, cfg.fov_deg)
+        K, R = camera_of(cam)
         if cam is not None:
-            R = cam.rotation @ (np.diag([-1.0, 1.0, 1.0]) if cfg.mirror else np.eye(3))
             cam_notes.append(f"Neigung {cam.pitch_deg:.0f}°, Rollen {cam.roll_deg:.0f}°, Bildwinkel {cam.fov_deg:.0f}°")
-        else:
-            R = cam_to_table_rotation(cfg.pitch_deg, cfg.mirror)
-        lifted = lift_track(track, K)
+        lifted = lift_track(track, K, palm=True)
 
         # Tiefe bei abgeschnittener Hand unbrauchbar: Die Tiefe stammt aus der Handgröße; ragt die Hand über den
         # Bildrand, wirkt sie kleiner (= weiter weg) und die Bahn "stürzt" (in Draufsicht nach unten). Dort die Tiefe
@@ -469,6 +519,9 @@ def retarget(
             g_raw[cut, 1] = (uv[cut, 1] - K.cy) / K.fy * depth[cut]
             g_raw[cut, 2] = depth[cut]
         cut_frac.append((int(cut.sum()), len(cut)))
+        if v.sum() >= 5:  # Entfernung ohne Ausreißer, Punkt auf seinem Sehstrahl halten
+            z = median_filter(fill_gaps(ts, g_raw[:, 2], v), 2 * int(round(DEPTH_MEDIAN / 2 / dt_v)) + 1)
+            g_raw[v] *= (z[v] / g_raw[v, 2])[:, None]
 
         # 3D-Greifpunkt im Kameraframe: Lücken füllen, glätten (Tiefe stärker) – nur innerhalb der Einstellung
         g = fill_gaps(ts, g_raw, v)
@@ -483,7 +536,7 @@ def retarget(
         # Gleiche Kamera wie eine frühere Einstellung: deren Koordinatensystem übernehmen (z. B. Hauptkamera →
         # Nahaufnahme → zurück); sonst stetig an die vorige Einstellung anschließen.
         gid = groups[si] if groups is not None else si
-        offset = np.zeros(3)
+        offset = np.zeros(3)  # Lage der Kamera im gemeinsamen Tischframe
         reused = gid in group_offset
         if reused:
             offset = group_offset[gid]
@@ -502,6 +555,8 @@ def retarget(
                 else:
                     tc = 0.5 * (prev_tail[0][-1] + ts[0])
                     gap = _line_at(ts[head], raw[head] + offset, tc) - _line_at(prev_tail[0], prev_tail[1], tc)
+                if gid in heights and shot_frames[k_p]["group"] in heights:
+                    gap[2] = 0.0  # beide Kameras kennen die Tischhöhe
                 w = (ts_p - ts_p[0]) / max(ts_p[-1] - ts_p[0], 1e-6)
                 p[loc_p] += w[:, None] * gap
                 shot_frames[k_p]["ramp"] = np.asarray(gap, float).copy()
@@ -512,11 +567,25 @@ def retarget(
                 offset = _line_at(prev_tail[0], prev_tail[1], tc) - _line_at(ts[head], raw[head], tc)
             else:  # dazwischen ausgelassene Einstellung: ohne Extrapolation an die letzte bekannte Position
                 offset = prev_tail[1][-1] - raw[0]
+        if not reused:
+            known = [group_offset[g][:2] + d * cfg.scale for g, d in links.get(gid, []) if g in group_offset]
+            if known:  # ein Gegenstand lag in beiden Kameras am selben Ort
+                offset[:2] = np.median(known, axis=0)
+            if gid in heights:  # Tisch = Höhe 0
+                rise = heights[gid] * cfg.scale - offset[2]
+                offset[2] += rise
+                if not grounded:  # Kameras davor zeigen kein Greifen oder Ablegen: ihre Höhe folgt aus der Stetigkeit am Schnitt
+                    p[: loc.start, 2] += rise
+                    for sh in shot_frames:
+                        sh["offset"][2] += rise
+                    for g in group_offset:
+                        group_offset[g] = group_offset[g] + [0.0, 0.0, rise]
+                    grounded = True
         prev_join = (loc, ts, len(shot_frames)) if not reused and prev_tail is not None else None
         group_offset.setdefault(gid, offset)
         ps += offset
         shot_frames.append({"a": int(a2), "b": int(b2), "K": (float(K.fx), float(K.fy), float(K.cx), float(K.cy)),
-                            "R": R.copy(), "offset": np.asarray(offset, float).copy()})  # fmt: skip
+                            "R": R.copy(), "offset": np.asarray(offset, float).copy(), "group": gid})  # fmt: skip
         tail = ts >= ts[-1] - CUT_FIT
         prev_tail = (ts[tail], raw[tail] + offset)
         prev_si = si
@@ -571,6 +640,20 @@ def retarget(
     if i_g is not None and i_l is None:
         warnings.append("Objekt wird bis zum Videoende gehalten (kein Loslassen erkannt).")
 
+    # --- Lagen der Gegenstände aus dem Bild: Box auf der Tischebene, sonst (nicht zu sehen) die Hand
+    seen_at, layout_map = {}, None  # Bildindex (Beginn, Ende der Tragephase) → Lage im Roboterframe
+    if layout and grasp_runs:
+        events = []
+        for s, e in grasp_runs:
+            near = min(places, key=lambda q: abs(q["t"] - t[s]))
+            for k, (i, box) in zip((s, min(e, n - 1)), near["at"]):
+                sh = next((x for x in shot_frames if x["a"] <= i < x["b"]), None)
+                q = None if box is None or sh is None else footprint(
+                    lambda uv, i=i, sh=sh: _shot_point(sh, i, uv if motion is None else motion.points(np.asarray(uv, float), i)), box)  # fmt: skip
+                events.append((k if k == s else e, p[k, :2].copy() if q is None else q))
+        lay, layout_map = image_layout([q for _, q in events])
+        seen_at = {k: q for (k, _), q in zip(events, lay)}
+
     # --- Verankerung im Roboter-Arbeitsraum
     center = np.asarray(cfg.workspace_center, float)
     place_z = GRASP_Z + (2 * CUBE_HALF if cfg.task == "stack" else 0.0) + PLACE_CLEARANCE
@@ -589,37 +672,27 @@ def retarget(
     seg = slice(i_g, (i_l if i_l is not None else len(rel) - 1) + 1) if i_g is not None else slice(None)
     xy = rel[seg, :2]
     over = np.maximum(xy / np.maximum(WS_HI - center, 1e-6), xy / np.minimum(WS_LO - center, -1e-6))
-    if over.max() > 1.0:
+    if layout_map is not None:  # dieselbe Abbildung wie für die Gegenstände
+        scale_fit = layout_map["scale"] if cfg.fit_workspace else 1.0
+        anchor_vec, target = np.array([*layout_map["center"], 0.0]), np.array([*layout_map["target"], 0.0])
+        rel = (p - anchor_vec) * scale_fit
+        if scale_fit < 1.0:
+            warnings.append(f"Szene größer als der Arbeitsraum – auf {scale_fit * 100:.0f} % verkleinert.")
+    elif over.max() > 1.0:
         if cfg.fit_workspace:
             scale_fit = 1.0 / over.max()
-            if scale_fit < LAYOUT_BELOW and multi and places and not layout:
-                return retarget(**again)
             rel = rel * scale_fit
-            if not layout:
-                warnings.append(f"Greif-/Ablegebewegung größer als der Arbeitsraum – auf {scale_fit * 100:.0f} % verkleinert.")
+            warnings.append(f"Greif-/Ablegebewegung größer als der Arbeitsraum – auf {scale_fit * 100:.0f} % verkleinert.")
         else:
             warnings.append("Bahn verlässt den Arbeitsraum (fit_workspace=False).")
     r = rel + target
     r[:, :2] = np.clip(r[:, :2], WS_LO, WS_HI)
-    seen_at, layout_map = {}, None  # Bildindex (Beginn, Ende der Tragephase) → Lage aus dem Bild
-    if layout and shot_frames:
-        hand_z = p[closed & valid, 2] if (closed & valid).any() else p[valid, 2]
-        found = image_layout([q for pair in places for q in pair], shot_frames, GRASP_Z - float(np.median(hand_z)),
-                             motion if motion is not None and motion.any() else None)  # fmt: skip
-        if found is not None:
-            lay, layout_map = found
-            for (s, e), info in zip(grasp_runs, run_info):
-                k = next(k for k, x in enumerate(steps_info) if x is info)
-                at_s, at_e = lay[2 * k], lay[2 * k + 1]
-                seen_at[s] = at_s if at_s is not None else at_e
-                seen_at[e] = at_e if at_e is not None else at_s
-            warnings.append(f"Lage der Gegenstände aus dem Bild (Handtiefe unbrauchbar), Maßstab {layout_map['scale'] * 100:.0f} %.")
 
     # --- Mehrschritt: Lagekorrektur. Die Handposition ist zum Stapeln zu ungenau (auf 2 cm genau nötig). Aus der
     # Schrittfolge ist bekannt, wo jedes Objekt liegt: Ablegen "auf" j → Ablegepunkt = aktuelle Lage von j; erneutes
     # Greifen eines Objekts → dort, wo es zuletzt abgelegt wurde. Die Korrektur wird zwischen den Ereignissen linear
     # verteilt (wie die Höhenkorrektur).
-    if multi and cfg.contact_fix:
+    if (multi or seen_at) and cfg.contact_fix:
         # Szene entzerren: Die Stellvertreter-Würfel (5 cm) brauchen Platz für die Greiferfinger. Reale Objekte stehen
         # oft dicht (Tasse vor Verpackung, Würfel dahinter – T14) und der Maßstab aus der Handgröße fällt eher zu klein
         # aus; ohne Abstand stecken die Würfel ineinander oder der Sicherheitstrichter hebt Griff und Ablage über den
@@ -678,7 +751,7 @@ def retarget(
         contact_idx, contact_off = list(idx), [float(o) for o in offsets]
         r[:, 2] += np.interp(np.arange(len(r)), idx, offsets)
         contact_corr = float(offsets[np.argmax(np.abs(offsets))])
-        if abs(contact_corr) > 0.06:
+        if abs(contact_corr) > (0.06 if layout_map is None else 0.2):
             warnings.append(
                 f"Große Höhenkorrektur ({contact_corr * 100:+.0f} cm) – Kameraneigung (--pitch) oder Bildwinkel (--fov) prüfen."
             )
@@ -712,7 +785,6 @@ def retarget(
         if 0 < k < len(t_rel):
             m = (tg > t_rel[k - 1]) & (tg < t_rel[k])
             pos_g[m], yaw_g[m], closed_g[m] = r[k], yaw[k], closed[k]
-
     # --- Sicherheitstrichter um das ruhende Objekt: Eine menschliche Hand darf sich seitlich und tief nähern,
     # ein Parallelgreifer würde das Objekt dabei wegschieben. Außerhalb der Tragephasen muss der TCP daher über der
     # Objektoberkante bleiben, solange er nicht über dem Objekt zentriert ist (Anfahren/Wegziehen senkrecht).
@@ -820,6 +892,12 @@ def retarget(
                 for _ in range(count):
                     rows.append((pos_g[k], yaw_g[k], state))
                     src.append(src_g[k])
+        elif k > 0:
+            m = int(np.ceil(np.linalg.norm(pos_g[k] - pos_g[k - 1]) / (MAX_SPEED * cfg.dt)))
+            for j in range(1, m):  # Zwischenschritte: gleiche Strecke, höchstens MAX_SPEED
+                w = j / m
+                rows.append(((1 - w) * pos_g[k - 1] + w * pos_g[k], (1 - w) * yaw_g[k - 1] + w * yaw_g[k], closed_g[k]))
+                src.append((1 - w) * src_g[k - 1] + w * src_g[k])
         rows.append((pos_g[k], yaw_g[k], closed_g[k]))
         src.append(src_g[k])
     body = np.array([np.concatenate([pp, topdown_quat(yy), [float(cc)]]) for pp, yy, cc in rows])
@@ -978,7 +1056,7 @@ def image_to_robot(frame: dict, frame_index: int, uv, height: float = CUBE_HALF)
         shot = min(shots, key=lambda sh: min(abs(frame_index - sh["a"]), abs(frame_index - (sh["b"] - 1))))
     if frame.get("layout") is not None:  # Lagen aus dem Bild (image_layout)
         m = frame["layout"]
-        q = _table_point(shot, uv, m["h"], height)
+        q = _shot_point(shot, frame_index, uv, height)
         return None if q is None else (q - m["center"]) * m["scale"] + m["target"]
     fx, fy, cx, cy = shot["K"]
     d_cam = np.array([(uv[0] - cx) / fx, (uv[1] - cy) / fy, 1.0])

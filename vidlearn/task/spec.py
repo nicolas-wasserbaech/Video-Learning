@@ -307,6 +307,8 @@ def _project(res, t: float, box) -> list | None:
     frame = getattr(res.retarget, "frame", None)
     if frame is None or box is None:
         return None
+    if frame.get("layout") is not None:  # Gegenstände stehen in dieser Szene auf ihrem Fußpunkt
+        return _project_footprint(res, t, box)
     i = min(int(np.searchsorted(res.track.t, t)), len(res.track) - 1)
     xy = image_to_robot(frame, i, (box[0] + box[2] / 2, box[1] + box[3] / 2))
     return None if xy is None else [round(float(v), 3) for v in xy]

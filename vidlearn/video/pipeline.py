@@ -18,7 +18,7 @@ from vidlearn.sim.env import TabletopEnv
 from vidlearn.sim.rollout import RolloutResult, run_trajectory
 from vidlearn.task.language import save_text
 from vidlearn.task.spec import TaskSpec, spec_from_result
-from vidlearn.video.camera import CameraEstimate, GeometryEstimator, estimate_camera, geometry_available
+from vidlearn.video.camera import BODY_PROMPTS, CameraEstimate, GeometryEstimator, estimate_camera, face_person, geometry_available
 from vidlearn.video.detector import (DEFAULT_MODEL, DEFAULT_PROMPT, OpenVocabDetector, detector_available, flat_terms,
                                      normalize_prompt, prompt_groups)  # fmt: skip
 from vidlearn.video.hands import HAND_TRACK_VERSION, HandTrack, extract_hand_track, video_info
@@ -46,7 +46,7 @@ from vidlearn.video.shots import camera_groups, detect_shots, merge_same_camera,
 # Rangfolge innerhalb einer Kameragruppe. Früher: ≥ 0,6 und |Rollwinkel| ≤ 45° – das verwarf alle eingeblendeten
 # Hochkant-Aufnahmen (MoGe sah die schwarzen Balken) und normale Schräg-/Seitenansichten (T20 komplett).
 MIN_PLANE_INLIERS = 0.2
-CAMERA_VERSION = 3  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken abgeschnitten; 3: plausible Ebene)
+CAMERA_VERSION = 4  # Cache-Schlüssel der Kamerageometrie (2: schwarze Balken abgeschnitten; 3: plausible Ebene; 4: Raumlage aus Tischkanten)
 
 # "version" ändern, wenn sich die Objektverfolgung grundlegend ändert – alte Caches werden dann neu berechnet
 CARRIES_VERSION = 16  # Cache-Schlüssel der greifzentrierten Verfolgung (vidlearn/video/carries.py)
@@ -470,6 +470,10 @@ def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, opts
         return [None] * len(ranges)
     print(f"Schätze Kamerageometrie (MoGe-2) für {len(ranges)} Einstellung(en) ...")
     est = GeometryEstimator()
+    body = None
+    if detector_available():
+        body = OpenVocabDetector(model=opts.detector_model)
+        body.set_prompts(BODY_PROMPTS)
     cams = []
     for i, r in enumerate(ranges):
         if track.valid[r[0] : r[1]].sum() < 3:  # z. B. schwarzer Vorspann, Zwischenschnitt ohne Hand
@@ -484,31 +488,49 @@ def load_or_estimate_cameras(video: Path, track: HandTrack, obj, out: Path, opts
                   f"Rollen {cam.roll_deg:.1f}°, Bildwinkel {cam.fov_deg:.1f}° ({cam.inlier_ratio * 100:.0f} % Ebenenpunkte)"
                   + ("" if cam.plausible else " – UNPLAUSIBEL (Kamera kopfüber/gekippt)"))  # fmt: skip
         cams.append(cam)
-    # gleiche Kamera → beste Schätzung der Gruppe für alle Einstellungen der Gruppe
+    # gleiche Kamera → beste Schätzung der Gruppe für alle ihre Einstellungen; wo die Person sitzt, sagen alle zusammen
     for gid in set(groups):
         members = [i for i, g in enumerate(groups) if g == gid and cams[i] is not None]
-        if len(members) > 1:
+        if members:
             best = max(members, key=lambda i: (cams[i].plausible, camera_reliable(cams[i]), cams[i].inlier_ratio))
+            cam = face_person(cams[best], video, track, [ranges[i] for i in members], est, body)
             for i in members:
-                cams[i] = cams[best]
+                cams[i] = cam
     cache.write_text(json.dumps({**key, "cameras": [c.to_dict() if c else None for c in cams]}, indent=1), encoding="utf-8")
     return cams
 
 
-def step_places(track: HandTrack, obj: ObjectTrack | None, steps: list[dict] | None, groups=None, skip=()) -> list | None:
-    """Je Schritt: (Frame, Box) des Gegenstands kurz vor dem Greifen und kurz nach dem Ablegen (retarget, Lagen aus dem Bild). None, wenn der
-    Clip mehrere Kameras hat: Ohne die Handbahn ist ihre Lage zueinander unbekannt."""
-    used = {g for i, g in enumerate(groups or [0]) if i not in (skip or ())}
-    if not steps or len(used) != 1 or any(s.get("t_grasp") is None for s in steps):
+def step_places(track: HandTrack, obj: ObjectTrack | None, steps: list[dict] | None, ranges=None) -> list[dict] | None:
+    """Je Tragephase {t, obj, at}: at = (Frame, Box) des Gegenstands kurz vor dem Greifen und kurz nach dem Ablegen (retarget: Lagen aus dem Bild).
+    Box None, wenn sie in dieser Einstellung nicht gemessen ist. None ohne Objektverfolgung."""
+    if obj is None or obj.state is None:
         return None
+    boxes = obj.boxes[:, None] if obj.obj_state is None else obj.obj_boxes
+    if obj.obj_state is None or not steps:
+        held = np.flatnonzero(np.diff(np.concatenate([[0], (np.asarray(obj.state) == -1).astype(int), [0]])))
+        spans = [(0, int(a), int(b)) for a, b in zip(held[::2], held[1::2])]
+    else:
+        spans = [(int(s["obj"]), int(np.searchsorted(track.t, s["t_grasp"])),
+                  len(track) if s.get("t_release") is None else int(np.searchsorted(track.t, s["t_release"])))
+                 for s in steps if s.get("t_grasp") is not None]  # fmt: skip
+    last = len(track) - 1
+    shot = np.zeros(len(track), int)
+    for k, (a, b) in enumerate(ranges or []):
+        shot[a:b] = k
 
-    def at(i, o):
-        i = int(np.clip(i, 0, len(track) - 1))
-        b = np.asarray(obj.obj_boxes[i, o], float)
-        return i, (b if np.isfinite(b).all() and b[2] > 0 and b[3] > 0 else None)
+    def box(i, o):
+        b = np.asarray(boxes[i, o], float)
+        return b if np.isfinite(b).all() and b[2] > 0 and b[3] > 0 else None
 
-    ends = [track.t[-1] if s.get("t_release") is None else s["t_release"] for s in steps]
-    return [(at(np.searchsorted(track.t, s["t_grasp"]) - 1, s["obj"]), at(np.searchsorted(track.t, e) + 1, s["obj"])) for s, e in zip(steps, ends)]
+    out = []
+    for o, g, e in spans:
+        g, before = min(g, last), max(min(g, last) - 1, 0)
+        held, after = min(max(e - 1, 0), last), min(e + 1, last)
+        out.append({"t": float(track.t[g]), "obj": o, "at": (
+            (before, box(before, o)) if shot[before] == shot[g] else (g, None),  # am Schnitt gegriffen: Ort davor aus einer anderen Kamera
+            (after if shot[after] == shot[held] else held, box(after, o) if e <= last else None),
+        )})  # fmt: skip
+    return out or None
 
 
 def process_track(
@@ -556,7 +578,7 @@ def process_track(
     skip |= replay_skips
     res = retarget(track, cfg, closed_override=closed, grip_source=source, camera=camera, shots=ranges, cameras=cameras,
                    groups=groups, skip=skip, steps_info=steps_info, replay_skips=replay_skips,
-                   motion=getattr(obj, "motion", None), places=step_places(track, obj, steps_info, groups, skip))  # fmt: skip
+                   motion=getattr(obj, "motion", None), places=step_places(track, obj, steps_info, ranges))  # fmt: skip
     sim, frames = simulate(res.trajectory, cfg.task, record_camera)
     return PipelineResult(track, obj, ranges, cameras, cfg, groups, skip, res, sim, frames)
 
@@ -779,10 +801,12 @@ def add_reference_objects(result: PipelineResult, spec: TaskSpec) -> list[str]:
             if s_i is not None:
                 idx.append(int(s_i))
                 off.append(on_top.pop(o, 0.0))
+            # auf einen Gegenstand, der selbst auf der Unterlage steht: ebenso höher (YT1: Turm auf einer Unterlage)
+            h = on_platform.get(k, on_top.get(steps[k]["ref"], 0.0) if steps[k]["goal"] == "on" else 0.0)
             idx.append(int(e_i))
-            off.append(on_platform.get(k, 0.0))
-            if k in on_platform:
-                on_top[o] = on_platform[k]
+            off.append(h)
+            if h > 0:
+                on_top[o] = h
         order = np.argsort(idx, kind="stable")
         idx_a, off_a = np.asarray(idx, float)[order], np.asarray(off, float)[order]
         traj.actions[:, 2] += np.interp(np.arange(len(traj.actions)), idx_a, off_a)

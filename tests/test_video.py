@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -83,12 +85,52 @@ def test_detect_grip_ignores_closed_hand_at_start():
     ],
 )
 def test_synthetic_video_to_successful_pick_place(kw):
+    """Nur aus der Handbahn: Die Entfernung aus der Handgröße (geometry.palm_depth) ist auf ~2 % genau, bei 0,9 m also auf gut 4 cm."""
     track, truth = make_synthetic_track(**kw)
     res = retarget(track, RetargetConfig())
     assert res.report["n_grasps"] == 1
     assert abs(res.report["t_grasp"] - 2.25) < 0.3 and abs(res.report["t_release"] - 5.4) < 0.3
-    np.testing.assert_allclose(_scene_offset(res), (truth["B"] - truth["A"])[:2], atol=0.025)
+    np.testing.assert_allclose(_scene_offset(res), (truth["B"] - truth["A"])[:2], atol=0.045)
     assert _run_in_sim(res).success
+
+
+def _with_boxes(track, truth, cfg, closed):
+    """Retargeting wie in der Pipeline: Lagen aus den Bildboxen des Gegenstands, Maßstab aus Hand und Box."""
+    from vidlearn.video.pipeline import step_places
+
+    obj = replace(truth["object_track"], state=np.where(closed, -1, 0))
+    cams = [_cam_estimate(truth["K"], R) for R, _ in truth["cameras"]]
+    return retarget(track, cfg, closed_override=closed, shots=truth.get("shots"), cameras=cams,
+                    places=step_places(track, obj, None, truth.get("shots")))  # fmt: skip
+
+
+@pytest.mark.parametrize("kw", [{}, dict(noise_px=2.0, noise_m=0.003, drop_rate=0.15, seed=1), dict(pitch_deg=45.0, noise_px=2.0, seed=3)])
+def test_places_come_from_the_boxes_on_the_table(kw):
+    """Mit den Bildboxen des Gegenstands stimmen Kamerahöhe (hier 0,9 m · sin der Neigung) und Abstand Greifen → Ablegen auf 1 cm."""
+    track, truth = make_synthetic_track(**kw)
+    res = _with_boxes(track, truth, RetargetConfig(), (track.t >= 2.5) & (track.t <= 5.2))
+    np.testing.assert_allclose(_scene_offset(res), (truth["B"] - truth["A"])[:2], atol=0.01)
+    assert abs(res.frame["shots"][0]["offset"][2] - truth["cameras"][0][1][2]) < 0.03 and _run_in_sim(res).success
+
+
+def test_squeezed_3d_hand_does_not_shrink_the_scene():
+    """MediaPipes 3D-Hand ist bei Griffen von oben gestaucht (hier auf die Hälfte). Bisher schrumpfte die Szene mit; die Bildpunkte sind richtig."""
+    track, truth = make_synthetic_track()
+    track.world_lm[:] *= 0.5
+    res = _with_boxes(track, truth, RetargetConfig(), (track.t >= 2.5) & (track.t <= 5.2))
+    np.testing.assert_allclose(_scene_offset(res), (truth["B"] - truth["A"])[:2], atol=0.015)
+
+
+def test_robot_is_never_asked_to_move_faster_than_it_can():
+    """Schnelle Stücke der Handbahn dauern länger, statt den Arm abzuhängen; jeder Schritt behält seine Videozeit."""
+    from vidlearn.video.retarget import MAX_SPEED
+
+    track, truth = make_synthetic_track()
+    track.t[:] *= 0.25  # viermal so schnell
+    res = _with_boxes(track, truth, RetargetConfig(), (track.t >= 0.625) & (track.t <= 1.3))
+    step = np.linalg.norm(np.diff(res.trajectory.actions[:, :3], axis=0), axis=1)
+    src = res.trajectory.extras["source_time"]
+    assert step.max() <= MAX_SPEED * res.trajectory.dt * 1.05 and (np.diff(src[np.isfinite(src)]) >= -1e-9).all()
 
 
 def test_synthetic_video_stack():
@@ -434,6 +476,103 @@ def test_table_rotation_matches_pitch_convention(pitch):
     assert pitch_roll(normal)[0] == pytest.approx(pitch, abs=1e-6)
 
 
+def _table_view(pitch, yaw, w=640, h=360, f=500.0):
+    """Bild und Punktwolke eines Tisches mit einem Brett, dessen Kanten um `yaw` gegen die Blickrichtung der Kamera gedreht sind."""
+    import cv2
+
+    R = cam_to_table_rotation(pitch)  # Kamera → Tisch (Tisch-x zur Kamera hin)
+    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
+    u, v = np.meshgrid(np.arange(w), np.arange(h))
+    rays = np.stack([(u - w / 2) / f, (v - h / 2) / f, np.ones_like(u)], -1)
+    down = rays @ R[2]
+    pts = np.where((down < -0.05)[..., None], rays * (-1.0 / np.minimum(down, -0.05))[..., None], np.nan)  # Tisch 1 unter der Kamera
+    mid = pts[int(0.55 * h), w // 2]
+    corners = [mid + a * (c * R[0] + s * R[1]) + b * (-s * R[0] + c * R[1]) for a, b in ((-0.25, -0.4), (-0.25, 0.4), (0.25, 0.4), (0.25, -0.4))]
+    img = np.full((h, w, 3), 90, np.uint8)
+    cv2.fillPoly(img, [np.array([[p[0] / p[2] * f + w / 2, p[1] / p[2] * f + h / 2] for p in corners]).round().astype(int)], (210, 190, 150))
+    return img, np.nan_to_num(pts, nan=1e3), np.isfinite(pts).all(-1), K, R
+
+
+@pytest.mark.parametrize("pitch,yaw", [(65, 0), (45, 20), (30, -25)])
+def test_room_direction_comes_from_the_table_edges(pitch, yaw):
+    """Die Hand zeigt schräg über den Tisch (12° daneben) – die Szene richtet sich trotzdem nach den Kanten auf dem Tisch."""
+    from vidlearn.video.camera import align_forward, table_axis, table_edges
+
+    img, pts, valid, K, R = _table_view(pitch, yaw)
+    edges = table_edges(img, pts, valid, K, R[2], 1.0)
+    assert len(edges) >= 3
+    a = np.radians(yaw + 12)
+    arm = np.cos(a) * R[0] + np.sin(a) * R[1]
+    angle, share = table_axis(edges)
+    forward, turned = align_forward(R[2], arm, angle)
+    assert share > 0.8 and abs(abs(turned) - 12) < 2
+    expect = np.cos(np.radians(yaw)) * R[0] + np.sin(np.radians(yaw)) * R[1]
+    assert np.degrees(np.arccos(np.clip(forward @ expect, -1, 1))) < 2
+
+
+def test_planes_vote_for_the_table():
+    """Drei Bilder sehen den Tisch, eines nur einen Arm: Die Mehrheit zählt, nicht die einzelne Ebene mit den meisten Punkten. Eine seitlich
+    kippende Ebene wiegt weniger als eine aufrechte."""
+    from vidlearn.video.camera import consensus, plausible_normal, upright
+
+    table = cam_to_table_rotation(40)[2]
+    tilt = lambda deg: np.array([np.sin(np.radians(deg)), *(np.cos(np.radians(deg)) * table[1:])])  # noqa: E731
+    n, agree = consensus([tilt(1), tilt(-2), tilt(2), tilt(35)], [0.6, 0.5, 0.6, 0.95])
+    assert agree.tolist() == [True, True, True, False]
+    assert np.degrees(np.arccos(n @ table)) < 2
+    assert upright(tilt(1)) > 0.95 and upright(tilt(20)) < 0.02
+    assert not plausible_normal([0.0, -0.9, 0.4])  # Kamera schaut nach oben
+
+
+def test_scene_faces_away_from_the_person():
+    """Alle Einstellungen einer Kamera sagen zusammen, wo die Person sitzt. Die Tischachsen bleiben: gedreht wird nur um 90°-Schritte."""
+    from vidlearn.video.camera import CameraEstimate, face_person
+
+    track, _ = make_synthetic_track(pitch_deg=35)
+    R = cam_to_table_rotation(35)
+    turn = lambda deg: np.array([[np.cos(np.radians(deg)), np.sin(np.radians(deg)), 0], [-np.sin(np.radians(deg)), np.cos(np.radians(deg)), 0], [0, 0, 1]])  # noqa: E731
+    make = lambda deg, axis: CameraEstimate(980, 980, 640, 360, R[2].tolist(), 0.9, (turn(deg) @ R).tolist(), 35, 0, 66, [0.0], 0.9, axis=axis)  # noqa: E731
+    angle = lambda c: np.degrees(np.arctan2(c.rotation[0] @ R[1], c.rotation[0] @ R[0]))  # noqa: E731
+    ranges = [(0, len(track) // 2), (len(track) // 2, len(track))]
+    for wrong in (8, 98, -172, -82):  # Tisch 8° gegen die Hand gedreht, Seite beliebig falsch
+        cam = face_person(make(wrong, [0.0, 0.7]), None, track, ranges)
+        assert angle(cam) == pytest.approx(8, abs=0.1)
+        assert cam.axis[1] == 0.7
+    assert abs(angle(face_person(make(60, None), None, track, ranges))) < 10  # keine Kanten: Richtung der Hand
+
+
+def test_body_shows_where_the_person_sits(monkeypatch):
+    """Die Hand zeigt nach unten, der Arm kommt von rechts ins Bild: Der Körper sagt, dass die Person rechts sitzt."""
+    from types import SimpleNamespace
+
+    from vidlearn.video import camera
+    from vidlearn.video.geometry import Intrinsics, lift_track
+
+    track, _ = make_synthetic_track(pitch_deg=80)
+    W, H = track.width, track.height
+    K = Intrinsics(900, 900, W / 2, H / 2)
+    monkeypatch.setattr(camera, "_read_frame", lambda video, t: np.zeros((H, W, 3), np.uint8))
+
+    class Flat:  # alles liegt auf einer Wand 1 m vor der Kamera
+        def infer(self, rgb):
+            u, v = np.meshgrid(np.arange(0, W, 4), np.arange(0, H, 4))
+            return np.stack([(u - W / 2) / 900, (v - H / 2) / 900, np.ones(u.shape)], -1), np.ones(u.shape, bool), None
+
+    def arm(rgb):  # Unterarm vom Handgelenk bis zum rechten Bildrand
+        i = arm.frames.pop(0)
+        x, y = track.image_lm[i, 0, :2] * [W, H]
+        return [SimpleNamespace(score=0.9, polygon=np.array([[x - 60, y - 60], [W, y - 60], [W, y + 60], [x - 60, y + 60]]))]
+
+    idx = np.flatnonzero(track.valid)
+    arm.frames = list(idx[np.linspace(0, len(idx) - 1, camera.BODY_FRAMES + 2).astype(int)[1:-1]])
+    basis = (np.array([1.0, 0, 0]), np.array([0, 1.0, 0]))
+    d = camera.body_direction(Flat(), SimpleNamespace(detect=arm), "x", track, [lift_track(track, K)], [(0, len(track))], (0, 0, W, H), basis)
+    assert d[0] < -0.2 and abs(d[1]) < 0.5 * abs(d[0]) and np.linalg.norm(d) <= 1
+    none = camera.body_direction(Flat(), SimpleNamespace(detect=lambda rgb: []), "x", track, [lift_track(track, K)], [(0, len(track))], (0, 0, W, H), basis)
+    assert np.allclose(none, 0)
+
+
 def test_content_box_finds_pillarboxed_insert():
     """Eingeblendete Hochkant-Aufnahme: schwarze Seitenbalken (mit 5-px-Schnittartefakt am Rand) werden erkannt."""
     from vidlearn.video.camera import content_box
@@ -552,17 +691,17 @@ def test_cut_between_camera_views_gives_same_trajectory(t_cut):
     ref_track, ref = make_synthetic_track(noise_px=0.5, seed=6)
     cut_track, cut = make_synthetic_track(noise_px=0.5, seed=6, second_camera=(t_cut, 70.0, 0.9))
     closed = (t_rel(ref_track) >= 2.5) & (t_rel(ref_track) <= 5.2)
-    cams = [_cam_estimate(cut["K"], R) for R, _ in cut["cameras"]]
     # Gleiche Glättung in alle Richtungen: Normalerweise wird die (verrauschtere) Tiefe stärker geglättet – "Tiefe"
     # ist aber je Kamera eine andere Raumrichtung, das würde die beiden Bahnen gewollt unterschiedlich machen.
     cfg = RetargetConfig(smooth_depth=0.04)
-    a = retarget(ref_track, cfg, closed_override=closed, camera=_cam_estimate(ref["K"], ref["cameras"][0][0]))
-    b = retarget(cut_track, cfg, closed_override=closed, shots=cut["shots"], cameras=cams)
+    a, b = _with_boxes(ref_track, ref, cfg, closed), _with_boxes(cut_track, cut, cfg, closed)
     assert b.report["shots"] == 2
-    n = min(len(a.trajectory), len(b.trajectory))
-    dev = np.linalg.norm(a.trajectory.actions[:n, :3] - b.trajectory.actions[:n, :3], axis=1)
-    assert np.median(dev) < 0.003 and dev.max() < 0.015
-    np.testing.assert_allclose(_scene_offset(b), _scene_offset(a), atol=0.01)
+    at = np.arange(0.0, 6.7, 0.05)  # (gleiche Videozeit vergleichen: schnelle Stücke werden gestreckt)
+    path = [np.column_stack([np.interp(at, r.trajectory.extras["source_time"][ok], r.trajectory.actions[ok, j]) for j in range(3)])
+            for r in (a, b) for ok in [np.isfinite(r.trajectory.extras["source_time"])]]  # fmt: skip
+    dev = np.linalg.norm(path[0] - path[1], axis=1)
+    assert np.median(dev) < 0.015 and dev.max() < 0.05, (np.median(dev), dev.max())
+    np.testing.assert_allclose(_scene_offset(b), _scene_offset(a), atol=0.012)
     assert _run_in_sim(b).success
 
 

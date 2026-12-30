@@ -65,6 +65,26 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
   `.venv\Scripts\python scripts\evaluate_videos.py --annotations Test_Videos\Test_Annotations.xml --out data\from_video_test`
   → Bericht in `data\eval\from_video_test_report_<zeit>.md`.
 
+### Videos prüfen und daraus lernen (Oberfläche)
+
+```powershell
+.venv\Scripts\python scripts\bewerten.py      # öffnet http://127.0.0.1:8765, nur auf diesem Rechner erreichbar; Strg+C beendet
+```
+
+1. **Video wählen oder hineinziehen** und auswerten lassen. Neue Videos liegen danach in `Bewertungs_Videos\`, alle Ergebnisse in `data\bewertung\`.
+2. **Zeitleiste zurechtrücken:** oben steht, was erkannt wurde, unten, was richtig ist. Kanten ziehen oder mit `G` (Greifen ist jetzt), `L`
+   (Loslassen ist jetzt), `N` (neuer Schritt) und `Entf` arbeiten. Dazu Gegenstand, Ziel, Tischkante und Simulationsfehler, dann „Geprüft“.
+3. **„Daraus lernen“** (Grafikkarte, einige Minuten): Die geprüften Videos kommen als Trainingsclips zu den annotierten hinzu. Danach steht da, wie viele
+   Schritte das neue Netz im Vergleich findet, jeweils auf Videos, die es nicht kannte. Eingesetzt wird es erst mit „Übernehmen“; das alte Modell bleibt
+   liegen (`data/models/`).
+
+- **Korrektur statt Note:** Eine Note sagt nur, dass etwas falsch war. Eine Korrektur sagt, was richtig ist, und ergibt ein Label für jedes Bild. Verstärkendes
+  Lernen aus Noten bräuchte tausende davon. Sein eigenes Verhalten übt der Roboter dagegen in der Simulation, die jede Folge selbst bewertet.
+- **Gelernt wird bisher aus den Zeiten.** Gegenstand, Ziel, Tischkante und Simulationsfehler werden gesammelt und zeigen, wo Verfolgung und Raumlage danebenliegen.
+- **Am meisten helfen neue YouTube-Videos.** Bei bereits annotierten Clips lernt das Netz aus der Annotation (`*.xml`); die Oberfläche ändert sie nie.
+- **Die YouTube-Testhälfte ist gesperrt** und lässt sich auch umbenannt nicht hochladen. Sonst könnten wir am Ende nicht mehr ehrlich messen.
+- Es läuft immer nur ein Auftrag, und er wartet, bis genug Grafikspeicher frei ist.
+
 ### Weitere Befehle
 
 | Befehl | Zweck |
@@ -83,6 +103,8 @@ Alle folgenden Befehle mit `.venv\Scripts\python` ausführen (oder venv aktivier
 | `python scripts/train_understanding.py agenten --modus ohne --gemeinsam qwen+handlung` | Gremium: Agenten trainieren, abstimmen lassen, zurückspulen; Bericht `data/eval/verstehen_gremium_*.md` |
 | `python scripts/train_understanding.py modell --nur-dekodierung` | Gleiche Netze, nur die Dekodier-Werte neu bestimmen (Sekunden, ohne GPU) |
 | `python scripts/train_understanding.py modell` | Fertiges Modell für `--verstehen netz` anlegen (alle annotierten Clips; dazu Vorhersagen, die den jeweiligen Clip nicht kennen) |
+| `python scripts/train_understanding.py modell --korrekturen` | Wie „Daraus lernen“ in der Oberfläche: auch aus geprüften Videos lernen, Ergebnis als `data/models/kandidat_<zeit>/` |
+| `python scripts/ausweichen.py --auftraege 1600` | Übungsdaten zum Ausweichen (Start am abgelegten Würfel, am Rand, Würfel im Weg); `--probe <policies>` prüft, ob eine Policy es kann |
 | `python scripts/train_understanding.py fremd --modus ohne --groessen standard --eingaben hand,plus,plus_gezielt --nur-rechnen` | Verstehens-Netz trainieren und ungesehen bewerten (eigene Clips, YouTube-Entwicklung); weitere Schritte `lehrer`, `beobachter`, `sicherheit` siehe `--help` |
 
 **Viewer-Bedienung:** Linke Maus = drehen, rechte Maus = verschieben, Mausrad = Zoom,
@@ -1039,6 +1061,22 @@ Als Bezug zählt nun auch ein gleichnamiger Gegenstand daneben (Dose neben Dose)
 
 Bericht: `data/eval/verstehen_drehbuch_20261226.md`.
 
+**Bewegte Kamera, Bestandsaufnahme und Szene** (28.12., Standard): Auslöser waren falsche Kästen im Vorschauvideo und eine Simulation mit zwei Würfeln
+statt fünf Dosen. Die Kästen sind dieselben, die verarbeitet werden, etwa 15 pro Sekunde. Die Ursachen lagen woanders:
+
+- **Kamera schwenkt oder zoomt:** Ruhende Gegenstände wandern im Bild und galten als getragen. Die Bewegung wird jetzt geschätzt und herausgerechnet
+  (`camera_motion.py`, `--no-kamerabewegung` schaltet ab). Bei stehender Kamera ändert sich nichts.
+- **Mehrere Gegenstände in einem Schritt:** Liegen nach einem Schritt zwei neue, gleich große Gegenstände dauerhaft da, waren es zwei Schritte
+  (`inventory.py`, `--no-bestand`; wirkt nur mit Drehbuch).
+- **Szene:** Sie fasst 10 statt 5 Gegenstände. Vorher wurde sie bei mehr verworfen und zufällig ersetzt. Gibt es keine, steht das jetzt im Video.
+- **Lage aus dem Bild:** Müsste die Handbahn auf unter 50 % verkleinert werden, ist ihre Tiefe unbrauchbar. Dann kommen die Plätze aus den Kästen
+  auf der Tischebene (`retarget.image_layout`, nur bei einer Kamera). In YT23 steht die Dosenreihe damit wie im Video (Maßstab 19 → 87 %).
+- **Vorschau:** rot = in der Hand, gelb = als Nächstes, grau = ruht, mit der Nummer aus der Schrittliste und nur dort, wo etwas erkannt wird.
+
+YouTube-Entwicklung ohne Labels: gefunden 82 → 87 von 137, Relationen 47 → 55, Bezüge 25/53 → 28/59, Clips ohne Szene 9 → 1. Der Gewinn bei den
+Schritten kommt vor allem aus YT23 (3 → 7). Die eigenen 61 Clips bleiben gleich, bis auf T8 (bewegte Kamera, gelingt weiter). Die Videobahn gelingt auf
+YouTube weiterhin nur in einem Clip. Bericht: `data/eval/verstehen_kaesten_szene_20261228.md`.
+
 **Netzgröße:** Größe hilft nicht, auch nicht mit Zuschauer und kurzem Training. Mit Qwen als Eingabe und 5 Durchgängen finden 21 000, 81 000,
 314 000 und 1,2 Mio. Parameter auf YouTube 28, 36, 32 und 28 Schritte, ein Transformer mit 0,7 Mio. 19. Die Unterschiede liegen in der
 Streuung der Wiederholungen. Standard bleibt das Netz mit 81 000 Parametern.
@@ -1495,6 +1533,7 @@ vidlearn/understand/tracklets.py, features.py  Verstehens-Netz: Objekt-Spuren oh
 vidlearn/understand/model.py, train.py, decode.py  Netz (verschiedene Größen), Training in Faltungen, Dekodierung zu Schritten
 vidlearn/understand/apply.py  Gremium in der Pipeline (`--verstehen netz`): fertiges Modell, Schritte und Zeiten je Video
 vidlearn/video/storyboard.py  Drehbuch: welcher Gegenstand in welchem Schritt (Qwen, lokal), bevor gesucht und verfolgt wird
+vidlearn/video/camera_motion.py, inventory.py  Kamerabewegung herausrechnen; belegte Plätze, verschmolzene Schritte teilen
 vidlearn/video/step_carries.py  Welcher Gegenstand gehört zu jedem gelernten Schritt (SAM 2 vorwärts, rückwärts, notfalls Hand)
 vidlearn/understand/agents.py  Gremium: Agenten mit eigenen Eingaben, Abstimmung, Zurückspulen, verstanden / nicht verstanden
 vidlearn/understand/watch.py, action.py  Zuschauer: Qwen und InternVL (Bilder), V-JEPA 2 (Bewegung)
@@ -1503,6 +1542,7 @@ vidlearn/understand/inputs.py  Eingabe-Fassungen des ersten Netzes mit Zuschauer
 vidlearn/understand/committee.py, observers.py  Mehrere Beobachter: Einigkeit, Lehrer, sicher / nicht verstanden, Berichte
 vidlearn/understand/unseen.py  Prüfung auf fremdem Material (YouTube-Entwicklung), Netzgrößen
 vidlearn/understand/refine.py, second_look.py, uncertainty.py, selfsup.py  Versuche ohne Gewinn: zweite Stufe, Pseudo-Labels
+vidlearn/bewertung/          Prüfoberfläche: Korrekturen (store.py), Webserver (server.py), Seite (seite.html)
 vidlearn/learn/segments.py  Objektbezogene Umrechnung einer Demo auf eine neue Szene + Retiming
 vidlearn/learn/datagen.py   Datenmaschine (viele Szenen, nur Erfolge), Übertragungsrate je Video
 vidlearn/learn/dataset.py   Demo-Datensätze (Speichern/Laden, Teilmengen)
@@ -1510,7 +1550,7 @@ vidlearn/learn/features.py  Zustandsmerkmale und Aktionsdarstellung der Policy
 vidlearn/learn/policy.py    Policy mit Aktions-Chunks (Training, Agent)
 vidlearn/learn/evaluate.py  Auswertung im geschlossenen Regelkreis, Störungen, Vergleichs-Agenten
 vidlearn/learn/sequencer.py Mehrschritt-Aufgaben: TaskSpec → Sim-Aufgabe, Sequenzer über einer Fähigkeit, Auswertung
-vidlearn/learn/skills.py    Fähigkeitsdaten: Einzelschritte in vielfältigen Szenen (Türme, Startposen), aus Videos
+vidlearn/learn/skills.py    Fähigkeitsdaten: Einzelschritte in vielfältigen Szenen (Türme, Startposen), aus Videos; Ausweichen
 scripts/                    Kommandozeilen-Werkzeuge (siehe oben)
 tests/                      pytest
 ```

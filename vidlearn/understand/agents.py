@@ -92,9 +92,11 @@ def view(c: dict, agent: str, close: bool = False) -> dict:
 
 # ------------------------------------------------------------------------------------------------ Lernen
 def splits(own: list[dict], yt: list[dict], check: str, rep: int, folds: int = 5) -> tuple[list[tuple[list[str], list[str]]], int]:
-    """[(Trainingsclips, Testclips)] als Schlüssel; für alle Agenten gleich."""
+    """[(Trainingsclips, Testclips)] als Schlüssel; für alle Agenten gleich. "anwendung@<Kennung>" = Prüfung "anwendung" mit
+    zusätzlichen Clips (apply.train_final); die Kennung hält nur die Zwischenspeicher auseinander."""
     from vidlearn.understand.unseen import _folds
 
+    check = check.split("@")[0]
     fold = _folds(own, folds, np.random.default_rng(500 + rep))
     ks = [c["key"] for c in own]
     if check == "setb":

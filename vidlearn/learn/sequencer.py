@@ -127,8 +127,8 @@ class SequenceAgent:
     skill = "bc" (Policy, alle exec_steps neu geplant; beim Schrittwechsel sofort) oder "scripted" (Experte plant je
     Schritt offen und führt den Plan inkl. Loslassen und Rückzug zu Ende; danach nächster Schritt bzw. neuer Versuch)."""
 
-    def __init__(self, skill: str, policy=None):
-        self.skill, self.policy = skill, policy
+    def __init__(self, skill: str, policy=None, lift: float = LIFT_CLEAR):
+        self.skill, self.policy, self.lift = skill, policy, lift
         self.name = f"seq_{skill}"
         self.queue: list[np.ndarray] = []
         self.k, self.t = 0, 0
@@ -161,15 +161,18 @@ class SequenceAgent:
     def _advance(self, obs) -> None:
         # Policy: erst weiter, wenn losgelassen. Direkt danach steht der TCP tief neben dem abgelegten Objekt – kein
         # Startzustand der Einzelschritt-Daten (dort startet der Arm frei über dem Tisch). Übergang deshalb: senkrecht
-        # um LIFT_CLEAR über die Ablageposition abheben (aufgabenunabhängig), dann übernimmt die Fähigkeit.
+        # um LIFT_CLEAR über die Ablageposition abheben (aufgabenunabhängig), dann übernimmt die Fähigkeit. Mit lift = 0
+        # entfällt diese feste Bewegung: Policies, die mit Ausweich-Daten gelernt haben (skills.make_avoid_jobs), kennen die Lage.
         while self.k < len(self.steps) - 1 and step_done_obs(obs, self.steps[self.k], self.zones):
             lift_z = None
             if self.skill == "bc":
                 if float(np.ravel(obs["gripper_width"])[0]) <= OPEN_WIDTH:
                     break
-                lift_z = StepGoal(self.steps[self.k], self.zones).goal_from_obs(obs, self.cubes)[2] + LIFT_CLEAR
+                lift_z = StepGoal(self.steps[self.k], self.zones).goal_from_obs(obs, self.cubes)[2] + self.lift
             self.k += 1
-            if self.skill == "bc":
+            if self.skill == "bc" and self.lift <= 0:
+                self.queue = []  # die Fähigkeit plant selbst von hier weiter
+            elif self.skill == "bc":
                 self.queue = self._lift(obs, lift_z)  # neuer Schritt: erst abheben, dann neu planen
 
     def _lift(self, obs, z: float) -> list:
@@ -232,7 +235,7 @@ class TrajectoryAgent:
 
 def make_seq_agent(spec: dict):
     """{"kind": "seq_bc", "path": …, ["flow_temp": …], ["ensemble": [Pfade aller Policies des Laufs]],
-    ["ood_range": JSON mit dem Merkmalsbereich]} | {"kind": "seq_scripted"} | {"kind": "replay", "path": npz}. Mit
+    ["ood_range": JSON mit dem Merkmalsbereich], ["lift": Abheben beim Schrittwechsel [m], 0 = keins]} | {"kind": "seq_scripted"} | {"kind": "replay", "path": npz}. Mit
     "ensemble" wird nebenbei das Warnsignal gemessen (ensemble.EnsembleMonitor; Episoden bekommen "warn")."""
     kind = spec["kind"]
     if kind == "seq_bc":
@@ -241,7 +244,7 @@ def make_seq_agent(spec: dict):
         pol = Policy.load(spec["path"])
         if spec.get("flow_temp") is not None:
             pol.cfg.flow_temp = float(spec["flow_temp"])
-        agent = SequenceAgent("bc", pol)
+        agent = SequenceAgent("bc", pol, float(spec.get("lift", LIFT_CLEAR)))
         if spec.get("ensemble"):
             from vidlearn.learn.ensemble import load_monitor
 

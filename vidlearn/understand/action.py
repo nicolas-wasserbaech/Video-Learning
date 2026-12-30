@@ -152,9 +152,11 @@ class ActionWatcher:
             torch.cuda.empty_cache()
 
 
-def look(video: str | Path, name: str, t0: float, t1: float, watcher) -> dict:
-    """Ein Blick über [t0, t1): {"t", "p"} mit p (T, Klassen)."""
+def look(video: str | Path, name: str, t0: float, t1: float, watcher, slow: float = 1.0) -> dict:
+    """Ein Blick über [t0, t1): {"t", "p"} mit p (T, Klassen). slow = Zeitlupe: 2 zeigt das Video halb so schnell (Zeiten bleiben die
+    des Videos) – schnelle Handgriffe sehen dann aus wie die langsamen, mit denen gelernt wurde."""
     half, grid, zoom = ACTION_LOOKS[name]
+    half, grid = half / slow, grid / slow
     side = getattr(watcher, "side", SIDE)
     ts = np.arange(t0, t1, grid)
 
